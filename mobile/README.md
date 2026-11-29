@@ -2,13 +2,14 @@
 
 Flutter 3.50 + flutter_rust_bridge 2.13.0。业务逻辑全部复用 PC 的 `pc-gpui/crates/core`（mini-todo-core），与 PC、cloud 共用同一个
 WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trellis/tasks/11-29-mobile-flutter/prd.md`，构建的坑见同目录 `notes-build.md`，
-界面说明见 `notes-ui.md`。
+界面说明见 `notes-ui.md`，提醒通知见 `notes-reminders.md`。
 
 ## 目录
 
 | 路径 | 内容 |
 |---|---|
 | `lib/` | 界面（`ui/`）、状态（`state/app_state.dart`）、`TodoRepository`（`data/`，界面与 Rust 绑定之间的一层）、纯 Dart 逻辑（`logic/`） |
+| `lib/services/reminder_scheduler.dart` | 提醒通知：core 算触发时刻（`upcoming_reminders`）→ 系统排程（flutter_local_notifications / AlarmManager）；回到 App 时结算已到期的（`settle_due_reminders`，系统弹过的静默推进、没弹过的补弹）；平台抽象 `notification_platform.dart`、本机记录 `reminder_store.dart` |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开数据库、读数据、拉节假日（验证 Android 上的 rustls / 网络权限） |
 | `rust/` | 桥接 crate `mini_todo_mobile`（独立 Cargo 工程，path 依赖 core；`Cargo.lock` 与 pc-gpui 保持同版本，不要随手 `cargo update`） |
@@ -34,3 +35,8 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认 `ndkVersion`，SDK 路径不要带空格）、Rust 的
 `x86_64/aarch64/armv7-linux-android(eabi)` 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里的版本一致）。
 `android/local.properties` 是本机生成的，不提交。
+
+flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37（Android SDK 需要装 platform 37）。通知相关的清单权限
+（POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM）、接收器与 core library desugaring 已配好；
+**不要**加 `USE_EXACT_ALARM`（应用商店只允许闹钟 / 日历类应用）。模拟"从最近任务划掉"用 `adb shell am stack remove <任务 id>`，
+不能用 `am force-stop`（会清掉闹钟）。

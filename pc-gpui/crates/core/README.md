@@ -263,9 +263,15 @@ deliver(&Reminder) -> Result<(), String>：
            拿到真实尺寸后 fit_to_actual_size(...) 返回 Some(新位置) 就挪过去
 ```
 
+手机端（`mobile/rust/src/api/reminders.rs`，进程随时会被杀，不跑循环）：`upcoming(db, now, now + 30 天, 60)` 交给系统排程；
+回到 App 时 `run_due(db, deliver)` 结算，`deliver` 按 `(id, fire_time())` 判断系统是否已经弹过——弹过的返回 `Ok` 静默推进，
+没弹过的记下来立即补弹（同一条一次结算只补一次）。
+
 | 项 | 说明 | 旧代码 |
 |---|---|---|
-| `Reminder { id, title, description, repeat_* , notify_at }`、`Reminder::body() -> &str` | 待发送的提醒；正文缺省 `DEFAULT_BODY = "待办事项提醒"` | `PendingNotification` |
+| `Reminder { id, title, description, repeat_* , notify_at, notify_before }`、`Reminder::body() -> &str` | 待发送的提醒；正文缺省 `DEFAULT_BODY = "待办事项提醒"`；`notify_before` 库里 NULL 按 0 | `PendingNotification` |
+| `Reminder::fire_time() -> Option<NaiveDateTime>` | 这一次的触发时刻 = `notify_at` − 提前量（与 `run_due` 的"到点"口径相同）；无法解析 / 提前量为负（SQLite 算不出、`run_due` 永不选中）时 `None` | |
+| `Upcoming { todo_id, title, body, fire_at }`、`upcoming(db, now, until, limit) -> R<Vec<Upcoming>>` | **手机端排程用，PC 不调用**。未完成、未通知、有 `notify_at` 的待办里 `now < 触发时刻 <= until` 的，按 (触发时刻, id) 排序取前 `limit` 个；非重复只有一次，重复从当前 `notify_at` 起按 `calc_next_occurrence` 逐步推进（与 PC 到点后推进出的是同一串时间，月重复缺锚点时以当前日为锚），每一次都扣提前量；重复类型未知时只有当前这一次。已到点的不在这里（归 `run_due`）。纯读取 | |
 | `enum NotificationKind { System, App }`、`notification_kind(db)` | 每轮重新读（`app` → App，其它 / 读失败 → System） | `get_notification_type` |
 | `run_due(db, &mut dyn FnMut(&Reminder) -> R<()>) -> R<()>` | 到期（扣除提前量）未完成未通知，按时间排序逐条投递；回调 `Ok` 才推进（重复 → 下一次，否则 `notified = 1`）；`Err` 只记日志、下一分钟重试；单条出错不影响其它 | `check_and_send_notifications` + `deliver` |
 | `catch_up_missed_repeats(db, deliver) -> R<()>` | 启动补发已过点的重复提醒 | 同名 |

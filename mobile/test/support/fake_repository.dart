@@ -500,4 +500,35 @@ class FakeRepository implements TodoRepository {
     storedCalendarFilter = (kept == null || kept.isEmpty) ? null : kept;
     return storedCalendarFilter;
   }
+
+  // ---- 提醒（简化：返回登记好的值；更接近 core 的模型见 reminder_scheduler_test.dart）----
+
+  /// `upcomingReminders` 的返回值（按 limit 截断）
+  List<UpcomingReminder> upcoming = [];
+
+  /// 下一次 `settleDueReminders` 的返回值（返回后清空：结算过的不会再到期）
+  List<UpcomingReminder> due = [];
+
+  /// 每次结算传入的"系统已弹过"
+  final List<List<ShownReminder>> settleCalls = [];
+
+  @override
+  Future<List<UpcomingReminder>> upcomingReminders(
+    int withinDays,
+    int limit,
+  ) async {
+    _maybeFail('upcomingReminders');
+    return upcoming.take(limit).toList();
+  }
+
+  @override
+  Future<List<UpcomingReminder>> settleDueReminders(
+    List<ShownReminder> shown,
+  ) async {
+    _maybeFail('settleDueReminders');
+    settleCalls.add(shown);
+    final result = due;
+    due = [];
+    return result;
+  }
 }

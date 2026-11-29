@@ -23,7 +23,8 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
 - core 不加任何 flutter_rust_bridge 标注、不依赖 Flutter；PC 行为不变。为手机端做的 core 改动：
   1. `db::paths::set_app_data_dir`：宿主指定数据根目录（`dirs` 在 Android 上拿不到）——已完成
   2. `reqwest` 按平台分两份声明：PC 仍是系统 TLS；Android / iOS 用 rustls + webpki-roots（不认自签名 / 用户安装的根证书）——已完成
-  3. 需要时再加：重复提醒的"接下来几次触发时间"公开函数（手机端交给系统排通知用）
+  3. `reminder::upcoming` / `Upcoming`（接下来的触发时刻，手机端交给系统排通知用）与 `Reminder.notify_before` / `Reminder::fire_time()`
+     （结算时判断"系统是否弹过"）——已完成（P3，PC 不调用、行为不变）
 - 桌面专属模块（收纳箱、窗口模式、屏幕组合）在手机上编译但不调用；数据库迁移照样建这些表（无害）。
 
 ## 3. 数据与兼容
@@ -67,9 +68,17 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
 - P2 界面 + 日历 + 同步设置页：完成（四象限没有象限内排序 / 按落点插入）。`flutter analyze` 零问题、`flutter test` 66 个通过；
   MuMu 上手点过首页 / 新建 / 详情 / 四象限 / 日历 / 设置。细节、与 PC 的差异见 `notes-ui.md`
 - 日历筛选持久化：新增 `calendar_filter` / `set_calendar_filter`（复用 `window_prefs` 的 `calendar` 记录，设备本地）
-- 发现并在修：core 新建待办 / 子任务用 SQLite 自增 id，两台设备离线各建一条会撞号、同步后一条被覆盖（PC 之间早已存在，手机更易触发）。
-  用户决定现在修：改用 `ids::new_id`（与清单、cloud 同一算法）
-- 下一步：P3 本地通知（含重复提醒）与自动同步；P4 收尾
+- 已修：core 新建待办 / 子任务用 SQLite 自增 id，两台设备离线各建一条会撞号、同步后一条被覆盖（PC 之间早已存在，手机更易触发）。
+  改用 `ids::new_id`（与清单、cloud 同一算法），提交 `ef07fd8`
+- P3 提醒通知：完成。core 算接下来的触发时刻（`reminder::upcoming`，重复提醒按 PC 同一套推进规则逐次展开、每次扣提前量）→
+  Dart `ReminderScheduler` 交给系统排（AlarmManager，30 天 / 60 条，差量重排）；启动 / 回到前台 / 数据变了 / 前台每分钟结算已到期的
+  （core `run_due`：系统弹过的静默推进，没弹过的立即补弹）；点通知打开只读详情（运行中 / 冷启动，按通知 id 去重）；设置页「提醒」区
+  （通知权限、精确闹钟权限、测试通知）。flutter_local_notifications 钉 22.3.3（23 要 compileSdk 37，本机 SDK 装不了）。
+  MuMu 实测：后台非精确 / 精确到点弹出、从最近任务移除后照样准时弹（系统为闹钟广播拉起进程）、提前 5 分钟、每天重复弹出后回到 App
+  推进到明天且不重复弹、点通知（后台 / 冷启动）打开对应待办、过点的立即补弹、覆盖安装后闹钟仍在。门槛：core 403 / app 281 通过（一次
+  `logging::rotation_keeps_one_old_file` 偶发失败，单独重跑与整套重跑都通过，与本次改动无关）、fmt / clippy 通过；`mobile/rust` 11 个、
+  `flutter test` 83 个通过、`flutter analyze` 零问题。细节、权限、坑与已知限制见 `notes-reminders.md`
+- 下一步：P3 自动同步；P4 收尾
 
 ## 6. 验证
 

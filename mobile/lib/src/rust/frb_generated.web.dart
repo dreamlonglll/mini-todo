@@ -10,6 +10,7 @@ import 'api/app.dart';
 import 'api/calendar.dart';
 import 'api/lists.dart';
 import 'api/models.dart';
+import 'api/reminders.dart';
 import 'api/sync.dart';
 import 'api/todos.dart';
 
@@ -83,6 +84,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<ShownReminder> dco_decode_list_shown_reminder(dynamic raw);
+
+  @protected
   List<SubTask> dco_decode_list_sub_task(dynamic raw);
 
   @protected
@@ -90,6 +94,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<TodoList> dco_decode_list_todo_list(dynamic raw);
+
+  @protected
+  List<UpcomingReminder> dco_decode_list_upcoming_reminder(dynamic raw);
 
   @protected
   LunarDay dco_decode_lunar_day(dynamic raw);
@@ -114,6 +121,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Int64List? dco_decode_opt_list_prim_i_64_strict(dynamic raw);
+
+  @protected
+  ShownReminder dco_decode_shown_reminder(dynamic raw);
 
   @protected
   Snapshot dco_decode_snapshot(dynamic raw);
@@ -159,6 +169,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void dco_decode_unit(dynamic raw);
+
+  @protected
+  UpcomingReminder dco_decode_upcoming_reminder(dynamic raw);
 
   @protected
   String sse_decode_String(SseDeserializer deserializer);
@@ -219,6 +232,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<ShownReminder> sse_decode_list_shown_reminder(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<SubTask> sse_decode_list_sub_task(SseDeserializer deserializer);
 
   @protected
@@ -226,6 +244,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<TodoList> sse_decode_list_todo_list(SseDeserializer deserializer);
+
+  @protected
+  List<UpcomingReminder> sse_decode_list_upcoming_reminder(
+    SseDeserializer deserializer,
+  );
 
   @protected
   LunarDay sse_decode_lunar_day(SseDeserializer deserializer);
@@ -250,6 +273,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Int64List? sse_decode_opt_list_prim_i_64_strict(SseDeserializer deserializer);
+
+  @protected
+  ShownReminder sse_decode_shown_reminder(SseDeserializer deserializer);
 
   @protected
   Snapshot sse_decode_snapshot(SseDeserializer deserializer);
@@ -295,6 +321,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_decode_unit(SseDeserializer deserializer);
+
+  @protected
+  UpcomingReminder sse_decode_upcoming_reminder(SseDeserializer deserializer);
 
   @protected
   void sse_encode_String(String self, SseSerializer serializer);
@@ -375,6 +404,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_shown_reminder(
+    List<ShownReminder> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_sub_task(List<SubTask> self, SseSerializer serializer);
 
   @protected
@@ -385,6 +420,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_todo_list(List<TodoList> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_upcoming_reminder(
+    List<UpcomingReminder> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_lunar_day(LunarDay self, SseSerializer serializer);
@@ -418,6 +459,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     Int64List? self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_shown_reminder(ShownReminder self, SseSerializer serializer);
 
   @protected
   void sse_encode_snapshot(Snapshot self, SseSerializer serializer);
@@ -463,6 +507,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_upcoming_reminder(
+    UpcomingReminder self,
+    SseSerializer serializer,
+  );
 }
 
 // Section: wire_class

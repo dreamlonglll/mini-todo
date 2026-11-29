@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- release 构建的资源压缩（shrinkResources）看不出通知小图标被用到（插件按名字在运行时查找）：显式保留，
+     否则定时通知到点时找不到图标、静默发不出去（flutter_local_notifications 文档「Release build configuration」） -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_notification" />

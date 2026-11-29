@@ -1,4 +1,5 @@
-// 启动：Rust 初始化 → 数据目录（getApplicationSupportDirectory）→ 打开数据库 → 界面；打开失败显示错误页。
+// 启动：Rust 初始化 → 数据目录（getApplicationSupportDirectory）→ 打开数据库 → 界面（含提醒通知的调度）；
+// 打开失败显示错误页。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
@@ -6,7 +7,10 @@ import 'package:path_provider/path_provider.dart';
 import 'app.dart';
 import 'data/rust_repository.dart';
 import 'logic/todo_logic.dart';
+import 'services/notification_platform.dart';
 import 'services/platform_services.dart';
+import 'services/reminder_scheduler.dart';
+import 'services/reminder_store.dart';
 import 'src/rust/api/app.dart';
 import 'src/rust/frb_generated.dart';
 
@@ -20,10 +24,16 @@ Future<void> main() async {
     runApp(StartupErrorApp(message: errorDetail(e)));
     return;
   }
+  final repository = RustRepository();
   runApp(
     MiniTodoApp(
-      repository: RustRepository(),
+      repository: repository,
       services: DefaultPlatformServices(),
+      reminders: ReminderScheduler(
+        repo: repository,
+        platform: LocalNotificationsPlatform(),
+        store: PrefsReminderStore(),
+      ),
     ),
   );
 }

@@ -1,7 +1,7 @@
 // 设置页（PC `windows/settings/data.rs` 的「云同步」与「关于」的手机版）：WebDAV 地址 / 用户名 / 密码（已保存时显示占位、
 // 留空保留；可清除）、测试连接、保存、立即同步、上次同步时间与结果；高级：端到端加密口令（留空保留 / 清除）、
 // 「用云端覆盖本地」「用本地覆盖云端」（二次确认）；关于（版本）。文案照搬 PC。
-// 自动同步与本地通知这一版不做（下一阶段）。
+// 自动同步这一版不做（下一阶段）。「提醒」区（通知 / 精确闹钟权限、测试通知）在 reminder_settings.dart。
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -16,6 +16,7 @@ import '../ep_icon.dart';
 import '../feedback.dart';
 import '../home/sync_action.dart';
 import '../theme.dart';
+import 'reminder_settings.dart';
 
 /// 版本号（与 pubspec.yaml 的 version 一致）
 const String kAppVersion = '1.0.0';
@@ -231,6 +232,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 const SizedBox(height: 8),
                 _syncStatus(colors),
                 const SizedBox(height: 24),
+                // 「提醒」区（自带下边距；没有调度器时整块不占位）
+                const ReminderSettingsSection(),
                 _sectionTitle('高级', colors),
                 const SizedBox(height: 8),
                 ..._advanced(colors),

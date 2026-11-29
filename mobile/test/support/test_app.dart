@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mini_todo/app.dart';
 import 'package:mini_todo/services/platform_services.dart';
+import 'package:mini_todo/services/reminder_scheduler.dart';
 import 'package:mini_todo/state/app_state.dart';
 import 'package:mini_todo/ui/home/home_page.dart';
 import 'package:mini_todo/ui/theme.dart';
@@ -43,12 +44,14 @@ Future<AppState> pumpMiniTodo(
   WidgetTester tester,
   FakeRepository repo, {
   FakeServices? services,
+  ReminderScheduler? reminders,
 }) async {
   usePhoneScreen(tester);
   await tester.pumpWidget(
     MiniTodoApp(
       repository: repo,
       services: services ?? FakeServices(),
+      reminders: reminders,
       polling: false,
     ),
   );
@@ -65,6 +68,7 @@ Future<void> pumpPage(
   AppState state,
   Widget page, {
   FakeServices? services,
+  ReminderScheduler? reminders,
 }) async {
   usePhoneScreen(tester);
   await tester.pumpWidget(
@@ -72,6 +76,7 @@ Future<void> pumpPage(
       providers: [
         ChangeNotifierProvider<AppState>.value(value: state),
         Provider<PlatformServices>.value(value: services ?? FakeServices()),
+        Provider<ReminderScheduler?>.value(value: reminders),
       ],
       child: MaterialApp(
         theme: buildTheme(Brightness.light),

@@ -7,5 +7,6 @@ pub mod app;
 pub mod calendar;
 pub mod lists;
 pub mod models;
+pub mod reminders;
 pub mod sync;
 pub mod todos;

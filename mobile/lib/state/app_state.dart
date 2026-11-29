@@ -51,6 +51,9 @@ class AppState extends ChangeNotifier {
   /// 第一次加载完成（成功或失败）
   bool get loaded => _loaded;
 
+  /// 当前本地副本对应的变更计数（`changeSeq`）；变了 = 数据库里的待办 / 清单变了（本机写操作、同步、提醒推进）
+  int? get loadedChangeSeq => _loadedSeq;
+
   /// 最近一次加载失败的提示（成功后清空）
   String? get loadError => _loadError;
 

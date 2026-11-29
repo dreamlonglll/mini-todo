@@ -21,7 +21,8 @@ Future<List<HolidayInfo>> fetchHolidays({required int year}) =>
 Future<Int64List?> calendarFilter() =>
     RustLib.instance.api.crateApiCalendarCalendarFilter();
 
-/// 保存日历筛选，返回实际保存的值：去掉不存在的清单、去重升序；勾满或一个不剩都回到 `None`（全部）
+/// 保存日历筛选，返回实际保存的值：去掉不存在的清单、去重升序，结果为空时回到 `None`（全部）。
+/// "勾满 = 全部"由界面决定（同 PC），这里不判断
 Future<Int64List?> setCalendarFilter({Int64List? filter}) =>
     RustLib.instance.api.crateApiCalendarSetCalendarFilter(filter: filter);
 

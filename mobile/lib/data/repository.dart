@@ -10,11 +10,13 @@ import 'dart:typed_data';
 
 import '../src/rust/api/calendar.dart';
 import '../src/rust/api/models.dart';
+import '../src/rust/api/reminders.dart';
 import '../src/rust/api/sync.dart';
 import '../src/rust/api/todos.dart';
 
 export '../src/rust/api/calendar.dart' show LunarDay;
 export '../src/rust/api/models.dart';
+export '../src/rust/api/reminders.dart' show ShownReminder, UpcomingReminder;
 export '../src/rust/api/sync.dart' show SyncKind, SyncOutcome;
 export '../src/rust/api/todos.dart'
     show CreatedTodo, Snapshot, TodoEntry, TodoForm, TodoOriginal;
@@ -122,4 +124,14 @@ abstract class TodoRepository {
 
   /// 保存日历筛选，返回实际保存的值（去掉不存在的清单、去重升序；为空时回到 `null`）
   Future<List<int>?> setCalendarFilter(List<int>? filter);
+
+  // ---- 提醒（规则全在 core `reminder`）----
+
+  /// 接下来 `withinDays` 天内要弹的提醒：core 算好的触发时刻（提醒时间 − 提前量；重复提醒往后推若干次），
+  /// 按时间排序，最多 `limit` 条。纯读取
+  Future<List<UpcomingReminder>> upcomingReminders(int withinDays, int limit);
+
+  /// 结算已到期的提醒（core `run_due`，写库）：`shown` = 系统已经弹过的 (待办, 触发时刻)，静默推进；
+  /// 其余到期的推进后返回，由调用方立即补弹
+  Future<List<UpcomingReminder>> settleDueReminders(List<ShownReminder> shown);
 }

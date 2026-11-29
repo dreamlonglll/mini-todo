@@ -8,6 +8,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
 
 import '../src/rust/api/calendar.dart' as rust_calendar;
 import '../src/rust/api/lists.dart' as rust_lists;
+import '../src/rust/api/reminders.dart' as rust_reminders;
 import '../src/rust/api/sync.dart' as rust_sync;
 import '../src/rust/api/todos.dart' as rust_todos;
 import 'repository.dart';
@@ -155,6 +156,15 @@ class RustRepository implements TodoRepository {
       filter: filter == null ? null : Int64List.fromList(filter),
     ),
   );
+
+  @override
+  Future<List<UpcomingReminder>> upcomingReminders(int withinDays, int limit) =>
+      rust_reminders.upcomingReminders(withinDays: withinDays, limit: limit);
+
+  @override
+  Future<List<UpcomingReminder>> settleDueReminders(
+    List<ShownReminder> shown,
+  ) => rust_reminders.settleDueReminders(shown: shown);
 
   /// flutter_rust_bridge 的 `Int64List` 元素是 `BigInt`（兼容 Web），清单 id ≤ 2^53−1，转 int 不丢精度
   static List<int>? _ids(Int64List? ids) =>

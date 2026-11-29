@@ -208,6 +208,8 @@ pub struct Reminder {
     pub repeat_weekdays: Option<String>,
     pub repeat_month_day: Option<i32>,
     pub notify_at: Option<String>,
+    /// 提前提醒的分钟数（库里为 NULL 时按 0）
+    pub notify_before: i32,
 }
 
 impl Reminder {
@@ -215,6 +217,20 @@ impl Reminder {
     pub fn body(&self) -> &str {
         self.description.as_deref().unwrap_or(DEFAULT_BODY)
     }
+
+    /// 这条提醒的触发时刻 = 当前这一次的 `notify_at` − 提前量（与 [`run_due`] 判断"到点"的口径相同）。
+    /// `notify_at` 无法解析、或提前量为负（SQLite 算不出时间，[`run_due`] 永远不会选中它）时为 `None`
+    pub fn fire_time(&self) -> Option<NaiveDateTime> {
+        fire_time_of(
+            parse_notify_at(self.notify_at.as_deref()?)?,
+            self.notify_before,
+        )
+    }
+}
+
+/// 某一次提醒时间扣除提前量后的触发时刻；提前量为负时 `None`
+fn fire_time_of(notify_at: NaiveDateTime, notify_before: i32) -> Option<NaiveDateTime> {
+    (notify_before >= 0).then(|| notify_at - chrono::Duration::minutes(i64::from(notify_before)))
 }
 
 /// 通知方式（settings `notification_type`）
@@ -245,7 +261,7 @@ pub fn notification_kind(db: &Database) -> NotificationKind {
 }
 
 const PENDING_COLUMNS: &str = "id, title, description, repeat_enabled, repeat_type, \
-     repeat_interval, repeat_weekdays, repeat_month_day, notify_at";
+     repeat_interval, repeat_weekdays, repeat_month_day, notify_at, notify_before";
 
 /// 重复提醒相关列类型不对时按"未设置"处理：坏掉的可选字段不该让整条提醒发不出去
 fn pending_from_row(row: &rusqlite::Row) -> rusqlite::Result<Reminder> {
@@ -259,6 +275,7 @@ fn pending_from_row(row: &rusqlite::Row) -> rusqlite::Result<Reminder> {
         repeat_weekdays: row.get(6).unwrap_or(None),
         repeat_month_day: row.get(7).unwrap_or(None),
         notify_at: row.get(8).unwrap_or(None),
+        notify_before: row.get::<_, Option<i32>>(9).unwrap_or(None).unwrap_or(0),
     })
 }
 
@@ -534,6 +551,116 @@ fn last_day_of_month(year: i32, month: u32) -> u32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 接下来的触发时刻（手机端：进程随时会被杀，算好交给系统排程；PC 不调用）
+// ---------------------------------------------------------------------------
+
+/// 接下来要弹出的一次提醒
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upcoming {
+    pub todo_id: i64,
+    /// 通知标题（待办标题）
+    pub title: String,
+    /// 通知正文，规则同 [`Reminder::body`]
+    pub body: String,
+    /// 触发时刻（规范格式）= 这一次的提醒时间 − 提前量；与这一次到点后 [`Reminder::fire_time`] 的值相同
+    pub fire_at: String,
+}
+
+/// 一条待办最多往后推的步数：同 [`calc_next_occurrence`] 的上限，再加上要取的次数
+const UPCOMING_MAX_STEPS: usize = 366 * 5;
+
+/// 接下来 `now < 触发时刻 <= until` 的提醒，按 (触发时刻, 待办 id) 排序，取前 `limit` 个。
+///
+/// 选取范围同 [`run_due`]：未完成、未通知（`notified = 0`）、有 `notify_at`。
+/// - 非重复：只有一次，触发时刻 = `notify_at` − 提前量
+/// - 重复：从当前 `notify_at` 起按 [`calc_next_occurrence`] 一次推进一步（周 / 月规则、月末钳位与 PC 推进时完全相同；
+///   月重复没有 `repeat_month_day` 时以当前 `notify_at` 的日为锚点，同 [`advance_repeat`] 写回的锚点），
+///   每一次都扣除提前量。PC 每次到点后推进出的就是这串时间里的下一个，所以这里排的就是 PC 会弹的那几次。
+///   重复类型未知时只有当前这一次（PC 弹完这次后标记已通知）
+///
+/// 已经到点（触发时刻 <= `now`）的不在这里：那是 [`run_due`] 的事。`notify_at` 无法解析、提前量为负的不排
+/// （[`run_due`] 也永远不会选中它们）。纯读取，不写库。
+pub fn upcoming(
+    db: &Database,
+    now: NaiveDateTime,
+    until: NaiveDateTime,
+    limit: usize,
+) -> Result<Vec<Upcoming>, String> {
+    if limit == 0 || until <= now {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {PENDING_COLUMNS} FROM todos
+         WHERE completed = 0 AND notified = 0 AND notify_at IS NOT NULL"
+    );
+    let mut found: Vec<(NaiveDateTime, i64, usize)> = Vec::new();
+    let reminders = query_pending(db, &sql)?;
+    for (index, reminder) in reminders.iter().enumerate() {
+        for fire in upcoming_fire_times(reminder, now, until, limit) {
+            found.push((fire, reminder.id, index));
+        }
+    }
+    found.sort_by_key(|&(fire, id, _)| (fire, id));
+    found.truncate(limit);
+    Ok(found
+        .into_iter()
+        .map(|(fire, _, index)| {
+            let reminder = &reminders[index];
+            Upcoming {
+                todo_id: reminder.id,
+                title: reminder.title.clone(),
+                body: reminder.body().to_string(),
+                fire_at: format_canonical(&fire),
+            }
+        })
+        .collect())
+}
+
+/// 一条提醒在 `(now, until]` 里的触发时刻（升序，最多 `limit` 个）
+fn upcoming_fire_times(
+    reminder: &Reminder,
+    now: NaiveDateTime,
+    until: NaiveDateTime,
+    limit: usize,
+) -> Vec<NaiveDateTime> {
+    let mut out = Vec::new();
+    let Some(base) = reminder.notify_at.as_deref().and_then(parse_notify_at) else {
+        return out;
+    };
+    let in_window = |fire: NaiveDateTime| fire > now && fire <= until;
+    if !reminder.repeat_enabled {
+        if let Some(fire) = fire_time_of(base, reminder.notify_before).filter(|&f| in_window(f)) {
+            out.push(fire);
+        }
+        return out;
+    }
+
+    // 锚点日在整串推进里保持不变（同 advance_repeat 第一次推进时写回的 repeat_month_day）
+    let mut rule = reminder.clone();
+    if rule.repeat_type.as_deref() == Some("monthly") && rule.repeat_month_day.is_none() {
+        rule.repeat_month_day = Some(base.day() as i32);
+    }
+    let mut occurrence = base;
+    for _ in 0..UPCOMING_MAX_STEPS + limit {
+        let Some(fire) = fire_time_of(occurrence, rule.notify_before) else {
+            break;
+        };
+        if fire > until || out.len() >= limit {
+            break;
+        }
+        if fire > now {
+            out.push(fire);
+        }
+        // now 取 occurrence 本身 = 恰好推进一步（PC 在这一次到点时推进，结果相同）
+        match calc_next_occurrence(occurrence, occurrence, &rule) {
+            Some(next) => occurrence = next,
+            None => break,
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +680,7 @@ mod tests {
             repeat_weekdays: weekdays.map(str::to_string),
             repeat_month_day: month_day,
             notify_at: None,
+            notify_before: 0,
         }
     }
 
@@ -1089,5 +1217,278 @@ mod tests {
         );
         assert_eq!(last_actual_size(), Some(taller));
         assert!(next_window_label().starts_with("notification_"));
+    }
+
+    // ---- 接下来的触发时刻（手机端排程）----
+
+    /// 插一条带提醒的待办，再按 `sets`（SQL 的 SET 子句，可为空）改其它列
+    fn insert_todo(db: &Database, id: i64, notify_at: &str, sets: &str) {
+        insert_reminder(db, id, notify_at, "");
+        if !sets.is_empty() {
+            db.with_connection(|c| {
+                c.execute(&format!("UPDATE todos SET {sets} WHERE id = ?1"), [id])
+                    .map(|_| ())
+            })
+            .unwrap();
+        }
+    }
+
+    /// `upcoming` 的 (待办 id, 触发时刻)
+    fn fires(db: &Database, now: &str, until: &str, limit: usize) -> Vec<(i64, String)> {
+        upcoming(db, dt(now), dt(until), limit)
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.todo_id, u.fire_at))
+            .collect()
+    }
+
+    fn times(list: &[(i64, String)]) -> Vec<&str> {
+        list.iter().map(|(_, t)| t.as_str()).collect()
+    }
+
+    #[test]
+    fn fire_time_subtracts_notify_before_and_rejects_garbage() {
+        let mut r = rule("daily", 1, None, None);
+        r.repeat_enabled = false;
+        r.notify_at = Some("2026-05-04T09:00".to_string());
+        assert_eq!(r.fire_time(), Some(dt("2026-05-04 09:00:00")), "旧 T 格式");
+        r.notify_before = 15;
+        assert_eq!(r.fire_time(), Some(dt("2026-05-04 08:45:00")));
+        r.notify_before = 24 * 60;
+        assert_eq!(r.fire_time(), Some(dt("2026-05-03 09:00:00")), "跨天");
+        r.notify_before = -5;
+        assert_eq!(r.fire_time(), None, "负的提前量 run_due 永不选中");
+        r.notify_before = 0;
+        r.notify_at = Some("garbage".to_string());
+        assert_eq!(r.fire_time(), None);
+        r.notify_at = None;
+        assert_eq!(r.fire_time(), None);
+    }
+
+    #[test]
+    fn upcoming_one_shot_reminders_respect_notify_before_and_state() {
+        let db = Database::new_in_memory().unwrap();
+        insert_todo(&db, 1, "2026-05-04 10:00:00", "notify_before = 5");
+        insert_todo(&db, 2, "2026-05-04 09:00:00", "notified = 1");
+        insert_todo(&db, 3, "2026-05-04 09:00:00", "completed = 1");
+        // 扣掉提前量后已经过点：那是 run_due 的事
+        insert_todo(&db, 4, "2026-05-04 08:10:00", "notify_before = 30");
+        insert_todo(&db, 5, "2026-05-04 11:00:00", "notify_before = NULL");
+        insert_todo(&db, 6, "2026-05-04 11:00:00", "notify_before = -5");
+        insert_todo(&db, 7, "garbage", "");
+        insert_todo(
+            &db,
+            8,
+            "2026-05-04 12:00:00",
+            "notify_before = 0, description = '记得带伞'",
+        );
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO todos (id, title, created_at, updated_at)
+                 VALUES (9, '没有提醒', '2026-01-01 00:00:00', '2026-01-01 00:00:00')",
+                [],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+
+        let got = upcoming(
+            &db,
+            dt("2026-05-04 08:00:00"),
+            dt("2026-05-05 08:00:00"),
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Upcoming {
+                    todo_id: 1,
+                    title: "t".into(),
+                    body: DEFAULT_BODY.into(),
+                    fire_at: "2026-05-04 09:55:00".into(),
+                },
+                Upcoming {
+                    todo_id: 5,
+                    title: "t".into(),
+                    body: DEFAULT_BODY.into(),
+                    fire_at: "2026-05-04 11:00:00".into(),
+                },
+                Upcoming {
+                    todo_id: 8,
+                    title: "t".into(),
+                    body: "记得带伞".into(),
+                    fire_at: "2026-05-04 12:00:00".into(),
+                },
+            ],
+            "NULL 提前量按 0；已通知 / 已完成 / 已过点 / 负提前量 / 无法解析 / 没有提醒的都不排"
+        );
+
+        // 窗口是左开右闭：正好在 now 上的不排，正好在 until 上的排
+        assert_eq!(
+            fires(&db, "2026-05-04 09:55:00", "2026-05-04 11:00:00", 10),
+            vec![(5, "2026-05-04 11:00:00".to_string())]
+        );
+        assert!(fires(&db, "2026-05-04 08:00:00", "2026-05-04 08:00:00", 10).is_empty());
+        assert!(fires(&db, "2026-05-04 08:00:00", "2026-05-05 08:00:00", 0).is_empty());
+    }
+
+    #[test]
+    fn upcoming_daily_repeats_skip_the_past_and_apply_notify_before_to_each() {
+        let db = Database::new_in_memory().unwrap();
+        // 当前 notify_at 是三天前（还没被推进）：只排 now 之后的，同 PC 推进后的结果
+        insert_reminder(&db, 1, "2026-05-01 09:00:00", "daily");
+        let got = fires(&db, "2026-05-04 08:00:00", "2026-05-07 08:00:00", 10);
+        assert_eq!(
+            times(&got),
+            [
+                "2026-05-04 09:00:00",
+                "2026-05-05 09:00:00",
+                "2026-05-06 09:00:00"
+            ]
+        );
+
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE todos SET repeat_interval = 3, notify_before = 30 WHERE id = 1",
+                [],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let got = fires(&db, "2026-05-04 08:40:00", "2026-05-14 08:00:00", 10);
+        assert_eq!(
+            times(&got),
+            [
+                "2026-05-07 08:30:00",
+                "2026-05-10 08:30:00",
+                "2026-05-13 08:30:00"
+            ],
+            "每 3 天（5/1 → 5/4 → 5/7…）；5/4 那次扣掉 30 分钟是 08:30，已经过点"
+        );
+    }
+
+    #[test]
+    fn upcoming_weekly_repeats_follow_weekdays_and_interval() {
+        let db = Database::new_in_memory().unwrap();
+        // 2026-05-04 是周一；隔周一、三、五
+        insert_reminder(&db, 1, "2026-05-04 09:00:00", "weekly");
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE todos SET repeat_interval = 2, repeat_weekdays = '5,1,3' WHERE id = 1",
+                [],
+            )
+            .map(|_| ())
+        })
+        .unwrap();
+        let got = fires(&db, "2026-05-04 08:00:00", "2026-06-30 00:00:00", 7);
+        assert_eq!(
+            times(&got),
+            [
+                "2026-05-04 09:00:00",
+                "2026-05-06 09:00:00",
+                "2026-05-08 09:00:00",
+                "2026-05-18 09:00:00",
+                "2026-05-20 09:00:00",
+                "2026-05-22 09:00:00",
+                "2026-06-01 09:00:00"
+            ]
+        );
+    }
+
+    #[test]
+    fn upcoming_monthly_repeats_clamp_without_drifting() {
+        let db = Database::new_in_memory().unwrap();
+        // 没有 repeat_month_day：以当前 notify_at 的日（31 号）为锚点，2 月钳到月末后不漂移
+        insert_reminder(&db, 1, "2026-01-31 09:00:00", "monthly");
+        let got = fires(&db, "2026-01-01 00:00:00", "2026-06-01 00:00:00", 10);
+        assert_eq!(
+            times(&got),
+            [
+                "2026-01-31 09:00:00",
+                "2026-02-28 09:00:00",
+                "2026-03-31 09:00:00",
+                "2026-04-30 09:00:00",
+                "2026-05-31 09:00:00"
+            ]
+        );
+
+        // 已经写回锚点 31、当前停在闰年 2 月 29 日
+        let db = Database::new_in_memory().unwrap();
+        insert_reminder(&db, 2, "2028-02-29 07:00:00", "monthly");
+        db.with_connection(|c| {
+            c.execute("UPDATE todos SET repeat_month_day = 31 WHERE id = 2", [])
+                .map(|_| ())
+        })
+        .unwrap();
+        let got = fires(&db, "2028-01-01 00:00:00", "2028-05-01 00:00:00", 10);
+        assert_eq!(
+            times(&got),
+            [
+                "2028-02-29 07:00:00",
+                "2028-03-31 07:00:00",
+                "2028-04-30 07:00:00"
+            ]
+        );
+    }
+
+    #[test]
+    fn upcoming_unknown_repeat_type_fires_once_like_pc() {
+        let db = Database::new_in_memory().unwrap();
+        insert_reminder(&db, 1, "2026-05-04 09:00:00", "yearly");
+        assert_eq!(
+            times(&fires(
+                &db,
+                "2026-05-04 08:00:00",
+                "2027-05-05 00:00:00",
+                10
+            )),
+            ["2026-05-04 09:00:00"],
+            "PC 弹完这一次后推进不出下一次，标记已通知"
+        );
+    }
+
+    #[test]
+    fn upcoming_sorts_across_todos_and_truncates_by_limit_and_until() {
+        let db = Database::new_in_memory().unwrap();
+        insert_reminder(&db, 2, "2026-05-04 09:00:00", "daily");
+        insert_reminder(&db, 1, "2026-05-04 09:00:00", "daily");
+        insert_todo(&db, 3, "2026-05-05 08:00:00", "");
+        let got = fires(&db, "2026-05-04 08:00:00", "2026-05-10 00:00:00", 4);
+        assert_eq!(
+            got,
+            vec![
+                (1, "2026-05-04 09:00:00".to_string()),
+                (2, "2026-05-04 09:00:00".to_string()),
+                (3, "2026-05-05 08:00:00".to_string()),
+                (1, "2026-05-05 09:00:00".to_string()),
+            ],
+            "同一时刻按待办 id；limit 截断"
+        );
+        let got = fires(&db, "2026-05-04 08:00:00", "2026-05-05 08:59:59", 100);
+        assert_eq!(got.len(), 3, "until 截断：{got:?}");
+    }
+
+    /// 排程与推进是同一串时间：重复提醒到点、run_due 推进后，新的触发时刻正是推进前 upcoming 排的下一次
+    #[test]
+    fn upcoming_matches_what_run_due_advances_to() {
+        let db = Database::new_in_memory().unwrap();
+        let now = Local::now().naive_local();
+        let notify_at = format_canonical(&(now - chrono::Duration::hours(1)));
+        insert_reminder(&db, 1, &notify_at, "daily");
+        let planned = fires(
+            &db,
+            &format_canonical(&now),
+            &format_canonical(&(now + chrono::Duration::days(3))),
+            10,
+        );
+        assert_eq!(planned.len(), 3, "{planned:?}");
+
+        run_due(&db, &mut |_| Ok(())).unwrap();
+        let advanced = pending(&db, 1);
+        assert_eq!(
+            advanced.fire_time().map(|t| format_canonical(&t)),
+            Some(planned[0].1.clone())
+        );
     }
 }

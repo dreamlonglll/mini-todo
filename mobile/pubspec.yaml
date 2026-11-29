@@ -44,6 +44,12 @@ dependencies:
   url_launcher: ^6.3.3
   image_picker: ^1.2.4
   markdown: ^7.3.1
+  # 提醒通知（AlarmManager 定时）。钉 22.x：23.0 起插件要求 compileSdk 37，本机 Android SDK 还没有 platform 37
+  # （SDK 目录在 Program Files 下，需要管理员权限安装）。22.3.3 用 compileSdk 36，API 与 23 相同（命名参数）
+  flutter_local_notifications: 22.3.3
+  timezone: ^0.11.2
+  flutter_timezone: ^5.1.1
+  shared_preferences: ^2.5.6
 
 dev_dependencies:
   flutter_test:

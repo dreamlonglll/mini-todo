@@ -7,6 +7,7 @@ import 'api/app.dart';
 import 'api/calendar.dart';
 import 'api/lists.dart';
 import 'api/models.dart';
+import 'api/reminders.dart';
 import 'api/sync.dart';
 import 'api/todos.dart';
 
@@ -74,7 +75,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 750718484;
+  int get rustContentHash => 271333461;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -180,10 +181,19 @@ abstract class RustLibApi extends BaseApi {
     String? color,
   });
 
+  Future<List<UpcomingReminder>> crateApiRemindersSettleDueReminders({
+    required List<ShownReminder> shown,
+  });
+
   Future<bool> crateApiSyncTestWebdavConnection({
     required String url,
     required String username,
     String? password,
+  });
+
+  Future<List<UpcomingReminder>> crateApiRemindersUpcomingReminders({
+    required int withinDays,
+    required int limit,
   });
 
   Future<SubTask> crateApiTodosUpdateSubtask({
@@ -1143,6 +1153,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<List<UpcomingReminder>> crateApiRemindersSettleDueReminders({
+    required List<ShownReminder> shown,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_shown_reminder(shown, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 33,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_upcoming_reminder,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRemindersSettleDueRemindersConstMeta,
+        argValues: [shown],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRemindersSettleDueRemindersConstMeta =>
+      const TaskConstMeta(
+        debugName: "settle_due_reminders",
+        argNames: ["shown"],
+      );
+
+  @override
   Future<bool> crateApiSyncTestWebdavConnection({
     required String url,
     required String username,
@@ -1158,7 +1201,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 34,
             port: port_,
           );
         },
@@ -1180,6 +1223,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<List<UpcomingReminder>> crateApiRemindersUpcomingReminders({
+    required int withinDays,
+    required int limit,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(withinDays, serializer);
+          sse_encode_u_32(limit, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 35,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_list_upcoming_reminder,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRemindersUpcomingRemindersConstMeta,
+        argValues: [withinDays, limit],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRemindersUpcomingRemindersConstMeta =>
+      const TaskConstMeta(
+        debugName: "upcoming_reminders",
+        argNames: ["withinDays", "limit"],
+      );
+
+  @override
   Future<SubTask> crateApiTodosUpdateSubtask({
     required PlatformInt64 id,
     String? title,
@@ -1197,7 +1275,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 36,
             port: port_,
           );
         },
@@ -1339,6 +1417,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<ShownReminder> dco_decode_list_shown_reminder(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_shown_reminder).toList();
+  }
+
+  @protected
   List<SubTask> dco_decode_list_sub_task(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_sub_task).toList();
@@ -1354,6 +1438,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<TodoList> dco_decode_list_todo_list(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_todo_list).toList();
+  }
+
+  @protected
+  List<UpcomingReminder> dco_decode_list_upcoming_reminder(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_upcoming_reminder).toList();
   }
 
   @protected
@@ -1413,6 +1503,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Int64List? dco_decode_opt_list_prim_i_64_strict(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_list_prim_i_64_strict(raw);
+  }
+
+  @protected
+  ShownReminder dco_decode_shown_reminder(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return ShownReminder(
+      todoId: dco_decode_i_64(arr[0]),
+      fireAt: dco_decode_String(arr[1]),
+    );
   }
 
   @protected
@@ -1635,6 +1737,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  UpcomingReminder dco_decode_upcoming_reminder(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
+    return UpcomingReminder(
+      todoId: dco_decode_i_64(arr[0]),
+      title: dco_decode_String(arr[1]),
+      body: dco_decode_String(arr[2]),
+      fireAt: dco_decode_String(arr[3]),
+    );
+  }
+
+  @protected
   String sse_decode_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_list_prim_u_8_strict(deserializer);
@@ -1769,6 +1885,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  List<ShownReminder> sse_decode_list_shown_reminder(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <ShownReminder>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_shown_reminder(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
   List<SubTask> sse_decode_list_sub_task(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -1800,6 +1930,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <TodoList>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_todo_list(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<UpcomingReminder> sse_decode_list_upcoming_reminder(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <UpcomingReminder>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_upcoming_reminder(deserializer));
     }
     return ans_;
   }
@@ -1888,6 +2032,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     } else {
       return null;
     }
+  }
+
+  @protected
+  ShownReminder sse_decode_shown_reminder(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_todoId = sse_decode_i_64(deserializer);
+    var var_fireAt = sse_decode_String(deserializer);
+    return ShownReminder(todoId: var_todoId, fireAt: var_fireAt);
   }
 
   @protected
@@ -2167,6 +2319,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  UpcomingReminder sse_decode_upcoming_reminder(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_todoId = sse_decode_i_64(deserializer);
+    var var_title = sse_decode_String(deserializer);
+    var var_body = sse_decode_String(deserializer);
+    var var_fireAt = sse_decode_String(deserializer);
+    return UpcomingReminder(
+      todoId: var_todoId,
+      title: var_title,
+      body: var_body,
+      fireAt: var_fireAt,
+    );
+  }
+
+  @protected
   void sse_encode_String(String self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(utf8.encoder.convert(self), serializer);
@@ -2320,6 +2487,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_list_shown_reminder(
+    List<ShownReminder> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_shown_reminder(item, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_list_sub_task(List<SubTask> self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.length, serializer);
@@ -2349,6 +2528,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_todo_list(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_upcoming_reminder(
+    List<UpcomingReminder> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_upcoming_reminder(item, serializer);
     }
   }
 
@@ -2433,6 +2624,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     if (self != null) {
       sse_encode_list_prim_i_64_strict(self, serializer);
     }
+  }
+
+  @protected
+  void sse_encode_shown_reminder(ShownReminder self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_64(self.todoId, serializer);
+    sse_encode_String(self.fireAt, serializer);
   }
 
   @protected
@@ -2601,5 +2799,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @protected
   void sse_encode_unit(void self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
+  }
+
+  @protected
+  void sse_encode_upcoming_reminder(
+    UpcomingReminder self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_64(self.todoId, serializer);
+    sse_encode_String(self.title, serializer);
+    sse_encode_String(self.body, serializer);
+    sse_encode_String(self.fireAt, serializer);
   }
 }

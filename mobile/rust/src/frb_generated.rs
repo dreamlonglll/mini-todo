@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 750718484;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 271333461;
 
 // Section: executor
 
@@ -1103,6 +1103,40 @@ fn wire__crate__api__todos__set_todo_quadrant_impl(
         },
     )
 }
+fn wire__crate__api__reminders__settle_due_reminders_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "settle_due_reminders",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_shown =
+                <Vec<crate::api::reminders::ShownReminder>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::reminders::settle_due_reminders(api_shown)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__sync__test_webdav_connection_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1136,6 +1170,41 @@ fn wire__crate__api__sync__test_webdav_connection_impl(
                         api_username,
                         api_password,
                     )?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__reminders__upcoming_reminders_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "upcoming_reminders",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_within_days = <u32>::sse_decode(&mut deserializer);
+            let api_limit = <u32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok =
+                        crate::api::reminders::upcoming_reminders(api_within_days, api_limit)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1390,6 +1459,20 @@ impl SseDecode for Vec<u8> {
     }
 }
 
+impl SseDecode for Vec<crate::api::reminders::ShownReminder> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::reminders::ShownReminder>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::models::SubTask> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -1421,6 +1504,20 @@ impl SseDecode for Vec<crate::api::models::TodoList> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::models::TodoList>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::reminders::UpcomingReminder> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::reminders::UpcomingReminder>::sse_decode(
+                deserializer,
+            ));
         }
         return ans_;
     }
@@ -1517,6 +1614,18 @@ impl SseDecode for Option<Vec<i64>> {
         } else {
             return None;
         }
+    }
+}
+
+impl SseDecode for crate::api::reminders::ShownReminder {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_todoId = <i64>::sse_decode(deserializer);
+        let mut var_fireAt = <String>::sse_decode(deserializer);
+        return crate::api::reminders::ShownReminder {
+            todo_id: var_todoId,
+            fire_at: var_fireAt,
+        };
     }
 }
 
@@ -1825,6 +1934,22 @@ impl SseDecode for () {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {}
 }
 
+impl SseDecode for crate::api::reminders::UpcomingReminder {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_todoId = <i64>::sse_decode(deserializer);
+        let mut var_title = <String>::sse_decode(deserializer);
+        let mut var_body = <String>::sse_decode(deserializer);
+        let mut var_fireAt = <String>::sse_decode(deserializer);
+        return crate::api::reminders::UpcomingReminder {
+            todo_id: var_todoId,
+            title: var_title,
+            body: var_body,
+            fire_at: var_fireAt,
+        };
+    }
+}
+
 fn pde_ffi_dispatcher_primary_impl(
     func_id: i32,
     port: flutter_rust_bridge::for_generated::MessagePort,
@@ -1865,10 +1990,19 @@ fn pde_ffi_dispatcher_primary_impl(
         30 => wire__crate__api__lists__set_list_view_mode_impl(port, ptr, rust_vec_len, data_len),
         31 => wire__crate__api__todos__set_todo_completed_impl(port, ptr, rust_vec_len, data_len),
         32 => wire__crate__api__todos__set_todo_quadrant_impl(port, ptr, rust_vec_len, data_len),
-        33 => {
+        33 => wire__crate__api__reminders__settle_due_reminders_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        34 => {
             wire__crate__api__sync__test_webdav_connection_impl(port, ptr, rust_vec_len, data_len)
         }
-        34 => wire__crate__api__todos__update_subtask_impl(port, ptr, rust_vec_len, data_len),
+        35 => {
+            wire__crate__api__reminders__upcoming_reminders_impl(port, ptr, rust_vec_len, data_len)
+        }
+        36 => wire__crate__api__todos__update_subtask_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1992,6 +2126,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::app::OpenedDatabase>
     for crate::api::app::OpenedDatabase
 {
     fn into_into_dart(self) -> crate::api::app::OpenedDatabase {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::reminders::ShownReminder {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.todo_id.into_into_dart().into_dart(),
+            self.fire_at.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::reminders::ShownReminder
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::reminders::ShownReminder>
+    for crate::api::reminders::ShownReminder
+{
+    fn into_into_dart(self) -> crate::api::reminders::ShownReminder {
         self
     }
 }
@@ -2303,6 +2458,29 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::todos::TodoOriginal>
         self
     }
 }
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::reminders::UpcomingReminder {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.todo_id.into_into_dart().into_dart(),
+            self.title.into_into_dart().into_dart(),
+            self.body.into_into_dart().into_dart(),
+            self.fire_at.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::reminders::UpcomingReminder
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::reminders::UpcomingReminder>
+    for crate::api::reminders::UpcomingReminder
+{
+    fn into_into_dart(self) -> crate::api::reminders::UpcomingReminder {
+        self
+    }
+}
 
 impl SseEncode for String {
     // Codec=Sse (Serialization based), see doc to use other codecs
@@ -2399,6 +2577,16 @@ impl SseEncode for Vec<u8> {
     }
 }
 
+impl SseEncode for Vec<crate::api::reminders::ShownReminder> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::reminders::ShownReminder>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::models::SubTask> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2425,6 +2613,16 @@ impl SseEncode for Vec<crate::api::models::TodoList> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::models::TodoList>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::reminders::UpcomingReminder> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::reminders::UpcomingReminder>::sse_encode(item, serializer);
         }
     }
 }
@@ -2510,6 +2708,14 @@ impl SseEncode for Option<Vec<i64>> {
         if let Some(value) = self {
             <Vec<i64>>::sse_encode(value, serializer);
         }
+    }
+}
+
+impl SseEncode for crate::api::reminders::ShownReminder {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i64>::sse_encode(self.todo_id, serializer);
+        <String>::sse_encode(self.fire_at, serializer);
     }
 }
 
@@ -2715,6 +2921,16 @@ impl SseEncode for u8 {
 impl SseEncode for () {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {}
+}
+
+impl SseEncode for crate::api::reminders::UpcomingReminder {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i64>::sse_encode(self.todo_id, serializer);
+        <String>::sse_encode(self.title, serializer);
+        <String>::sse_encode(self.body, serializer);
+        <String>::sse_encode(self.fire_at, serializer);
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]

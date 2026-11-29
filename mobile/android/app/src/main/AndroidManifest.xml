@@ -2,6 +2,14 @@
     <!-- WebDAV 同步、法定节假日数据（raw.githubusercontent.com）。debug / profile 清单里也有，
          但 release 构建只合并 main 清单，必须写在这里 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 提醒通知（flutter_local_notifications）：
+         - POST_NOTIFICATIONS：Android 13+ 发通知要用户授权（插件清单里也有，这里写明）；第一次有带提醒的待办时请求
+         - RECEIVE_BOOT_COMPLETED：开机后由插件的 ScheduledNotificationBootReceiver 重新排闹钟
+         - SCHEDULE_EXACT_ALARM：精确闹钟，Android 14 起新装默认不允许，设置页「提醒」里引导用户授权；没有时退回非精确。
+           不用 USE_EXACT_ALARM（应用商店只允许闹钟 / 日历类应用申请） -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <application
         android:label="Mini Todo"
         android:name="${applicationName}"
@@ -28,6 +36,20 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
+        <!-- 提醒通知：到点弹出定时通知；开机 / App 升级后重新排（flutter_local_notifications 要求由 App 声明） -->
+        <receiver
+            android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+        <receiver
+            android:exported="false"
+            android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+        </receiver>
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
