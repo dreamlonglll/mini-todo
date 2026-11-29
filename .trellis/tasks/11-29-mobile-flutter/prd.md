@@ -1,0 +1,78 @@
+# 手机版（Flutter + flutter_rust_bridge，复用 mini-todo-core）
+
+> 2026-11-29 立项。用户决定：Flutter；Flutter SDK 在 `E:\SDK\FlutterSDK`，Android SDK 沿用 `C:\Program Files (x86)\Android\android-sdk`；
+> 测试设备 MuMu 模拟器（Android 15 / API 35，x86_64 + arm64 转译，adb `127.0.0.1:16416`）；第一版范围 = 核心功能；iOS 先不做。
+
+## 1. 目标
+
+在 Android 上做一个 mini-todo 客户端，作为同步网络里的又一台设备：同一个 WebDAV `sync-data.json.gz`、同一套合并规则、同一份数据库结构，
+和 PC（3.1.x）、cloud 互相同步、互不破坏。
+
+## 2. 架构
+
+```
+mobile/                         Flutter 工程（Android 先行；ios/ 目录保留，暂不维护）
+├── lib/                        Dart 界面与状态
+├── rust/                       桥接 crate mini_todo_mobile（不在 pc-gpui workspace 里，自己的 Cargo.lock，同 cloud/）
+│   └── src/api/*.rs            暴露给 Dart 的函数与 DTO（flutter_rust_bridge 2.13.0 生成 lib/src/rust/）
+└── rust_builder/               cargokit：gradle 构建时按 ABI 编译 rust/
+```
+
+- **业务逻辑全部在 `pc-gpui/crates/core`**（path 依赖）。桥接层只做：类型转换（core 模型 → DTO）、进程级 `Database` 单例、把阻塞调用
+  交给 flutter_rust_bridge 的线程池（Dart 侧拿到 `Future`）。**不在桥接层或 Dart 里重写**合并、时间规范化、清单兜底、重复提醒推算。
+- core 不加任何 flutter_rust_bridge 标注、不依赖 Flutter；PC 行为不变。为手机端做的 core 改动：
+  1. `db::paths::set_app_data_dir`：宿主指定数据根目录（`dirs` 在 Android 上拿不到）——已完成
+  2. `reqwest` 按平台分两份声明：PC 仍是系统 TLS；Android / iOS 用 rustls + webpki-roots（不认自签名 / 用户安装的根证书）——已完成
+  3. 需要时再加：重复提醒的"接下来几次触发时间"公开函数（手机端交给系统排通知用）
+- 桌面专属模块（收纳箱、窗口模式、屏幕组合）在手机上编译但不调用；数据库迁移照样建这些表（无害）。
+
+## 3. 数据与兼容
+
+- 数据目录：`getApplicationSupportDirectory()`（Android `/data/data/<包名>/files`），下有 `data.db`、`images/`、`backups/`、`holidays/`
+- 手机端是一台普通设备：`device_id` 自己生成；`window_prefs` 可复用 `list:<id>` 的 `view_mode` 记每个清单的列表 / 四象限（设备本地、不同步）
+- WebDAV 密码：core 在非 Windows 上明文存在本机库里；Android 的 App 私有目录有沙箱，第一版沿用，之后再评估 Keystore
+- 新增字段 / 设置键一律按 CLAUDE.md「维护检查清单」与 `.trellis/spec/pc-gpui/data-compat.md`；第一版不改数据结构
+
+## 4. 第一版范围（核心功能）
+
+| 功能 | 说明 |
+|---|---|
+| 多清单 | 抽屉切换清单；新建 / 改名 / 删除（默认清单不可删）；待办「移动到」别的清单 |
+| 列表 / 四象限 | 每个清单各自记视图；完成、置顶、拖动排序；已完成折叠在底部 |
+| 待办编辑 | 标题、描述（Markdown 源码 + 预览，图片 `minitodo-image://`）、颜色 / 优先级、象限、开始 / 截止 / 提醒、提前量、重复提醒、所属清单 |
+| 子任务 | 列表、增删改、完成、排序、Markdown 内容 |
+| 日历 | 月视图，农历 / 节气 / 节日（core `lunar`）、法定节假日（core `holiday`），按清单筛选，点某天看当天待办 / 新建 |
+| 提醒 | 系统本地通知（`flutter_local_notifications` 定时）；重复提醒；App 回到前台时推进已过点的提醒并重新排 |
+| 同步 | WebDAV 配置、测试连接、手动同步、自动同步（回到前台 + 编辑后去抖 + WorkManager 周期任务）、加密口令（E2EE） |
+| 设置 | 同步、通知、深色模式（跟随系统）、关于 |
+
+不做：收纳箱、窗口模式 / 嵌入桌面 / 吸附、托盘、开机自启、导入导出、子任务从文件导入、iOS（之后用 CI 的 macOS runner 补）。
+
+## 5. 分阶段
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| P0 环境 | Flutter 3.50.1 stable、NDK、Rust Android 目标、flutter_rust_bridge_codegen 2.13.0 | `flutter doctor` 的 Android 项通过 |
+| P1 打通 | core 两处改动；`mobile/` 脚手架 + 桥接 crate；清单 / 待办列表、新建、完成；WebDAV 设置 + 手动同步 | MuMu 上运行；与隔离数据目录的 PC debug 版经本地测试 WebDAV 互相同步（不碰真实数据） |
+| P2 界面 | 列表 / 四象限、编辑页（Markdown + 图片）、子任务、清单管理 | MuMu 上逐项手测 |
+| P3 日历 / 提醒 / 自动同步 | 日历、本地通知（含重复）、自动同步 | 通知在 App 被划掉后仍按时弹出；重复提醒推进正确 |
+| P4 收尾 | E2EE 口令、深色、图标、release 签名、CI 构建 APK、文档（CLAUDE.md / README） | `flutter build apk --release` 产物可安装 |
+
+## 5.1 进度（2026-11-29）
+
+- P0 环境：完成（Flutter 3.50.1、NDK 28.2.13676358 装在现有 SDK，经 junction `E:\SDK\AndroidSdk` 访问；flutter_rust_bridge 2.13.0；
+  Flutter 3.50 的 Material 在 `package:material_ui/material_ui.dart`）
+- P1 打通：完成。debug / release 都在 MuMu 上跑通；手机 ↔ 宿主机（同一套 core 的 `mobile/rust/examples/peer.rs`）经本地 wsgidav 双向同步
+  （增删改、清单、改名、移动清单、子任务、图片、墓碑）全部通过；PC 门槛全绿。细节与坑见 `notes-build.md`
+- P2 界面 + 日历 + 同步设置页：完成（四象限没有象限内排序 / 按落点插入）。`flutter analyze` 零问题、`flutter test` 66 个通过；
+  MuMu 上手点过首页 / 新建 / 详情 / 四象限 / 日历 / 设置。细节、与 PC 的差异见 `notes-ui.md`
+- 日历筛选持久化：新增 `calendar_filter` / `set_calendar_filter`（复用 `window_prefs` 的 `calendar` 记录，设备本地）
+- 发现并在修：core 新建待办 / 子任务用 SQLite 自增 id，两台设备离线各建一条会撞号、同步后一条被覆盖（PC 之间早已存在，手机更易触发）。
+  用户决定现在修：改用 `ids::new_id`（与清单、cloud 同一算法）
+- 下一步：P3 本地通知（含重复提醒）与自动同步；P4 收尾
+
+## 6. 验证
+
+- `pc-gpui/` 下 `cargo test --workspace --locked`、clippy 仍然全绿（core 改动不影响 PC）
+- `mobile/rust` 下 `cargo test`；`mobile/` 下 `flutter analyze`、`flutter test`
+- 同步互通：本机起测试 WebDAV（数据放在临时目录），PC debug 版用 `MINI_TODO_DATA_DIR` 隔离，双向增删改 + 清单 + 墓碑；**绝不连用户真实的 WebDAV / 数据目录**

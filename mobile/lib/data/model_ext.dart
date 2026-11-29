@@ -1,0 +1,100 @@
+// 生成的 DTO 没有 copyWith：本地副本做乐观更新（排序、完成、移动）时用这里的扩展。
+
+import 'repository.dart';
+
+/// 可空字段的 copyWith 需要区分"不改"与"改成 null"
+class Nullable<T> {
+  const Nullable(this.value);
+  final T? value;
+}
+
+extension TodoCopy on Todo {
+  Todo copyWith({
+    String? title,
+    Nullable<String>? description,
+    String? color,
+    int? quadrant,
+    bool? completed,
+    int? sortOrder,
+    Nullable<int>? listId,
+    List<SubTask>? subtasks,
+  }) => Todo(
+    id: id,
+    title: title ?? this.title,
+    description: description == null ? this.description : description.value,
+    color: color ?? this.color,
+    quadrant: quadrant ?? this.quadrant,
+    notifyAt: notifyAt,
+    notifyBefore: notifyBefore,
+    notified: notified,
+    completed: completed ?? this.completed,
+    sortOrder: sortOrder ?? this.sortOrder,
+    startTime: startTime,
+    endTime: endTime,
+    createdAt: createdAt,
+    updatedAt: updatedAt,
+    repeatEnabled: repeatEnabled,
+    repeatType: repeatType,
+    repeatInterval: repeatInterval,
+    repeatWeekdays: repeatWeekdays,
+    repeatMonthDay: repeatMonthDay,
+    listId: listId == null ? this.listId : listId.value,
+    listUpdatedAt: listUpdatedAt,
+    subtasks: subtasks ?? this.subtasks,
+  );
+
+  /// 子任务完成数
+  int get doneSubtasks => subtasks.where((s) => s.completed).length;
+}
+
+extension SubTaskCopy on SubTask {
+  SubTask copyWith({
+    String? title,
+    Nullable<String>? content,
+    bool? completed,
+    int? sortOrder,
+  }) => SubTask(
+    id: id,
+    parentId: parentId,
+    title: title ?? this.title,
+    content: content == null ? this.content : content.value,
+    completed: completed ?? this.completed,
+    sortOrder: sortOrder ?? this.sortOrder,
+    createdAt: createdAt,
+    updatedAt: updatedAt,
+  );
+}
+
+extension SyncSettingsCopy on SyncSettings {
+  SyncSettings copyWith({
+    String? webdavUrl,
+    String? webdavUsername,
+    String? webdavPassword,
+    bool? clearPassword,
+    String? syncPassphrase,
+    bool? clearSyncPassphrase,
+  }) => SyncSettings(
+    webdavUrl: webdavUrl ?? this.webdavUrl,
+    webdavUsername: webdavUsername ?? this.webdavUsername,
+    webdavPassword: webdavPassword ?? this.webdavPassword,
+    hasPassword: hasPassword,
+    autoSync: autoSync,
+    syncInterval: syncInterval,
+    lastSyncAt: lastSyncAt,
+    deviceId: deviceId,
+    clearPassword: clearPassword ?? this.clearPassword,
+    syncPassphrase: syncPassphrase ?? this.syncPassphrase,
+    hasSyncPassphrase: hasSyncPassphrase,
+    clearSyncPassphrase: clearSyncPassphrase ?? this.clearSyncPassphrase,
+  );
+}
+
+/// 按 `sortOrder` 稳定排序（同序保持原顺序，同 PC `sort_by_key`）
+List<T> stableSortBy<T>(List<T> items, int Function(T) key) {
+  final indexed = items.asMap().entries.toList()
+    ..sort((a, b) {
+      final c = key(a.value).compareTo(key(b.value));
+      return c != 0 ? c : a.key.compareTo(b.key);
+    });
+  return [for (final e in indexed) e.value];
+}
