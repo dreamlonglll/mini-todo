@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mini_todo/app.dart';
+import 'package:mini_todo/services/auto_sync.dart';
 import 'package:mini_todo/services/platform_services.dart';
 import 'package:mini_todo/services/reminder_scheduler.dart';
 import 'package:mini_todo/state/app_state.dart';
@@ -69,6 +70,7 @@ Future<void> pumpPage(
   Widget page, {
   FakeServices? services,
   ReminderScheduler? reminders,
+  AutoSyncController? autoSync,
 }) async {
   usePhoneScreen(tester);
   await tester.pumpWidget(
@@ -77,6 +79,7 @@ Future<void> pumpPage(
         ChangeNotifierProvider<AppState>.value(value: state),
         Provider<PlatformServices>.value(value: services ?? FakeServices()),
         Provider<ReminderScheduler?>.value(value: reminders),
+        Provider<AutoSyncController?>.value(value: autoSync),
       ],
       child: MaterialApp(
         theme: buildTheme(Brightness.light),

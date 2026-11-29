@@ -5,6 +5,7 @@
 //! ```text
 //! cargo run --example peer -- <数据目录> setup <url> <用户名> <密码>
 //! cargo run --example peer -- <数据目录> sync | dump | verify-phone | mutate | verify-final
+//! cargo run --example peer -- <数据目录> add <标题> [提醒时刻]      # 手动测自动同步 / 后台同步：新建一条待办（再 sync）
 //! ```
 //!
 //! **只能指向临时数据目录与测试 WebDAV**：数据目录必须是一个新的空目录或之前由 peer 建的目录（里面有
@@ -61,13 +62,39 @@ fn run() -> Result<(), String> {
         ("verify-phone", []) => verify_phone(&db),
         ("mutate", []) => mutate(&db),
         ("verify-final", []) => verify_final(&db),
+        ("add", [title]) => add(&db, title, None),
+        ("add", [title, notify_at]) => add(&db, title, Some(notify_at)),
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "用法: peer <数据目录> setup <url> <用户名> <密码> | sync | dump | verify-phone | mutate | verify-final"
+    "用法: peer <数据目录> setup <url> <用户名> <密码> | sync | dump | verify-phone | mutate | verify-final \
+     | add <标题> [提醒时刻 YYYY-MM-DD HH:MM:SS]"
         .into()
+}
+
+/// 手动测试用（自动同步 / 后台同步）：在默认清单新建一条待办，可带提醒；之后 `sync` 推上去
+fn add(db: &Database, title: &str, notify_at: Option<&str>) -> Result<(), String> {
+    let created = todo::create(
+        db,
+        &CreateTodoRequest {
+            title: title.into(),
+            description: None,
+            color: "#409EFF".into(),
+            quadrant: 4,
+            notify_at: notify_at.map(str::to_string),
+            notify_before: Some(0),
+            start_time: None,
+            end_time: None,
+            list_id: Some(1),
+        },
+    )?;
+    println!(
+        "add：待办 {}「{}」 提醒 {:?}",
+        created.id, created.title, created.notify_at
+    );
+    Ok(())
 }
 
 /// 只接受新的空目录或 peer 自己建过的目录

@@ -56,7 +56,7 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
 | P0 环境 | Flutter 3.50.1 stable、NDK、Rust Android 目标、flutter_rust_bridge_codegen 2.13.0 | `flutter doctor` 的 Android 项通过 |
 | P1 打通 | core 两处改动；`mobile/` 脚手架 + 桥接 crate；清单 / 待办列表、新建、完成；WebDAV 设置 + 手动同步 | MuMu 上运行；与隔离数据目录的 PC debug 版经本地测试 WebDAV 互相同步（不碰真实数据） |
 | P2 界面 | 列表 / 四象限、编辑页（Markdown + 图片）、子任务、清单管理 | MuMu 上逐项手测 |
-| P3 日历 / 提醒 / 自动同步 | 日历、本地通知（含重复）、自动同步 | 通知在 App 被划掉后仍按时弹出；重复提醒推进正确 |
+| P3 日历 / 提醒 / 自动同步 | 日历、本地通知（含重复）、自动同步（前台 + WorkManager） | 通知在 App 被划掉后仍按时弹出；重复提醒推进正确；修改几秒内推上去、后台周期任务能把别的设备建的提醒排上 |
 | P4 收尾 | E2EE 口令、深色、图标、release 签名、CI 构建 APK、文档（CLAUDE.md / README） | `flutter build apk --release` 产物可安装 |
 
 ## 5.1 进度（2026-11-29）
@@ -81,7 +81,12 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
 - release 签名（P4 的一部分）：完成。正式密钥库在维护者本机（别名 `mini-todo`，证书 SHA-256 `FF:F5:A7:…:D0:0A`，全文见 `mobile/README.md`），
   gradle 读 `android/key.properties`（不提交；没有时退回 debug 签名并警告）。`flutter build apk --release` 用 `apksigner` 验证为正式证书（v2）；
   MuMu 上卸载 debug 包后装 release 包实测：R8 下排程正常、首次带提醒的待办弹出通知权限框、非精确闹钟在窗口内（15:33:15）弹出
-- 下一步：P3 自动同步；P4 其余（CI 构建 APK 与 Secrets、按 ABI 分包、图标、文档）
+- P3 自动同步：完成。前台（启动、回到前台、本地修改去抖 3 秒 / 最多 15 秒、按间隔定时、离开前台时推送没同步的修改，失败段只提示一次）+
+  后台 WorkManager 周期任务（workmanager 0.10.10，`max(15, 间隔)` 分钟、需联网）；后台任务在 App 进程里另起 isolate，经 `IsolateNameServer`
+  与界面协调（界面在前台 → 跳过；在后台 → 转交界面；不在 → 自己打开数据库、同步、重排提醒），同一时刻只有一方排提醒。设置页「自动同步」开关与
+  「同步间隔」（本机设置，与 PC 同一组键）。`flutter test` 102 个通过、`flutter analyze` 零问题。MuMu 实测见 `notes-sync.md` 第 5 节；
+  已知：App 被划掉后 MuMu（与国产 ROM 一样）不让后台任务拉起进程，要等用户再打开 App
+- 下一步：P4 其余（CI 构建 APK 与 Secrets、按 ABI 分包、图标、文档）→ 发版
 
 ## 6. 验证
 

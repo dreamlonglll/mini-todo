@@ -1,7 +1,9 @@
 // 设置页（PC `windows/settings/data.rs` 的「云同步」与「关于」的手机版）：WebDAV 地址 / 用户名 / 密码（已保存时显示占位、
 // 留空保留；可清除）、测试连接、保存、立即同步、上次同步时间与结果；高级：端到端加密口令（留空保留 / 清除）、
-// 「用云端覆盖本地」「用本地覆盖云端」（二次确认）；关于（版本）。文案照搬 PC。
-// 自动同步这一版不做（下一阶段）。「提醒」区（通知 / 精确闹钟权限、测试通知）在 reminder_settings.dart。
+// 「用云端覆盖本地」「用本地覆盖云端」（二次确认）；自动同步开关与间隔（改了立即保存，同 PC）；关于（版本）。文案照搬 PC。
+// 每次保存成功后让 [AutoSyncController] 按新设置重建。「提醒」区（通知 / 精确闹钟权限、测试通知）在 reminder_settings.dart。
+
+import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
@@ -10,6 +12,7 @@ import '../../data/model_ext.dart';
 import '../../data/repository.dart';
 import '../../logic/datetime.dart';
 import '../../logic/todo_logic.dart';
+import '../../services/auto_sync.dart';
 import '../../state/app_state.dart';
 import '../editor/editor_widgets.dart';
 import '../ep_icon.dart';
@@ -96,8 +99,8 @@ class _SettingsPageState extends State<SettingsPage> {
     clearSyncPassphrase: clearPassphrase,
   );
 
-  /// 保存整个表单 → 重新读取（刷新 hasPassword、清空密码框）
-  Future<void> _persist(
+  /// 保存整个表单 → 重新读取（刷新 hasPassword、清空密码框）→ 自动同步按新设置重建。返回是否保存成功
+  Future<bool> _persist(
     String successText, {
     bool clearPassword = false,
     bool clearPassphrase = false,
@@ -106,18 +109,47 @@ class _SettingsPageState extends State<SettingsPage> {
       clearPassword: clearPassword,
       clearPassphrase: clearPassphrase,
     );
-    if (settings == null || _saving) return;
+    if (settings == null || _saving) return false;
+    final autoSync = context.read<AutoSyncController?>();
     setState(() => _saving = true);
     try {
       await _state.repo.saveSyncSettings(settings);
+      unawaited(autoSync?.reload());
       final fresh = await _state.repo.getSyncSettings();
-      if (!mounted) return;
+      if (!mounted) return true;
       setState(() => _apply(fresh));
       showMessage(context, successText, kind: MessageKind.success);
+      return true;
     } catch (e) {
       if (mounted) showError(context, '保存同步设置失败', e);
+      return false;
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  /// 自动同步开关 / 间隔：改了立即保存（连同表单里的其它内容，同 PC），失败改回去
+  Future<void> _saveAutoSync({bool? enabled, int? interval}) async {
+    final before = _settings;
+    if (before == null || _saving) return;
+    setState(
+      () => _settings = before.copyWith(
+        autoSync: enabled ?? before.autoSync,
+        syncInterval: interval ?? before.syncInterval,
+      ),
+    );
+    final text = switch (enabled) {
+      true => '已开启自动同步',
+      false => '已关闭自动同步',
+      null => '同步间隔已保存',
+    };
+    if (!await _persist(text) && mounted) {
+      setState(
+        () => _settings = _settings?.copyWith(
+          autoSync: before.autoSync,
+          syncInterval: before.syncInterval,
+        ),
+      );
     }
   }
 
@@ -361,12 +393,63 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
       ),
+      const SizedBox(height: 4),
+      ..._autoSyncRows(colors),
       const SizedBox(height: 12),
       FilledButton.tonalIcon(
         onPressed: _running != null ? null : () => _runSync(_SyncAction.sync),
         icon: const EpIcon(Ep.refresh, size: 16),
         label: Text(_running == _SyncAction.sync ? '同步中...' : '立即同步'),
       ),
+    ];
+  }
+
+  List<Widget> _autoSyncRows(AppColors colors) {
+    final settings = _settings;
+    if (settings == null) return const [];
+    final interval = settings.syncInterval;
+    final options = {...kSyncIntervals, interval}.toList()..sort();
+    final background = backgroundSyncFrequency(interval).inMinutes;
+    return [
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('自动同步'),
+        subtitle: Text(
+          '定时自动与云端合并同步',
+          style: TextStyle(
+            fontSize: FontSizes.meta,
+            color: colors.textTertiary,
+          ),
+        ),
+        value: settings.autoSync,
+        onChanged: _saving ? null : (value) => _saveAutoSync(enabled: value),
+      ),
+      if (settings.autoSync) ...[
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('同步间隔'),
+          trailing: DropdownButton<int>(
+            value: interval,
+            underline: const SizedBox.shrink(),
+            items: [
+              for (final m in options)
+                DropdownMenuItem(value: m, child: Text('$m 分钟')),
+            ],
+            onChanged: _saving
+                ? null
+                : (value) {
+                    if (value != null && value != interval) {
+                      _saveAutoSync(interval: value);
+                    }
+                  },
+          ),
+        ),
+        _hint(
+          '打开或回到 App、修改待办后也会同步；App 在后台时由系统安排，约每 $background 分钟一次'
+          '（最短 15 分钟，省电模式或系统的后台限制下可能推迟）',
+          colors,
+        ),
+      ],
     ];
   }
 

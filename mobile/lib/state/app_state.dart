@@ -320,9 +320,13 @@ class AppState extends ChangeNotifier {
     _entries = List.unmodifiable(list);
   }
 
+  /// 参与同步的数据写成功之后（待办、子任务、清单；不含视图、日历筛选这类设备本地数据）：自动同步据此去抖推送
+  void Function()? onLocalWrite;
+
   void _afterWrite() {
     _notify();
     unawaited(reload());
+    onLocalWrite?.call();
   }
 
   /// 新建待办（建到 `form.listId`）
@@ -681,6 +685,9 @@ class AppState extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------------
+
+  /// 后台出错的提示（自动同步失败等），经 [errors] 显示在首页
+  void reportError(String text) => _emitError(text);
 
   void _emitError(String text) {
     if (!_disposed) _errors.add(text);

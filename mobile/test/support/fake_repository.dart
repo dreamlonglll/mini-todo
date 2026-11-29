@@ -1,10 +1,12 @@
 // 测试用的内存 Repository：行为按 Rust 侧的语义简化实现（有效清单兜底到 1、新建排最前、删除清单把待办移到 1……），
 // 并记录调用，便于断言界面传给 Rust 的参数。`failures` 里登记的方法下一次调用时抛出对应的错误（中文字符串，同 Rust）。
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:mini_todo/data/model_ext.dart';
 import 'package:mini_todo/data/repository.dart';
+import 'package:mini_todo/services/auto_sync.dart';
 
 TodoList makeList(int id, String name, {int sortOrder = 0}) => TodoList(
   id: id,
@@ -141,6 +143,9 @@ class FakeRepository implements TodoRepository {
   SyncSettings? savedSettings;
   SyncOutcome? syncOutcome;
   final List<SyncKind> syncKinds = [];
+
+  /// 给出时同步要等它完成才返回（模拟在途的同步）
+  Completer<void>? syncGate;
 
   List<LunarDay> Function(String start, int count)? lunar;
   final Map<int, List<HolidayInfo>> holidays = {};
@@ -460,6 +465,8 @@ class FakeRepository implements TodoRepository {
   @override
   Future<SyncOutcome> runSync(SyncKind kind) async {
     syncKinds.add(kind);
+    final gate = syncGate;
+    if (gate != null) await gate.future;
     _maybeFail('runSync');
     return syncOutcome ??
         SyncOutcome(
@@ -531,4 +538,16 @@ class FakeRepository implements TodoRepository {
     due = [];
     return result;
   }
+}
+
+/// 后台周期同步的假实现：只记调用
+class FakeBackground implements BackgroundSyncScheduler {
+  final List<String> calls = [];
+
+  @override
+  Future<void> schedule(Duration frequency) async =>
+      calls.add('schedule ${frequency.inMinutes}');
+
+  @override
+  Future<void> cancel() async => calls.add('cancel');
 }

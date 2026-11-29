@@ -50,6 +50,8 @@ dependencies:
   timezone: ^0.11.2
   flutter_timezone: ^5.1.1
   shared_preferences: ^2.5.6
+  # 后台周期同步（Android WorkManager）。精确钉版本：后台任务的引擎 / 握手细节随版本变过，升级时要在真机上重测
+  workmanager: 0.10.10
 
 dev_dependencies:
   flutter_test:

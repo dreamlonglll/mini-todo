@@ -2,7 +2,7 @@
 
 Flutter 3.50 + flutter_rust_bridge 2.13.0。业务逻辑全部复用 PC 的 `pc-gpui/crates/core`（mini-todo-core），与 PC、cloud 共用同一个
 WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trellis/tasks/11-29-mobile-flutter/prd.md`，构建的坑见同目录 `notes-build.md`，
-界面说明见 `notes-ui.md`，提醒通知见 `notes-reminders.md`。
+界面说明见 `notes-ui.md`，提醒通知见 `notes-reminders.md`，自动同步见 `notes-sync.md`。
 
 ## 目录
 
@@ -10,6 +10,9 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 |---|---|
 | `lib/` | 界面（`ui/`）、状态（`state/app_state.dart`）、`TodoRepository`（`data/`，界面与 Rust 绑定之间的一层）、纯 Dart 逻辑（`logic/`） |
 | `lib/services/reminder_scheduler.dart` | 提醒通知：core 算触发时刻（`upcoming_reminders`）→ 系统排程（flutter_local_notifications / AlarmManager）；回到 App 时结算已到期的（`settle_due_reminders`，系统弹过的静默推进、没弹过的补弹）；平台抽象 `notification_platform.dart`、本机记录 `reminder_store.dart` |
+| `lib/services/auto_sync.dart` | 自动同步（前台）：启动、回到前台、本地修改去抖 3 秒、前台定时、离开前台时推送没同步的修改；失败段只提示一次 |
+| `lib/services/background_sync.dart` | 后台周期同步（WorkManager，`max(15, 间隔)` 分钟、需联网）：任务入口 `backgroundSyncDispatcher`；界面在后台时转交界面，界面不在时自己打开数据库、同步、重排提醒 |
+| `lib/services/isolate_bridge.dart` | 界面 isolate 与后台任务 isolate 的协调（`IsolateNameServer`）：同一时刻只有一方排提醒 |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开数据库、读数据、拉节假日（验证 Android 上的 rustls / 网络权限） |
 | `rust/` | 桥接 crate `mini_todo_mobile`（独立 Cargo 工程，path 依赖 core；`Cargo.lock` 与 pc-gpui 保持同版本，不要随手 `cargo update`） |
@@ -52,3 +55,8 @@ flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37�
 （POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM）、接收器与 core library desugaring 已配好；
 **不要**加 `USE_EXACT_ALARM`（应用商店只允许闹钟 / 日历类应用）。模拟"从最近任务划掉"用 `adb shell am stack remove <任务 id>`，
 不能用 `am force-stop`（会清掉闹钟）。
+
+workmanager 0.10.10（compileSdk 35）：插件清单自带 `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SHORT_SERVICE`（加急任务用，本 App 不用；
+都是普通权限，不弹框）。周期任务不能提前强制执行（`cmd jobscheduler run -f` 会被 WorkManager 以"执行早于计划"推迟），手测要等到
+下一个周期（登记后第一次会立即执行一次）；WorkManager 的作业在命名空间 `androidx.work.systemjobscheduler` 里，强制执行要带
+`-n androidx.work.systemjobscheduler`。

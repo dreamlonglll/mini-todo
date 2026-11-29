@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mini_todo/data/repository.dart';
 import 'package:mini_todo/logic/calendar_logic.dart';
 import 'package:mini_todo/logic/datetime.dart';
+import 'package:mini_todo/services/auto_sync.dart';
 import 'package:mini_todo/ui/calendar/calendar_page.dart';
 import 'package:mini_todo/ui/editor/editor_page.dart';
 import 'package:mini_todo/ui/markdown/markdown_actions.dart';
@@ -134,6 +135,56 @@ void main() {
       expect(saved.clearPassword, isFalse);
       expect(saved.deviceId, 'device-1');
       expect(find.text('同步设置已保存'), findsOneWidget);
+    });
+
+    testWidgets('自动同步：开关与间隔改了立即保存，自动同步按新设置重建；保存失败改回去', (tester) async {
+      final repo = FakeRepository()
+        ..syncSettings = const SyncSettings(
+          webdavUrl: 'https://dav.example.com/',
+          webdavUsername: 'bob',
+          webdavPassword: '',
+          hasPassword: true,
+          autoSync: false,
+          syncInterval: 15,
+          deviceId: 'device-1',
+          clearPassword: false,
+          syncPassphrase: '',
+          hasSyncPassphrase: false,
+          clearSyncPassphrase: false,
+        );
+      final state = await loadedState(repo);
+      final background = FakeBackground();
+      final autoSync = AutoSyncController(state: state, background: background);
+      await autoSync.start();
+      await pumpPage(tester, state, const SettingsPage(), autoSync: autoSync);
+      expect(find.text('同步间隔'), findsNothing);
+
+      await tester.tap(find.text('自动同步'));
+      await tester.pumpAndSettle();
+      expect(repo.savedSettings!.autoSync, isTrue);
+      expect(find.text('已开启自动同步'), findsOneWidget);
+      expect(autoSync.enabled, isTrue);
+      expect(background.calls.last, 'schedule 15');
+      expect(repo.syncKinds, [SyncKind.auto], reason: '刚打开时立即同步一次');
+      expect(find.text('同步间隔'), findsOneWidget);
+      expect(find.textContaining('约每 15 分钟一次'), findsOneWidget);
+
+      await tester.tap(find.text('15 分钟'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('60 分钟').last);
+      await tester.pumpAndSettle();
+      expect(repo.savedSettings!.syncInterval, 60);
+      expect(background.calls.last, 'schedule 60');
+      expect(find.textContaining('约每 60 分钟一次'), findsOneWidget);
+
+      repo.failures['saveSyncSettings'] = '磁盘已满';
+      await tester.tap(find.text('自动同步'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('保存同步设置失败'), findsOneWidget);
+      final toggle = tester.widget<SwitchListTile>(find.byType(SwitchListTile));
+      expect(toggle.value, isTrue, reason: '保存失败：开关改回去');
+      expect(autoSync.enabled, isTrue);
+      autoSync.dispose(); // 停掉前台定时器
     });
 
     testWidgets('用云端覆盖本地：二次确认后执行', (tester) async {

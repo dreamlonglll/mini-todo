@@ -50,6 +50,7 @@ class ReminderScheduler {
     DateTime Function()? clock,
     this.debounce = const Duration(seconds: 2),
     this.foregroundTick = const Duration(minutes: 1),
+    this.askPermission = true,
   }) : _clock = clock ?? DateTime.now;
 
   /// 往后排多少天
@@ -68,6 +69,11 @@ class ReminderScheduler {
   final ReminderStore store;
   final Duration debounce;
   final Duration foregroundTick;
+
+  /// 第一次有带提醒的待办时是否请求通知权限。后台任务（没有界面、请求不了）里为 false，
+  /// 不占用"只自动请求一次"的机会
+  final bool askPermission;
+
   final DateTime Function() _clock;
 
   Future<void>? _started;
@@ -356,7 +362,7 @@ class ReminderScheduler {
 
   /// 第一次有带提醒的待办时请求一次通知权限（不在启动时无条件弹框）
   Future<void> _maybeAskPermission() async {
-    if (!_hasReminders || _disposed) return;
+    if (!askPermission || !_hasReminders || _disposed) return;
     final ask = await _locked(() async {
       final data = await store.load();
       if (data.permissionAsked) return false;
