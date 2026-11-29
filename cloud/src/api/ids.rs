@@ -1,4 +1,5 @@
-//! 新建记录的 id：与 PC 端 `INTEGER PRIMARY KEY AUTOINCREMENT` 共用一个 i64 命名空间。
+//! 新建记录的 id（待办、子任务、清单）：与 PC 端共用一个 i64 命名空间，算法与常量在共享协议 crate
+//! `mini_todo_protocol::ids`，PC core 的新建待办 / 子任务 / 清单用的是同一个 `new_id`。
 //!
 //! 取值 = 当前 UNIX 毫秒 × 1000 + 随机 0..999：
 //! - 大致按时间递增（毫秒分量），同一毫秒内的并发靠随机后缀区分；真撞上已有 id 时
@@ -8,8 +9,9 @@
 //!   2^53 − 1 ≈ 9.007e15，否则 `JSON.parse` 丢精度、id 错乱；毫秒 × 1000 在 2255 年
 //!   之前都满足（旧注释写"year 9999 ≈ 2.5e14"漏乘了 1000，实际约 2.5e17，早已越界）。
 //!   万一越界，退回到安全范围内的随机值
-//! - PC AUTOINCREMENT 从 1 起步；合并进 PC 的云端 id 会把 PC 的序列推到 ~1.8e15，之后
-//!   PC 新建的 id 每条 +1，而云端的 id 每毫秒前进 1000，两者实际不会相撞
+//! - 旧版本 PC（≤ 3.1.2）与旧 Tauri 版新建待办 / 子任务仍走 SQLite AUTOINCREMENT：从 1 起步，合并进来的
+//!   大 id 把它们的序列推到 ~1.8e15，之后每条 +1，而时间型 id 每毫秒前进 1000，与云端 / 新版本 PC 实际不会相撞
+//!   （旧设备之间仍可能各自 max+1 撞号，见 `.trellis/spec/pc-gpui/data-compat.md` §3.2）
 
 use crate::db::repo::is_primary_key_conflict;
 

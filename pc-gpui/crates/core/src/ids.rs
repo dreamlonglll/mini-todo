@@ -1,13 +1,17 @@
-//! 新建同步记录的 id（目前用于待办清单）：与 cloud `src/api/ids.rs` 同一算法、常量逐字相同。
+//! 新建同步记录的 id（待办、子任务、待办清单都用它）：与 cloud `src/api/ids.rs` 同一算法、常量逐字相同
+//! （两端都用共享协议 crate `mini_todo_protocol::ids`）。
 //!
-//! cloud 不依赖 core，两端各自一份；改这里的算法或常量时同步改 cloud（契约见
-//! `.trellis/tasks/11-09-multi-list-windows/contract.md` §7）。
+//! 改算法或常量时同步考虑 cloud（契约见 `.trellis/tasks/11-09-multi-list-windows/contract.md` §7）。
 //!
 //! 取值 = 当前 UNIX 毫秒 × 1000 + 随机 0..=999：
-//! - 大致按时间递增，同一毫秒内的并发靠随机后缀区分；两台设备离线各建一条也几乎不会撞号。真撞上已有 id 时
-//!   走普通 INSERT、遇主键冲突换一个 id 重试（[`insert_with_fresh_id`]，最多 [`MAX_ID_ATTEMPTS`] 次），绝不覆盖已有记录
+//! - 大致按时间递增，同一毫秒内的并发靠随机后缀区分；两台设备离线各建一条也几乎不会撞号（同步合并按 id 做记录级 LWW，
+//!   两台设备各建的不同记录撞了 id 会被当成同一条的两个版本，较旧的一条静默丢失——以前待办 / 子任务用 SQLite
+//!   AUTOINCREMENT，两台设备在两次同步之间各建一条必然撞号）。真撞上本机已有 id 时走普通 INSERT、遇主键冲突换一个
+//!   id 重试（[`insert_with_fresh_id`]，最多 [`MAX_ID_ATTEMPTS`] 次），绝不覆盖已有记录
 //! - 必须小于 JavaScript 安全整数上限 2^53 − 1（旧前端 / 其它 JSON 消费方按 double 解析数字），毫秒 × 1000
 //!   在 2255 年之前都满足；万一越界（时钟异常），退回 `[FALLBACK_MIN_ID, MAX_SAFE_ID]` 内的随机值
+//! - 一个事务里连续新建多条（从文件批量导入子任务）用 [`batch_id_generator`]：同一毫秒里随机后缀可能重复，
+//!   它保证这一批 id 严格递增、互不相同
 //!
 //! 随机数只求"不撞号"、不用于安全场景：用标准库 `RandomState`（每个实例的种子不同）混入计数与纳秒，
 //! 不为此引入新的依赖。
@@ -52,6 +56,35 @@ pub fn insert_with_fresh_id(
         }
     }
     Err(last_err.expect("MAX_ID_ATTEMPTS > 0"))
+}
+
+/// 同一批（一个事务里连续新建多条）的 id 生成器：每次取 [`new_id`]，不大于这一批上一个 id 时改用上一个 + 1。
+///
+/// 同一毫秒里连续生成时随机后缀可能相同或变小（插入很快时一毫秒能建几十上百条，生日问题下撞号很常见），
+/// 只靠 [`insert_with_fresh_id`] 重试的话这一毫秒的号段越占越满、重试也越容易失败；这样这一批里互不相同，
+/// 仍落在时间型 id 的范围里（最多顺延到后面几毫秒的号段）。与本机已有记录撞号仍交给 [`insert_with_fresh_id`]。
+pub fn batch_id_generator() -> impl FnMut() -> i64 {
+    batch_ids_from(new_id)
+}
+
+/// [`batch_id_generator`] 换一个"新值"来源（测试用来模拟时钟停住 / 后缀重复）
+pub(crate) fn batch_ids_from(mut fresh: impl FnMut() -> i64) -> impl FnMut() -> i64 {
+    let mut last = 0;
+    move || {
+        let id = next_batch_id(last, fresh());
+        last = id;
+        id
+    }
+}
+
+/// [`batch_id_generator`] 的一步：`fresh` 大于 `last` 时用 `fresh`，否则 `last + 1`；
+/// `last` 已到 [`MAX_SAFE_ID`]（时钟异常、走了越界兜底）时不再 +1，直接用 `fresh`（撞号交给重试）
+fn next_batch_id(last: i64, fresh: i64) -> i64 {
+    if fresh > last || last >= MAX_SAFE_ID {
+        fresh
+    } else {
+        last + 1
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +136,45 @@ mod tests {
             let id = fallback_id(r);
             assert!((FALLBACK_MIN_ID..=MAX_SAFE_ID).contains(&id), "{r} -> {id}");
         }
+    }
+
+    #[test]
+    fn batch_ids_strictly_increase_within_the_time_based_range() {
+        // 后缀相同 / 变小 / 时钟回拨：顺延到上一个 + 1
+        assert_eq!(
+            next_batch_id(0, 1_731_000_000_000_500),
+            1_731_000_000_000_500
+        );
+        assert_eq!(
+            next_batch_id(1_731_000_000_000_500, 1_731_000_000_000_500),
+            1_731_000_000_000_501
+        );
+        assert_eq!(
+            next_batch_id(1_731_000_000_000_500, 1_731_000_000_000_017),
+            1_731_000_000_000_501
+        );
+        assert_eq!(
+            next_batch_id(1_731_000_000_000_999, 1_731_000_000_000_999),
+            1_731_000_000_001_000,
+            "可以顺延进下一毫秒的号段"
+        );
+        // 新的一毫秒：直接用新值
+        assert_eq!(
+            next_batch_id(1_731_000_000_000_501, 1_731_000_000_001_042),
+            1_731_000_000_001_042
+        );
+        // 已到安全上限：不越界，交给 insert_with_fresh_id 的重试
+        assert_eq!(
+            next_batch_id(MAX_SAFE_ID, FALLBACK_MIN_ID + 7),
+            FALLBACK_MIN_ID + 7
+        );
+
+        let before = Utc::now().timestamp_millis();
+        let mut next = batch_id_generator();
+        let ids: Vec<i64> = (0..2000).map(|_| next()).collect();
+        assert!(ids.windows(2).all(|w| w[1] > w[0]), "严格递增");
+        assert!(ids[0] >= before * 1000, "{}", ids[0]);
+        assert!(*ids.last().unwrap() <= MAX_SAFE_ID);
     }
 
     fn mem_db() -> Connection {

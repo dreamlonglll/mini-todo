@@ -55,6 +55,7 @@
 | settings 键 | `AppSettings`（`#[serde(default)]`）、`data::read_app_settings` / `write_app_settings`；需要跨设备同步的再加进 `db::settings_kv::SYNCED_SETTING_KEYS`；设备本地键按 `backend/sync-protocol.md` §3.6 登记 | 不认识新键的一方上传设置块时丢掉它，其它设备随后按 `settingsUpdatedAt` LWW 把它恢复成默认值 |
 | `todos` / `subtasks` 字段 | `db/models.rs`（`#[serde(default)]`）、`sync_store` 行读写、`data.rs` 导入导出一起改；cloud `src/model.rs` 的 `TODO_FIELDS` / `SUBTASK_FIELDS` 同步加（`listId` 已加） | PC 用强类型模型反序列化，旧版本合并 / 上传时丢掉新字段；cloud 拒绝含新字段的写入（400） |
 | 旧版本不认识的新记录字段 | 旧版本按自己的本地版本重新序列化**全部**记录、丢掉新字段（平局保留它自己的版本）。所以这类字段的"缺失"要当作**未知**而不是默认值：合并时未知不覆盖已知、远端已知时采纳，存储上要能表达未知（`listId` → `todos.list_id` 可空）；需要跨版本收敛的再给它自己的版本（`listUpdatedAt`，字段级 LWW） | 缺失当默认值：先跑旧版本、后升级的设备永远学不到真实值，之后一上传又把文档里的值全改成默认值，各端分叉 |
+| 新建同步记录（待办 / 子任务 / 清单）的 id | 一律 `ids::new_id`（毫秒 × 1000 + 随机），普通 INSERT + `ids::insert_with_fresh_id`（撞主键换 id 重试）；一个事务里连续新建多条用 `ids::batch_id_generator`；与 cloud 同一算法（共享 `mini_todo_protocol::ids`）。**不要**用 SQLite 自增 / `last_insert_rowid` 当新记录的 id。消费方按 i64 处理（≤ 2^53 − 1，**放不进** 32 位整数） | 两台设备在两次同步之间各建一条、拿到同一个 id：记录级 LWW 把它们当成同一条的两个版本，较旧的一条静默丢失（§3.2） |
 | 同步文档新顶层键 | 显式声明成 `SyncData` 字段（`#[serde(default)]`，**不**放进 `extra`），每次上传都写出；旧版本经自己的 `extra` 原样带回；需要删除语义的新实体用独立墓碑键（`listTombstones`），不进共用 `tombstones` | 放进 `tombstones`：旧版本 `parse_tombstone` 丢弃未知 `entityType`、按本地表重建，旧设备同步一次就抹掉墓碑，被删的实体随后复活 |
 | 同步 / 合并 / 时间 / 墓碑规则 | core 与 cloud 两处一致（`backend/sync-protocol.md` 的每条规则对两边都成立） | 两个写入方对同一文档得出不同结果，数据丢失或"复活" |
 | 导出格式 | `data::EXPORT_VERSION`（现在 `4.1`，兼作同步文档的 `version`）与字段；导入继续兼容 3.0 / 4.0 / 4.1；旧版本不校验 version、忽略未知字段 | 旧备份导不进，或旧版本导不进新备份 |
@@ -88,6 +89,31 @@
 - 同步键 `is_fixed` / `text_theme` / `view_mode` / `show_calendar` 保留在 `SYNCED_SETTING_KEYS`、旧设备照常读写，新版本只在迁移 v31 时读一次
   作为默认清单 / 日历窗口的初始值，之后不再读写；旧设备改它们不影响新设备的窗口，新设备改窗口也不影响旧设备
 - 旧版本导入 4.1 备份：`ExportData` 不拒绝未知字段，`todoLists` 被忽略、待办的 `listId` 被丢弃（测试 `a_4_1_export_still_parses_with_the_4_0_shape`）
+
+### 3.2 新建待办 / 子任务的 id 与旧版本（≤ 3.1.2 / 2.5.0）
+
+3.1.2 之后（更新日志「未发布」段）core 新建待办（`todo::create`）、子任务（`todo::create_subtask`、`import_subtasks_from_paths`）不再用
+SQLite 自增，改成与清单、cloud 相同的 `ids::new_id`（见 §3 表中"新建同步记录的 id"一行）：
+
+- **修的是什么**：同步按 id 做记录级 LWW（`sync_store::merge_remote`）。以前两台设备在两次同步之间各建一条，自增出同一个 id（都是本机
+  最大 id + 1），合并时被当成同一条记录的两个版本，`updatedAt` 较旧的那条连同内容静默消失；撞号的子任务同理，还可能挂到另一条待办下。
+  手机版（`mobile/`，同一个 core）离线新建更多，更容易碰到。测试：`sync::tests::two_devices_creating_todos_offline_keep_both`
+- **库结构不变、没有迁移**：`todos.id` / `subtasks.id` 仍是 `INTEGER PRIMARY KEY AUTOINCREMENT`，只是新建时显式写 id；显式写入的大 id 会把
+  `sqlite_sequence` 推到最大值。旧版本打开这个库照常运行，它自增出的下一个 id = 最大 id + 1，不会与已有记录重叠（降级安装同理）
+- **取值范围**：2026 年约 1.8e15，小于 2^53 − 1，旧 Tauri 版的 JS 前端按 double 解析也不丢精度；cloud Skill（Python）、手机版（Dart 的 64 位
+  `int`）照常。不保证放得进 32 位：拿它当 Android 通知 id、`i32` 之类时要另行映射
+- **旧版本收到大 id**：这不是新情况——cloud 从一开始就用 `new_id` 建待办 / 子任务，用过 cloud 的同步文档里早就有这种 id。旧版本合并时
+  按原 id 落库，自增序列随之跳到见过的最大 id，之后每建一条 +1
+  - **旧设备 vs 新版本 / cloud**：时间型 id 每毫秒前进 1000，旧设备每建一条才 +1，它的 id 停在"它见过的最大 id 所在的那一毫秒"附近；
+    新设备要在恰好那一毫秒、恰好那个后缀上新建才会撞上，实际不会发生（与 cloud 的 `api/ids.rs` 注释是同一个论证）
+  - **旧设备之间**：两台旧设备同步到同一个最大 id 后各自离线新建，都会拿到最大 id + 1，较旧的一条仍会丢——**已知限制**，与以前相同、
+    不会变得更糟；把这两台都升级即可。没收到过大 id 的旧设备之间（只有小 id）同理
+  - **新设备收到旧设备的 id**（小 id 或 最大 id + 1）：原样落库；新设备自己不会再生成这种 id，真撞上本机已有 id 时 `insert_with_fresh_id`
+    换号重试，绝不覆盖
+- **导入导出**：导入一直保留原 id，导出格式与 `EXPORT_VERSION` 不变（字段类型没变）
+- **排序**：没有按 id 判断"谁更新"的地方；`id` 只作同值时的次序（`list_completed` 的 `updated_at DESC, id DESC`、子任务的 `sort_order, id`），
+  时间型 id 大致按时间递增、比旧的小 id 大，次序含义不变
+- 收纳箱（`fences` / `fence_items`）是设备本地数据、不同步，仍用自增，不受影响
 
 ---
 

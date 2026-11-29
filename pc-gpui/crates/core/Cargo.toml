@@ -23,7 +23,7 @@ chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 base64 = "0.22"
 bytes = "1"
-reqwest = { version = "0.12", features = ["json", "blocking"] }
+# reqwest 按平台分两份声明（见文件末尾的 target 段）：PC 用系统 TLS，手机用 rustls
 # webdav.rs 解码 PROPFIND 里的 href
 urlencoding = "2"
 # PC 与 Cloud 共用的跨端协议工具（ID、安全图片名与 MIME、WebDAV XML、可选 E2EE）
@@ -35,6 +35,16 @@ notify = "7"
 png = "0.17"
 # 农历 / 节气 / 传统节日（lunar-javascript 同一作者 6tail 的 Rust 库）
 tyme4rs = "1.5"
+
+# PC（Windows / macOS / Linux）：reqwest 默认的系统 TLS（Windows SChannel、macOS Security.framework），
+# 认系统证书库里用户自己装的根证书；与旧版一致，不要改
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# 手机端（mobile/ 经 flutter_rust_bridge 调用 core）：Android 上没有 OpenSSL，改用 rustls + 内置 Mozilla 根证书
+# （ring 后端，与 mini-todo-protocol 同一个 ring）。不认用户在手机上自己装的根证书 / 自签名证书
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls", "charset", "http2"] }
 
 [target.'cfg(windows)'.dependencies]
 # 与 app / gpui-pre-windows 统一使用 windows 0.62，减少重复编译；

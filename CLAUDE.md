@@ -57,7 +57,7 @@ mini-todo/
 │   │   │   │   ├── todo.rs / data.rs       # 待办 / 子任务 CRUD（含移到清单）、图片保存；导入导出、AppSettings 读写（唯一来源）
 │   │   │   │   ├── lists.rs                # 待办清单 CRUD、名称校验、删除时待办移到默认清单、有效清单兜底（effective_list_id）
 │   │   │   │   ├── window_prefs.rs         # 清单 / 日历窗口的设备本地属性（隐藏、日 / 夜、视图、展开全部、日历筛选）与按屏幕组合的布局
-│   │   │   │   ├── ids.rs                  # 新清单 id（毫秒 × 1000 + 随机，与 cloud `api/ids.rs` 同一算法）
+│   │   │   │   ├── ids.rs                  # 新建待办 / 子任务 / 清单的 id（毫秒 × 1000 + 随机，与 cloud `api/ids.rs` 同一算法；撞主键换 id 重试）
 │   │   │   │   ├── sync/                   # sync::run(db, SyncMode) -> SyncReport（测试在 sync/tests.rs）
 │   │   │   │   ├── settings.rs             # 单项设置、运行时偏好、屏幕组合 ID、screen_configs
 │   │   │   │   ├── holiday.rs / reminder.rs  # 节假日（blocking）/ 提醒调度纯逻辑与通知窗口槽位、定位
@@ -151,7 +151,8 @@ mini-todo/
 - 每个待办属于一个清单（`todos.list_id`），每个清单一个独立的清单窗口（见「窗口一览」）。默认清单 id 1「待办清单」：可改名、不可删除；
   归属未知（旧版本写的待办，`list_id` 为 NULL）或指向不存在的清单时显示在默认清单（读侧兜底 core `lists::effective_list_id`，记录不改写）
 - 新建：托盘「新增待办清单」（自动取名"清单 / 清单 2…"，`state::next_list_name`）→ 光标所在显示器上找空位开 380×600 的窗口并直接进入改名；
-  清单 id 用 core `ids::new_id`（毫秒 × 1000 + 随机，与 cloud 同一算法，两台设备离线各建一个不撞号）；新清单排最后（`sort_order`，第一版没有调整顺序的界面）
+  清单 id 用 core `ids::new_id`（毫秒 × 1000 + 随机，与 cloud 同一算法，两台设备离线各建一个不撞号；新建待办 / 子任务同样用它，见「数据导入导出与同步」）；
+  新清单排最后（`sort_order`，第一版没有调整顺序的界面）
 - 名称：去首尾空白、1~50 字、不区分大小写不重名（同步造成的重名容忍）；双击清单名就地改名（锁定中也可以；Enter / 失焦提交、Esc 放弃，
   空名 / 重名提示并恢复原名）；右键清单名「重命名 / 删除清单」（默认清单的删除置灰）。实现 `windows/list_window/name.rs`
 - 删除：确认框 `确定删除清单「X」吗？N 项待办将移到「待办清单」。` → core `lists::delete`（单事务：其下待办移到默认清单并刷新 `updated_at` /
@@ -454,7 +455,11 @@ mini-todo/
 - **导出版本号**：当前 `4.1`（`pc-gpui/crates/core/src/data.rs` → `EXPORT_VERSION`；兼作同步文档的 `version`，旧 PC 与 cloud 都不校验它）
 - **关键文件**（均在 `pc-gpui/crates/core/src/` 下）：
   - 模型定义：`db/models.rs` → `Todo`、`SubTask`、`TodoList`、`ListTombstone`、`ExportData`、`AppSettings`
-  - 清单：`lists.rs`（CRUD、`effective_list_id`）；窗口属性（设备本地）：`window_prefs.rs`；新清单 id：`ids.rs`
+  - 清单：`lists.rs`（CRUD、`effective_list_id`）；窗口属性（设备本地）：`window_prefs.rs`
+  - 新记录 id：`ids.rs`（`new_id` = 毫秒 × 1000 + 随机 0..=999、≤ 2^53 − 1，`insert_with_fresh_id` 撞主键换 id 重试，
+    批量用 `batch_id_generator`）。`todo::create` / `create_subtask` / `import_subtasks_from_paths` 与 `lists::create` 都显式写这个 id，
+    **不用 SQLite 自增**：同步按 id 做记录级 LWW，两台设备在两次同步之间各建一条、自增出同一个 id 时较旧的一条会被静默覆盖。
+    cloud 新建待办 / 子任务 / 清单用同一算法（`cloud/src/api/ids.rs`）；收纳箱（设备本地、不同步）仍用自增
   - 设置读写（唯一来源）：`data.rs` → `read_app_settings` / `write_app_settings`；
     参与同步的键 `SYNCED_SETTING_KEYS` 与设置版本 `settings_version` 在 `db/settings_kv.rs`
   - 导入导出：`data.rs` → `export_json` / `import_json` / `export_to_file` / `import_from_file`（仅手动导入导出使用）
@@ -525,6 +530,8 @@ mini-todo/
 - 其它设备上可能还在跑旧版本（≤ 2.5.0 的 Tauri 版或更早的 3.x）：新增字段 / 设置键在它们那里会被丢掉，见 `.trellis/spec/pc-gpui/data-compat.md`。
   多清单：旧设备上传的待办全部没有 `listId`，新设备把缺失当作**未知**、沿用各端看到的最新归属（不会被挤回默认清单）；`todoLists` /
   `listTombstones` 经旧版本的 extra 原样带回，清单不丢、已删清单不复活；**≤ 2.4.x 的写入方**（没有 extra / tombstones）会抹掉清单信息，不支持混用。
+  记录 id：旧版本（≤ 3.1.2 的 PC、旧 Tauri 版）新建待办 / 子任务仍走 SQLite 自增，收到大 id（新版本 / cloud 建的）后自己的序列从最大 id 往后接，
+  与时间型 id 实际不会相撞；**旧设备之间**在两次同步之间各建一条仍会撞号、较旧的一条丢失（已知限制，升级到新版本即可），见 `data-compat.md` §3.2。
 
 #### 维护检查清单
 

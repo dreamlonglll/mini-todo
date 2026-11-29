@@ -1256,7 +1256,8 @@ def _sync_cases(kind: str, tag: str, a: Session, app: App, cloud: Cloud, ctx: di
                 "subtasks": []}
         doc = dav_get_sync(kind)
         stamp = fmt(now_local())
-        # 两条"只在远端"的记录：第二条的 id 比第一条小，避免与本机 AUTOINCREMENT 的下一个 id（max+1）撞号
+        # 两条"只在远端"的记录：第二条的 id 比第一条小，避免与 AUTOINCREMENT 的下一个 id（max+1）撞号
+        # （本机界面新建的 id 由 core ids::new_id 生成、远大于它们；旧版本 / 外部直接写库仍走 max+1）
         doc["todos"].append({**base, "id": 7700009, "title": f"{tag} remote only", "createdAt": stamp,
                              "updatedAt": stamp})
         dav_put_sync(kind, doc)

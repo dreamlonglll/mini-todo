@@ -6,9 +6,31 @@
 //!
 //! 开发专用数据隔离：debug 构建下设置了 [`DEV_DATA_DIR_ENV`] 时，数据根目录改为该目录
 //! （见 [`dev_data_dir_override`]）；release 构建完全忽略。
+//!
+//! 手机端（`mobile/`）：`dirs` 在 Android / iOS 上拿不到可写的目录，由宿主在打开数据库之前用
+//! [`set_app_data_dir`] 指定 App 私有目录；它优先于以上两者。PC 从不调用它。
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// 宿主指定的数据根目录（[`set_app_data_dir`]）
+static HOST_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 由宿主平台指定应用数据根目录（手机端传 App 私有目录）。必须在打开数据库、读写图片之前调用，
+/// 整个进程只能设一次：再次传入同一路径视为成功（Flutter 热重启会重新初始化），不同路径报错。
+pub fn set_app_data_dir(dir: PathBuf) -> Result<(), String> {
+    let stored = HOST_DATA_DIR.get_or_init(|| dir.clone());
+    if *stored == dir {
+        Ok(())
+    } else {
+        Err(format!(
+            "数据目录已设为 {}，不能再改为 {}",
+            stored.display(),
+            dir.display()
+        ))
+    }
+}
 
 /// 开发专用：覆盖应用数据根目录的环境变量，**仅 debug 构建生效**。
 ///
@@ -47,8 +69,11 @@ fn data_dir_override(raw: Option<OsString>, debug_build: bool) -> Option<PathBuf
     Some(std::path::absolute(&path).unwrap_or(path))
 }
 
-/// 应用数据根目录（debug 构建可被 [`DEV_DATA_DIR_ENV`] 覆盖）
+/// 应用数据根目录：宿主指定的（[`set_app_data_dir`]）优先；debug 构建可被 [`DEV_DATA_DIR_ENV`] 覆盖
 pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = HOST_DATA_DIR.get() {
+        return dir.clone();
+    }
     if let Some(dir) = dev_data_dir_override() {
         return dir;
     }

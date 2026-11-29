@@ -12,6 +12,7 @@ use crate::db::{
     subtask_from_row, todo_from_row, CreateSubTaskRequest, CreateTodoRequest, Database, SubTask,
     Todo, UpdateSubTaskRequest, UpdateTodoRequest, DEFAULT_LIST_ID, SUBTASK_COLUMNS, TODO_COLUMNS,
 };
+use crate::ids;
 use crate::lists::{self, LIST_NOT_FOUND};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
@@ -115,8 +116,21 @@ impl TodoTimes {
 }
 
 /// 新建待办：三个时间字段规范化（仅日期时提醒 09:00 / 开始 00:00 / 截止 23:59），
-/// 排在未完成待办的最后；`list_id` 缺省进默认清单，指定的清单不存在报"清单不存在"（`create_todo`）
+/// 排在未完成待办的最后；`list_id` 缺省进默认清单，指定的清单不存在报"清单不存在"（`create_todo`）。
+///
+/// id 由 [`ids::new_id`] 生成（毫秒 × 1000 + 随机，与 cloud 同一算法），不用 SQLite 自增：两台设备在两次同步之间
+/// 各建一条时自增 id 必然相同，同步按 id 做记录级 LWW，较旧的一条会被静默覆盖。撞上本机已有 id 时换一个重试
+/// （[`ids::insert_with_fresh_id`]），绝不覆盖已有记录
 pub fn create(db: &Database, data: &CreateTodoRequest) -> Result<Todo, String> {
+    create_with_ids(db, data, ids::new_id)
+}
+
+/// [`create`] 本体；`next_id` 可替换，测试用来制造撞号
+fn create_with_ids(
+    db: &Database,
+    data: &CreateTodoRequest,
+    next_id: impl FnMut() -> i64,
+) -> Result<Todo, String> {
     let times = TodoTimes::normalize(
         data.notify_at.as_deref(),
         data.start_time.as_deref(),
@@ -133,24 +147,27 @@ pub fn create(db: &Database, data: &CreateTodoRequest) -> Result<Todo, String> {
             |row| row.get(0),
         )?;
         // 新建总是显式设置清单：归属已知，版本取现在（契约 §13-2）
-        tx.execute(
-            "INSERT INTO todos (title, description, color, quadrant, notify_at, notify_before, start_time, end_time, sort_order, list_id, list_updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now', 'localtime'))",
-            rusqlite::params![
-                data.title,
-                data.description,
-                data.color,
-                data.quadrant,
-                times.notify_at,
-                data.notify_before.unwrap_or(0),
-                times.start_time,
-                times.end_time,
-                max_order + 1,
-                list_id,
-            ],
-        )?;
-        Ok(load_todo(tx, tx.last_insert_rowid())?
-            .ok_or_else(|| "新建待办后读取失败".to_string()))
+        let id = ids::insert_with_fresh_id(next_id, |id| {
+            tx.execute(
+                "INSERT INTO todos (id, title, description, color, quadrant, notify_at, notify_before, start_time, end_time, sort_order, list_id, list_updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now', 'localtime'))",
+                rusqlite::params![
+                    id,
+                    data.title,
+                    data.description,
+                    data.color,
+                    data.quadrant,
+                    times.notify_at,
+                    data.notify_before.unwrap_or(0),
+                    times.start_time,
+                    times.end_time,
+                    max_order + 1,
+                    list_id,
+                ],
+            )
+            .map(|_| ())
+        })?;
+        Ok(load_todo(tx, id)?.ok_or_else(|| "新建待办后读取失败".to_string()))
     })
     .map_err(|e| e.to_string())?
 }
@@ -355,21 +372,52 @@ fn apply_order(conn: &Connection, table: OrderTable, ids: &[i64]) -> rusqlite::R
 
 // 子任务操作
 
-/// 新建子任务，排在该待办子任务的最后（`create_subtask`）
+/// 新建子任务，排在该待办子任务的最后（`create_subtask`）。id 规则同 [`create`]（[`ids::new_id`]，撞号换 id 重试）
 pub fn create_subtask(db: &Database, data: &CreateSubTaskRequest) -> Result<SubTask, String> {
+    create_subtask_with_ids(db, data, ids::new_id)
+}
+
+/// [`create_subtask`] 本体；`next_id` 可替换，测试用来制造撞号
+fn create_subtask_with_ids(
+    db: &Database,
+    data: &CreateSubTaskRequest,
+    next_id: impl FnMut() -> i64,
+) -> Result<SubTask, String> {
     db.with_transaction(|tx| -> rusqlite::Result<SubTask> {
         let max_order: i32 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) FROM subtasks WHERE parent_id = ?1",
             [data.parent_id],
             |row| row.get(0),
         )?;
-        tx.execute(
-            "INSERT INTO subtasks (parent_id, title, content, sort_order) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![data.parent_id, data.title, data.content, max_order + 1],
+        let id = insert_subtask_row(
+            tx,
+            next_id,
+            data.parent_id,
+            &data.title,
+            data.content.as_deref(),
+            max_order + 1,
         )?;
-        load_subtask(tx, tx.last_insert_rowid())
+        load_subtask(tx, id)
     })
     .map_err(|e| e.to_string())
+}
+
+/// 插入一条新子任务：id 由 `next_id` 生成，撞主键换 id 重试（[`ids::insert_with_fresh_id`]），返回最终的 id
+fn insert_subtask_row(
+    conn: &Connection,
+    next_id: impl FnMut() -> i64,
+    parent_id: i64,
+    title: &str,
+    content: Option<&str>,
+    sort_order: i32,
+) -> rusqlite::Result<i64> {
+    ids::insert_with_fresh_id(next_id, |id| {
+        conn.execute(
+            "INSERT INTO subtasks (id, parent_id, title, content, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![id, parent_id, title, content, sort_order],
+        )
+        .map(|_| ())
+    })
 }
 
 /// 只更新给出的字段，`updated_at` 严格晚于原值（`update_subtask`）
@@ -722,11 +770,14 @@ pub fn import_subtasks_from_paths(
 ) -> Result<Vec<SubTask>, String> {
     let files = collect_import_files(paths)?;
     let items = read_import_files(&files)?;
-    db.with_transaction(|tx| insert_imported_subtasks(tx, parent_id, &items))
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => "待办不存在".to_string(),
-            e => e.to_string(),
-        })
+    // 同一个事务里连续插入：这一批的 id 严格递增、互不相同（同一毫秒里随机后缀会重复）
+    db.with_transaction(|tx| {
+        insert_imported_subtasks(tx, parent_id, &items, ids::batch_id_generator())
+    })
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "待办不存在".to_string(),
+        e => e.to_string(),
+    })
 }
 
 fn has_import_extension(path: &Path) -> bool {
@@ -863,10 +914,13 @@ fn read_import_files(files: &[PathBuf]) -> Result<Vec<(String, String)>, String>
     Err(message)
 }
 
+/// 在调用方的事务里把 `items` 依次插到 `parent_id` 的子任务最后；id 取自 `next_id`（正式路径是
+/// [`ids::batch_id_generator`]），撞上已有记录换 id 重试
 fn insert_imported_subtasks(
     conn: &Connection,
     parent_id: i64,
     items: &[(String, String)],
+    mut next_id: impl FnMut() -> i64,
 ) -> rusqlite::Result<Vec<SubTask>> {
     let mut max_order: i32 = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM todos WHERE id = ?1),
@@ -883,11 +937,15 @@ fn insert_imported_subtasks(
     let mut created = Vec::with_capacity(items.len());
     for (title, content) in items {
         max_order += 1;
-        conn.execute(
-            "INSERT INTO subtasks (parent_id, title, content, sort_order) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![parent_id, title, content, max_order],
+        let id = insert_subtask_row(
+            conn,
+            &mut next_id,
+            parent_id,
+            title,
+            Some(content),
+            max_order,
         )?;
-        created.push(load_subtask(conn, conn.last_insert_rowid())?);
+        created.push(load_subtask(conn, id)?);
     }
     Ok(created)
 }
@@ -931,6 +989,136 @@ mod tests {
 
     fn update_request() -> UpdateTodoRequest {
         serde_json::from_value(serde_json::json!({})).unwrap()
+    }
+
+    // ---- id（ids::new_id：毫秒 × 1000 + 随机，与 cloud 同一算法）----
+
+    fn millis_now() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    fn row_count(db: &Database, table: &str) -> i64 {
+        db.with_connection(|c| {
+            c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        })
+        .unwrap()
+    }
+
+    fn subtask_request(parent_id: i64, title: &str) -> CreateSubTaskRequest {
+        CreateSubTaskRequest {
+            parent_id,
+            title: title.to_string(),
+            content: None,
+        }
+    }
+
+    /// 新建待办 / 子任务的 id 来自 `ids::new_id`：落在新建那一刻的号段里、不超过 JS 安全整数，
+    /// 不再是 SQLite 自增的 1、2、3（两台设备离线各建一条会撞号，同步时较旧的一条被覆盖）
+    #[test]
+    fn new_todos_and_subtasks_get_time_based_ids() {
+        let db = db();
+        let before = millis_now();
+        let todo = create(&db, &create_request("a")).unwrap();
+        let sub = create_subtask(&db, &subtask_request(todo.id, "s")).unwrap();
+        let after = millis_now();
+        for id in [todo.id, sub.id] {
+            assert!((before * 1000..=after * 1000 + 999).contains(&id), "{id}");
+            assert!(id <= ids::MAX_SAFE_ID, "{id}");
+        }
+        assert_eq!(sub.parent_id, todo.id);
+        assert_eq!(get(&db, todo.id).unwrap().subtasks, vec![sub]);
+    }
+
+    /// 生成的 id 撞上本机已有记录（例如同步来的）：换一个 id 重试，已有记录原样保留；
+    /// 换号失败的那几次插入不留痕（不多建、不多算本地变更）。一直撞号就报错、什么都不建
+    #[test]
+    fn conflicting_ids_are_regenerated_without_overwriting_existing_records() {
+        let db = db();
+        db.with_connection(|c| {
+            c.execute_batch(
+                "INSERT INTO todos (id, title, sort_order, updated_at) VALUES
+                 (100, '同步来的', 0, '2026-01-01 00:00:00');
+                 INSERT INTO subtasks (id, parent_id, title, sort_order, updated_at) VALUES
+                 (200, 100, '同步来的子任务', 0, '2026-01-01 00:00:00');",
+            )
+        })
+        .unwrap();
+        let base = seq(&db);
+
+        let mut candidates = [100, 100, 101].into_iter();
+        let todo = create_with_ids(&db, &create_request("新建"), || {
+            candidates.next().unwrap()
+        })
+        .unwrap();
+        assert_eq!((todo.id, todo.title.as_str()), (101, "新建"));
+        assert_eq!(seq(&db), base + 1, "失败的插入连同触发器一起回滚");
+
+        let mut candidates = [200, 201].into_iter();
+        let sub = create_subtask_with_ids(&db, &subtask_request(101, "新子任务"), || {
+            candidates.next().unwrap()
+        })
+        .unwrap();
+        assert_eq!((sub.id, sub.parent_id), (201, 101));
+
+        let existing = get(&db, 100).unwrap();
+        assert_eq!(existing.title, "同步来的");
+        assert_eq!(existing.updated_at, "2026-01-01 00:00:00");
+        let subs: Vec<(i64, &str)> = existing
+            .subtasks
+            .iter()
+            .map(|s| (s.id, s.title.as_str()))
+            .collect();
+        assert_eq!(subs, vec![(200, "同步来的子任务")]);
+
+        // 次次撞号：报错，不建、不覆盖
+        assert!(create_with_ids(&db, &create_request("x"), || 100).is_err());
+        assert!(create_subtask_with_ids(&db, &subtask_request(100, "x"), || 200).is_err());
+        assert_eq!(
+            (row_count(&db, "todos"), row_count(&db, "subtasks")),
+            (2, 2)
+        );
+        assert_eq!(get(&db, 100).unwrap().title, "同步来的");
+    }
+
+    /// 批量导入在一个事务里连续建很多条：id 互不相同、严格递增、都在时间型号段里；
+    /// 时钟停住、后缀总是相同（最坏的同一毫秒）时这一批也不互撞，撞上的已有子任务原样保留
+    #[test]
+    fn imported_subtasks_get_distinct_ids_within_one_transaction() {
+        let db = db();
+        let parent = create(&db, &create_request("p")).unwrap();
+        let dir = temp_dir("import-ids");
+        for i in 0..300 {
+            std::fs::write(dir.join(format!("{i:03}.md")), "x").unwrap();
+        }
+        let before = millis_now();
+        let created =
+            import_subtasks_from_paths(&db, parent.id, &[dir.to_string_lossy().into_owned()])
+                .unwrap();
+        let got: Vec<i64> = created.iter().map(|s| s.id).collect();
+        assert_eq!(got.len(), 300);
+        assert!(got.windows(2).all(|w| w[1] > w[0]), "{got:?}");
+        assert!(got[0] >= before * 1000, "{}", got[0]);
+        assert!(*got.last().unwrap() <= ids::MAX_SAFE_ID);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        db.with_connection(|c| {
+            c.execute(
+                "INSERT INTO subtasks (id, parent_id, title, sort_order) VALUES (500, ?1, '已有', 999)",
+                [parent.id],
+            )
+        })
+        .unwrap();
+        let items: Vec<(String, String)> =
+            (0..50).map(|i| (format!("f{i}"), String::new())).collect();
+        let more = db
+            .with_transaction(|tx| {
+                insert_imported_subtasks(tx, parent.id, &items, ids::batch_ids_from(|| 500))
+            })
+            .unwrap();
+        let got: Vec<i64> = more.iter().map(|s| s.id).collect();
+        assert_eq!(got, (501..=550).collect::<Vec<_>>());
+        assert_eq!(get_subtask(&db, 500).unwrap().title, "已有");
+        assert_eq!(row_count(&db, "subtasks"), 300 + 1 + 50);
     }
 
     // ---- 清单（v31）----

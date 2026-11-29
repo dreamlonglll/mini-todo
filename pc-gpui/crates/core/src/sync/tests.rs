@@ -2346,6 +2346,86 @@ fn two_devices_creating_lists_offline_keep_both() {
     }
 }
 
+/// 两台设备在两次同步之间各建一条待办（带子任务）：id 来自 `ids::new_id`，不撞，同步后两边都有两条。
+/// 以前待办 / 子任务用 SQLite 自增，两边都拿到 1，记录级 LWW 把较旧的一条（连同它的子任务）静默覆盖
+#[test]
+fn two_devices_creating_todos_offline_keep_both() {
+    let fx = Fixture::new("todos-two-devices");
+    let other_db = Database::new_in_memory().unwrap();
+    let other = SyncEngine {
+        db: &other_db,
+        client: &fx.client,
+        images_dir: fx.dir.clone(),
+        device_id: "test-phone".to_string(),
+        retry_delay: fx.retry_delay,
+        sync_passphrase: None,
+    };
+    let create = |db: &Database, title: &str| -> (i64, i64) {
+        let todo = crate::todo::create(
+            db,
+            &crate::db::CreateTodoRequest {
+                title: title.to_string(),
+                description: None,
+                color: "#EF4444".to_string(),
+                quadrant: 1,
+                notify_at: None,
+                notify_before: None,
+                start_time: None,
+                end_time: None,
+                list_id: None,
+            },
+        )
+        .unwrap();
+        let sub = crate::todo::create_subtask(
+            db,
+            &crate::db::CreateSubTaskRequest {
+                parent_id: todo.id,
+                title: format!("{title}的子任务"),
+                content: None,
+            },
+        )
+        .unwrap();
+        (todo.id, sub.id)
+    };
+    let (a, a_sub) = create(&fx.db, "电脑上建的");
+    // 不同毫秒：毫秒分量不同，id 一定不同（同一毫秒靠随机后缀，测试里不赌概率）
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let (b, b_sub) = create(&other_db, "手机上建的");
+    assert_ne!(a, b);
+    assert_ne!(a_sub, b_sub);
+
+    fx.engine().sync(false).unwrap();
+    other.sync(false).unwrap();
+    fx.engine().sync(false).unwrap();
+    let mut expected = vec![
+        (
+            a,
+            "电脑上建的".to_string(),
+            vec![(a_sub, "电脑上建的的子任务".to_string())],
+        ),
+        (
+            b,
+            "手机上建的".to_string(),
+            vec![(b_sub, "手机上建的的子任务".to_string())],
+        ),
+    ];
+    expected.sort();
+    for db in [&fx.db, &other_db] {
+        let mut got: Vec<_> = crate::todo::list(db)
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                let subs: Vec<(i64, String)> =
+                    t.subtasks.into_iter().map(|s| (s.id, s.title)).collect();
+                (t.id, t.title, subs)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, expected);
+    }
+    assert_eq!(remote_ids(&fx.remote()), vec![a.min(b), a.max(b)]);
+}
+
 #[test]
 fn force_push_and_force_pull_cover_lists() {
     let fx = Fixture::new("lists-force");

@@ -231,9 +231,14 @@ validators on PUT. Consequences:
 When a writer inserts a record from the other side it **must** keep the sender's primary key.
 Otherwise AUTOINCREMENT assigns a new id, the next round sends that back as a different record — id
 drift, looping forever. Ids are therefore explicit on every insert path (`sync_store::insert_todo_row`
-/ `insert_subtask_row`, cloud repo inserts), including import and force pull. Cloud-created ids are
-`millis * 1000 + rand(0..999)`, kept below 2^53 so consumers that parse JSON numbers as doubles (the old
-Tauri JS frontend did) can represent them exactly.
+/ `insert_subtask_row`, cloud repo inserts), including import and force pull. Newly created ids (cloud,
+and PC core after 3.1.2 for todos / subtasks / lists) are `millis * 1000 + rand(0..999)`, kept below 2^53
+so consumers that parse JSON numbers as doubles (the old Tauri JS frontend did) can represent them exactly.
+
+The converse trap: a **new** record's id must be globally unique, not a per-device counter. With
+AUTOINCREMENT two devices that each create one record between syncs both get "max + 1"; the merge sees
+two versions of one record and LWW silently drops the older one. Generate with `ids::new_id` and insert
+with `ids::insert_with_fresh_id` (plain INSERT, regenerate on a primary-key conflict, never upsert).
 
 ### Trap 5: Tombstones must travel with the data
 

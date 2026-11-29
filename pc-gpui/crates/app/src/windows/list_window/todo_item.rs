@@ -202,11 +202,10 @@ impl ListWindow {
                 let list = render_subtasks(row, rc);
                 this.child(match anim {
                     Some(anim) => list
+                        // 已在行元素（`("todo-row", id)`）之下，id 只需在行内唯一：按动画代数区分即可。
+                        // 以前拼成 `id << 16 | 代数`，待办 id 改成毫秒 × 1000 + 随机（约 2^51）后高位会被移出
                         .with_animation(
-                            (
-                                "subtask-anim",
-                                (row.id as u64) << 16 | (anim.generation & 0xFFFF),
-                            ),
+                            ("subtask-anim", anim.generation),
                             Animation::new(SUBTASK_ANIMATION).with_easing(ease_in_out),
                             move |el, delta| {
                                 let t = if anim.expanding { delta } else { 1. - delta };

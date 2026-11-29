@@ -1,8 +1,8 @@
 //! 跨模块共享的小工具。
 //!
 //! - `id_string`：从 `serde_json::Value` 的 `"id"` 字段提取字符串形式的 id。PC 端
-//!   todo / subtask 的 `id` 列是 SQLite `INTEGER PRIMARY KEY AUTOINCREMENT`（即 i64）；
-//!   云端把它统一转字符串作为 KV-style PK 使用。
+//!   todo / subtask 的 `id` 列是 SQLite `INTEGER PRIMARY KEY`（i64；新版本新建的取 `ids::new_id`，
+//!   旧版本走 AUTOINCREMENT）；云端把它统一转字符串作为 KV-style PK 使用。
 //! - `merge_json_shallow`：PATCH 的浅合并（todos / subtasks 共用）。
 //! - `public_error_message`：给客户端看的错误消息（本地存储错误脱敏）。
 //! - 图片扩展名 ↔ Content-Type 的唯一一张映射表（API 下发与 WebDAV 上传共用）。

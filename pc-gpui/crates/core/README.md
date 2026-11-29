@@ -120,13 +120,13 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 | `list(db) -> R<Vec<Todo>>` | 全部待办（含子任务）：未完成在前、手动排序、新建的在前 | `get_todos` |
 | `get(db, id) -> R<Todo>` | 单条（含按 `sort_order, id` 排序的子任务）；不存在 `"待办不存在"` | `get_todo` |
 | `change_seq(db) -> R<i64>` | 本地变更计数（触发器维护，含清单），app 的 5s 轮询（`block_windows`），变了才 `list` | `get_change_seq` |
-| `create(db, &CreateTodoRequest) -> R<Todo>` | 时间规范化（仅日期：提醒 09:00 / 开始 00:00 / 截止 23:59），排在未完成最后；`list_id` 缺省写默认清单 1（新建总是已知，`list_updated_at` = 现在），指定的清单不存在报 `清单不存在` | `create_todo` |
+| `create(db, &CreateTodoRequest) -> R<Todo>` | 时间规范化（仅日期：提醒 09:00 / 开始 00:00 / 截止 23:59），排在未完成最后；`list_id` 缺省写默认清单 1（新建总是已知，`list_updated_at` = 现在），指定的清单不存在报 `清单不存在`；id 由 `ids::new_id` 生成（不用 SQLite 自增，撞主键换 id 重试，绝不覆盖已有记录） | `create_todo` |
 | `update(db, id, &UpdateTodoRequest) -> R<Todo>` | 只改给出字段；`clear_*` 清空；改提醒重置 `notified`；`updated_at` 严格递增；`list_id: Some` 移到另一个清单（必须存在；清单真的变了才刷新 `list_updated_at`），`None` 不动归属（未知保持未知——界面只有用户真的改了清单才传 `Some`） | `update_todo` |
 | `move_to_list(db, id, list_id) -> R<Todo>` | 只改归属（行右键「移动到」）：`list_updated_at` 与 `updated_at` 都严格递增；存储的已是该清单时不改；未知时显式移动总会写成已知；`sort_order` 不变 | （新增） |
 | `delete(db, id) -> R<()>` | 连带子任务，写墓碑 | `delete_todo` |
 | `reorder(db, &[i64]) -> R<()>` | 下标即 `sort_order`，只更新变化的行 | `reorder_todos` |
 | `reorder_subtasks(db, &[i64]) -> R<()>` | 同上 | `reorder_subtasks` |
-| `create_subtask(db, &CreateSubTaskRequest) -> R<SubTask>` | 排在最后 | `create_subtask` |
+| `create_subtask(db, &CreateSubTaskRequest) -> R<SubTask>` | 排在最后；id 同 `create`（`ids::new_id`，撞主键换 id 重试） | `create_subtask` |
 | `update_subtask(db, id, &UpdateSubTaskRequest) -> R<SubTask>` | 只改给出字段 | `update_subtask` |
 | `get_subtask(db, id) -> R<SubTask>` | | `get_subtask` |
 | `delete_subtask(db, id) -> R<()>` | 写墓碑 | `delete_subtask` |
@@ -134,7 +134,7 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 | `save_image(bytes: &[u8], ext: &str) -> R<PathBuf>` | 粘贴 / 拖入图片：扩展名白名单 png/jpg/jpeg/webp/gif/bmp（大小写不敏感、可带点）、非空、≤20MB；文件名后端生成 `<毫秒>_<6位>.<ext>`；先写临时文件再改名；返回绝对路径 | `save_subtask_image` |
 | `referenced_image_names(db) -> R<HashSet<String>>` | 所有待办描述与子任务内容引用的本机图片名（`minitodo-image://` 与父目录为 images 的旧 asset URL）；清理未引用图片与 WebDAV 同步下载图片共用这一口径 | |
 | `cleanup_unused_images(db, min_age_secs) -> R<ImageCleanupReport>` | 删除 images 目录里没被引用、且早于宽限期的图片（设置 → 数据与同步「清理未引用图片」，宽限 3600 秒）；同步之后不会再下载回来（同步只下载被引用的） | |
-| `import_subtasks_from_paths(db, parent_id, &[String]) -> R<Vec<SubTask>>` | .md/.txt 文件或文件夹（≤5 层、≤1000 个、单个 ≤10MB、不跟随符号链接目录）；UTF-8/BOM/UTF-16/GBK；任一失败整体取消；单事务插入 | `import_subtasks_from_paths` |
+| `import_subtasks_from_paths(db, parent_id, &[String]) -> R<Vec<SubTask>>` | .md/.txt 文件或文件夹（≤5 层、≤1000 个、单个 ≤10MB、不跟随符号链接目录）；UTF-8/BOM/UTF-16/GBK；任一失败整体取消；单事务插入，这一批的 id 取自 `ids::batch_id_generator`（严格递增、互不相同） | `import_subtasks_from_paths` |
 
 ### `lists`（新增，待办清单）
 
@@ -168,9 +168,13 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 
 ### `ids`（新增）
 
+新建待办（`todo::create`）、子任务（`todo::create_subtask` / `import_subtasks_from_paths`）与清单（`lists::create`）的 id 都由这里生成，
+**不用 SQLite 自增**：同步按 id 做记录级 LWW，两台设备在两次同步之间各建一条、自增出同一个 id 时，较旧的一条会被静默覆盖。
+
 `compose_id(unix_millis, suffix) -> Option<i64>`、`new_id() -> i64`（毫秒 × 1000 + 随机 0..=999，越界退回 `[FALLBACK_MIN_ID, MAX_SAFE_ID]` 内的随机值；
-随机数用标准库 `RandomState`）、`insert_with_fresh_id(..)`（撞主键换 id 重试，最多 `MAX_ID_ATTEMPTS = 8` 次）、`is_primary_key_conflict(&rusqlite::Error)`；
-常量 `MAX_SAFE_ID = 2^53 − 1`、`FALLBACK_MIN_ID = 1e15` 与 cloud `api/ids.rs` 逐字一致。
+随机数用标准库 `RandomState`）、`insert_with_fresh_id(..)`（撞主键换 id 重试，最多 `MAX_ID_ATTEMPTS = 8` 次）、`is_primary_key_conflict(&rusqlite::Error)`、
+`batch_id_generator() -> impl FnMut() -> i64`（一个事务里连续新建多条用：每次取 `new_id`，不大于上一个时取上一个 + 1，这一批严格递增、
+互不相同）；`new_id` 与常量 `MAX_SAFE_ID = 2^53 − 1`、`FALLBACK_MIN_ID = 1e15` 来自共享协议 crate `mini_todo_protocol::ids`，与 cloud `api/ids.rs` 是同一份。
 
 ### `data`
 

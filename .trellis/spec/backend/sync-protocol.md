@@ -96,9 +96,12 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
 }
 ```
 
-- `entityId` is an integer (PC ids are `i64`; cloud-created ids and new list ids on both sides are `millis * 1000 + rand(0..999)`,
-  always < 2^53 so consumers that parse JSON numbers as doubles — the old Tauri JS frontend did — keep them exact;
-  PC `ids.rs` and cloud `api/ids.rs` share the constants).
+- `entityId` is an integer (PC ids are `i64`; every new todo / subtask / list — PC core after 3.1.2 and cloud since its first version —
+  gets `millis * 1000 + rand(0..999)`, always < 2^53 so consumers that parse JSON numbers as doubles — the old Tauri JS frontend did —
+  keep them exact; PC `ids.rs` and cloud `api/ids.rs` share `mini_todo_protocol::ids`). Records are identified by id alone, so ids
+  must not be per-device counters: two devices that each create a record between syncs with the same id are merged as two versions
+  of one record and the older one is lost. PC ≤ 3.1.2 / the Tauri app still use SQLite AUTOINCREMENT (max seen id + 1), see
+  `pc-gpui/data-compat.md` §3.2.
 - Tombstones older than 30 days are dropped on write and purged locally. **List tombstones never expire.**
 - `version` is `EXPORT_VERSION` (`"4.1"`); neither old PC nor cloud checks it (cloud passes it through).
 - 多清单（任务 `11-09-multi-list-windows`，契约在该任务的 `contract.md`）：
