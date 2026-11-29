@@ -71,6 +71,8 @@ jobs:
           cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
           def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
           allprojects {
+              // 只管应用自己的构建（android/）：flutter_tools 的插件构建（includeBuild）用 FAIL_ON_PROJECT_REPOS，加项目仓库会报错
+              if (gradle.parent != null || rootProject.name != 'android') return
               repositories {
                   exclusiveContent {
                       forRepository { maven { url = uri(flutterStorage) } }
