@@ -1,0 +1,10 @@
+# release 签名配置模板。复制为同目录的 key.properties 再填口令（key.properties 已在 .gitignore 里，绝不提交）。
+# 没有 key.properties 时 release 构建退回 debug 签名（只能自测，不能对外发布）。
+#
+# - storeFile：密钥库的绝对路径。.properties 里反斜杠是转义符，Windows 路径用正斜杠（E:/keys/...）或写成 E:\\keys\\...
+# - 密钥库是 keytool 默认的 PKCS12 格式：密钥口令与密钥库口令相同，两项填同一个
+# - 密钥库和口令务必备份；丢了之后，已安装的用户无法再升级到新签名的版本
+storeFile=E:/keys/mini-todo-release.jks
+storePassword=<密钥库口令>
+keyAlias=mini-todo
+keyPassword=<与 storePassword 相同>

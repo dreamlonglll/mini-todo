@@ -78,7 +78,10 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
   推进到明天且不重复弹、点通知（后台 / 冷启动）打开对应待办、过点的立即补弹、覆盖安装后闹钟仍在。门槛：core 403 / app 281 通过（一次
   `logging::rotation_keeps_one_old_file` 偶发失败，单独重跑与整套重跑都通过，与本次改动无关）、fmt / clippy 通过；`mobile/rust` 11 个、
   `flutter test` 83 个通过、`flutter analyze` 零问题。细节、权限、坑与已知限制见 `notes-reminders.md`
-- 下一步：P3 自动同步；P4 收尾
+- release 签名（P4 的一部分）：完成。正式密钥库在维护者本机（别名 `mini-todo`，证书 SHA-256 `FF:F5:A7:…:D0:0A`，全文见 `mobile/README.md`），
+  gradle 读 `android/key.properties`（不提交；没有时退回 debug 签名并警告）。`flutter build apk --release` 用 `apksigner` 验证为正式证书（v2）；
+  MuMu 上卸载 debug 包后装 release 包实测：R8 下排程正常、首次带提醒的待办弹出通知权限框、非精确闹钟在窗口内（15:33:15）弹出
+- 下一步：P3 自动同步；P4 其余（CI 构建 APK 与 Secrets、按 ABI 分包、图标、文档）
 
 ## 6. 验证
 

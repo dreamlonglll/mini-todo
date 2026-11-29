@@ -36,6 +36,18 @@ Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认
 `x86_64/aarch64/armv7-linux-android(eabi)` 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里的版本一致）。
 `android/local.properties` 是本机生成的，不提交。
 
+## release 签名
+
+- `android/app/build.gradle.kts` 读 `android/key.properties`（**不提交**，模板 `android/key.properties.example`）：有就用正式密钥签 release，
+  没有就退回 debug 签名并在构建输出里警告（只能自测，不能对外发布）
+- 正式密钥库在维护者本机（不在仓库里），别名 `mini-todo`，PKCS12（密钥口令 = 密钥库口令）。证书 SHA-256 指纹：
+  `FF:F5:A7:1A:C7:28:71:20:9D:B9:21:77:2D:4B:7D:F1:F8:E4:55:CB:F7:79:EE:29:23:28:03:13:D2:3F:D0:0A`
+  （核对：`apksigner verify --print-certs <apk>`）。**密钥库与口令丢了，已安装的用户就无法再升级**，务必多处备份
+- 同一包名换签名的包装不上去（只能卸载重装、丢本机数据）：从 debug 签名的测试包换成正式包时要先卸载
+- 打包：`flutter build apk --release` 是三个 ABI 合在一起的大包（约 78MB）；对外发布用 `--split-per-abi` 按 ABI 分包
+  （真机主要是 arm64-v8a，老设备 armeabi-v7a，x86_64 只给模拟器）
+- CI（待做）：把 `.jks` 的 base64 与口令存成 GitHub Secrets，作业里还原出密钥库和 `key.properties` 再构建
+
 flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37（Android SDK 需要装 platform 37）。通知相关的清单权限
 （POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM）、接收器与 core library desugaring 已配好；
 **不要**加 `USE_EXACT_ALARM`（应用商店只允许闹钟 / 日历类应用）。模拟"从最近任务划掉"用 `adb shell am stack remove <任务 id>`，
