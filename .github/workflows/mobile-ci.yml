@@ -1,0 +1,93 @@
+name: Mobile CI
+
+# 手机版（mobile/，Flutter + flutter_rust_bridge + mini-todo-core）的编译门：桥接 crate 的 fmt / clippy / test、
+# flutter analyze / test，再按发版的方式打一个 arm64-v8a 的 release 包（release.yml 的 build-android 同一个脚本、
+# 同一套工具链版本，发版前就能发现 Gradle / cargokit / NDK 的问题；这里没有密钥，包是 debug 签名的）。
+# core 改了也要跑：手机版直接 path 依赖 pc-gpui/crates/core。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'pc-gpui/crates/core/**'
+      - 'pc-gpui/Cargo.toml'
+      - 'shared/**'
+      - '.github/workflows/mobile-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mobile/**'
+      - 'pc-gpui/crates/core/**'
+      - 'pc-gpui/Cargo.toml'
+      - 'shared/**'
+      - '.github/workflows/mobile-ci.yml'
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: analyze / tests / APK build (mobile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与 release.yml 的 build-android 一致
+      FLUTTER_VERSION: '3.50.1'
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './mobile/rust -> target'
+
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Android SDK / NDK / JDK
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+
+      - name: Rust bridge (fmt / clippy / test)
+        working-directory: mobile/rust
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+
+      - name: Flutter analyze / test
+        working-directory: mobile
+        run: |
+          flutter --version
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Release APK (arm64-v8a, debug-signed)
+        run: python3 mobile/scripts/build_release.py --abi arm64-v8a --out dist
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mini-todo-android-arm64-v8a
+          path: dist/mini-todo_*_android-arm64-v8a.apk
+          if-no-files-found: error

@@ -13,11 +13,17 @@ name: Release
 #   `mini-todo_<版本>_universal.dmg`（pc-gpui/scripts/macos/make-dmg.sh，拖放安装）。**mac 是预览平台，失败不挡发布**：
 #   publish 照样等它结束，但只要 Windows / cloud 成功就转正，mac 失败只出 warning（release 里暂时没有 dmg）
 # - build-cloud：云端 API `minitodo-cloud-<cloud 版本>-linux-<arch>.tar.gz` + `.sha256`（x86_64 / aarch64）
+# - build-android → sign-android：手机版（mobile/，Flutter + mini-todo-core）`mini-todo_<版本>_android-<abi>.apk`
+#   （arm64-v8a / armeabi-v7a / x86_64；版本号与 PC 同一个，mobile/scripts/build_release.py 从 pc-gpui/Cargo.toml 取）。
+#   构建与签名分成两个作业：build-android 不碰任何 Secrets（构建期会执行几百个 Rust / Gradle 依赖的构建脚本），打出 debug 签名的包；
+#   sign-android 在另一台 runner 上只跑本仓库的签名脚本与 SDK 自带的 apksigner：用 Secrets 还原正式密钥库、重新签名、核对证书
+#   指纹，再上传。**Android 失败不挡发布**（同 macOS：照常转正，只出 warning，之后补建）
 # - publish：构建结束后对 release 的**全部**资产算 SHA256SUMS.txt 上传，再把 draft 转正。匿名请求看不到
 #   draft —— 应用内更新检查（/releases/latest）不会在产物传齐前把用户引到空的 release 页，Windows / cloud 任一构建失败
 #   release 也不会公开；修好后在该次运行上 Re-run failed jobs（publish 随之重跑）
 #   ⚠️ pre-release 不会出现在 /releases/latest，已装正式版的用户不会被提示升级到预发布版
-# - 资产名不带 v 前缀；Windows 包沿用旧 Tauri 版 `mini-todo_<版本>_x64-…` 的形态，mac 包沿用 2.5.0 的 `mini-todo_<版本>_universal.dmg`
+# - 资产名不带 v 前缀；Windows 包沿用旧 Tauri 版 `mini-todo_<版本>_x64-…` 的形态，mac 包沿用 2.5.0 的 `mini-todo_<版本>_universal.dmg`，
+#   手机版 `mini-todo_<版本>_android-<abi>.apk`
 #
 # 手动触发（workflow_dispatch）= 给**已存在**的 release 补建产物：不新建 release、不生成 changelog，
 # 从 inputs.tag 那个 tag 的代码构建 inputs.platforms 选中的平台，`--clobber` 覆盖同名资产，publish 只重算
@@ -43,7 +49,7 @@ on:
         required: true
         type: string
       platforms:
-        description: '要补建的平台，逗号分隔：windows / macos / cloud-x86_64 / cloud-aarch64'
+        description: '要补建的平台，逗号分隔：windows / macos / android / cloud-x86_64 / cloud-aarch64'
         required: true
         default: 'windows'
         type: string
@@ -137,6 +143,7 @@ jobs:
     outputs:
       windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
+      android: ${{ steps.plan.outputs.android }}
       cloud: ${{ steps.plan.outputs.cloud }}
     steps:
       - id: plan
@@ -146,12 +153,13 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            keys="windows,macos,cloud-x86_64,cloud-aarch64"
+            keys="windows,macos,android,cloud-x86_64,cloud-aarch64"
           else
             keys="$PLATFORMS"
           fi
           windows=false
           macos=false
+          android=false
           cloud=()
           IFS=',' read -ra items <<< "$keys"
           for k in "${items[@]}"; do
@@ -160,20 +168,22 @@ jobs:
             case "$k" in
               windows) windows=true ;;
               macos) macos=true ;;
+              android) android=true ;;
               cloud-x86_64) cloud+=('{"arch":"x86_64","runner":"ubuntu-24.04"}') ;;
               cloud-aarch64) cloud+=('{"arch":"aarch64","runner":"ubuntu-24.04-arm"}') ;;
-              *) echo "::error::未知平台 key: $k（可选 windows / macos / cloud-x86_64 / cloud-aarch64）"; exit 1 ;;
+              *) echo "::error::未知平台 key: $k（可选 windows / macos / android / cloud-x86_64 / cloud-aarch64）"; exit 1 ;;
             esac
           done
           cloud_json="[$(IFS=,; echo "${cloud[*]}")]"
-          if [ "$windows" = false ] && [ "$macos" = false ] && [ "$cloud_json" = "[]" ]; then
+          if [ "$windows" = false ] && [ "$macos" = false ] && [ "$android" = false ] && [ "$cloud_json" = "[]" ]; then
             echo "::error::platforms 为空，没有要构建的平台"
             exit 1
           fi
-          echo "windows=$windows, macos=$macos, cloud=$cloud_json"
+          echo "windows=$windows, macos=$macos, android=$android, cloud=$cloud_json"
           {
             echo "windows=$windows"
             echo "macos=$macos"
+            echo "android=$android"
             echo "cloud=$cloud_json"
           } >> "$GITHUB_OUTPUT"
 
@@ -441,22 +451,145 @@ jobs:
           printf 'upload: %s\n' "${files[@]}"
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
+  # 手机版构建：不碰任何 Secrets，产出 debug 签名的包交给 sign-android（见文件头）。不用 Rust 缓存（没有对应的预热作业）
+  build-android:
+    name: Android build (mobile)
+    needs: [create-release, plan]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.android == 'true' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与 mobile/README.md 一致：Flutter stable 版本与它默认的 ndkVersion（升级 Flutter 时一起改）
+      FLUTTER_VERSION: '3.50.1'
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install Rust stable (Android targets)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      # 直接从 Flutter 官方仓库取固定版本的 stable（不经第三方 action）
+      - name: Install Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Android SDK / NDK / JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+
+      - name: Build APKs (debug-signed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 手动补建时 create-release 被跳过、tag 与版本号的校验没跑：这里再比一次
+          VERSION=$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{print $2; exit}' pc-gpui/Cargo.toml)
+          if [ "v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 pc-gpui/Cargo.toml 的版本 $VERSION 不一致"
+            exit 1
+          fi
+          flutter --version
+          python3 mobile/scripts/build_release.py --out dist
+          ls -la dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-apks-debug-signed
+          path: dist/mini-todo_*_android-*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # 手机版签名与上传：只检出签名脚本，不执行任何第三方构建代码；密钥库只在这一步的临时目录里存在
+  sign-android:
+    name: Android sign & upload (mobile)
+    needs: [build-android]
+    if: ${{ !cancelled() && needs.build-android.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # 密钥库的 Secrets 放在这个环境里（Settings → Environments），环境限定只有 main 分支（手动补建）与 v* tag 的运行能用，
+    # 别的分支上的工作流（含改了工作流的分支）拿不到正式密钥
+    environment: android-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: |
+            mobile/scripts
+            pc-gpui/Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-apks-debug-signed
+          path: dist
+
+      # Secrets（环境 android-release）：ANDROID_KEYSTORE_BASE64（密钥库文件的 base64）、ANDROID_KEYSTORE_PASSWORD
+      # （密钥库口令 = 密钥口令），配置方法见 mobile/README.md「release 签名」。脚本核对证书指纹，用错密钥直接失败
+      - name: Sign with the release key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::没有配置 Secrets ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD（见 mobile/README.md「release 签名」）"
+            exit 1
+          fi
+          ks="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
+          python3 mobile/scripts/build_release.py --sign-only --keystore "$ks" --out dist
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/mini-todo_*_android-*.apk)
+          if [ "${#files[@]}" -ne 3 ]; then
+            echo "::error::dist/ 下应有 3 个 APK（arm64-v8a / armeabi-v7a / x86_64），实际：${files[*]:-<none>}"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
   # 选中的平台都构建结束之后：对 release 的**全部**资产算 SHA256 → SHA256SUMS.txt 覆盖上传；
   # push 路径再把 draft 转正。手动补建只重算校验和（补传的文件变了，旧的 SUMS 就过期了），
   # 不改 draft / prerelease —— 已发布的版本不能被改回 draft，还在 draft 的也不由补建来转正。
-  # Windows / cloud 失败（或被取消）时不发布；**macOS 失败不挡**：照常发布，只出 warning（PRD：mac 是预览平台）。
-  # 之后在该次运行上 Re-run failed jobs 或 workflow_dispatch（platforms=macos）补建 dmg，publish 随之重跑、SUMS 补上 dmg。
+  # Windows / cloud 失败（或被取消）时不发布；**macOS 与 Android 失败不挡**：照常发布，只出 warning（mac 是预览平台，
+  # 手机版是新平台）。之后在该次运行上 Re-run failed jobs 或 workflow_dispatch（platforms=macos / android）补建，
+  # publish 随之重跑、SUMS 补上新传的文件。
   # 至少要有一个平台本次成功（只补建 mac 且失败时什么都不做）。
   # 校验：下载资产后 `sha256sum -c SHA256SUMS.txt --ignore-missing`
   publish:
-    needs: [create-release, plan, build-windows, build-macos, build-cloud]
+    needs: [create-release, plan, build-windows, build-macos, build-cloud, build-android, sign-android]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') &&
       needs.build-windows.result != 'failure' && needs.build-windows.result != 'cancelled' &&
       needs.build-cloud.result != 'failure' && needs.build-cloud.result != 'cancelled' &&
       (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' ||
-       needs.build-cloud.result == 'success')
+       needs.build-cloud.result == 'success' || needs.sign-android.result == 'success')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -471,6 +604,21 @@ jobs:
           echo "::warning title=macOS dmg 缺失::${msg}"
           {
             echo "### macOS 构建未成功"
+            echo ""
+            echo "${msg}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Warn if the Android build did not succeed
+        if: needs.plan.outputs.android == 'true' && needs.sign-android.result != 'success'
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build-android.result }}
+          SIGN_RESULT: ${{ needs.sign-android.result }}
+        run: |
+          msg="Android 构建 / 签名未成功（build-android: ${BUILD_RESULT}，sign-android: ${SIGN_RESULT}），本次没有产出 mini-todo_${RELEASE_TAG#v}_android-*.apk，其余平台照常发布。签名失败多半是 Secrets（ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD）没配或配错；偶发失败在本次运行上 Re-run failed jobs，或 workflow_dispatch（tag=${RELEASE_TAG}，platforms=android）补建，SHA256SUMS.txt 会随之重算；代码问题要修好后发新版本"
+          echo "::warning title=Android APK 缺失::${msg}"
+          {
+            echo "### Android 构建未成功"
             echo ""
             echo "${msg}"
           } >> "$GITHUB_STEP_SUMMARY"

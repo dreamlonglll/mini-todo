@@ -16,7 +16,9 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.0+1
+# 只用于开发构建（flutter run / 直接 flutter build）。发版由 mobile/scripts/build_release.py 按 pc-gpui/Cargo.toml 的
+# 版本号传 --build-name / --build-number（手机版与 PC 同一个版本号），不要在这里改发版版本
+version: 0.0.0+1
 
 environment:
   sdk: ^3.14.0

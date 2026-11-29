@@ -20,6 +20,8 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 | `rust_builder/` | cargokit：gradle 构建时按 ABI 编译 `rust/`（`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来） |
 | `integration_test/` | 设备上的同步互通测试，`run_sync_interop.py` 编排（只连测试用的 WebDAV） |
 | `test/` | widget / 逻辑测试（假 Repository，不需要 Rust 动态库） |
+| `scripts/build_release.py` | 发版构建（本机与 CI 共用）：版本号取自 `pc-gpui/Cargo.toml`、按 ABI 分包、核对正式证书；CI 的重新签名也是它 |
+| `scripts/gen_launcher_icons.py` | 从 PC 图标生成启动图标（自适应图标 + Android 13 单色层 + 旧版 PNG），改了 PC 图标后重跑 |
 
 ## 常用命令（在 `mobile/` 下）
 
@@ -32,8 +34,23 @@ flutter run -d <设备>                          # 例如 MuMu 的 127.0.0.1:164
 flutter run -d <设备> -t lib/main_smoke.dart   # 冒烟入口
 
 # rust/ 下
-cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+
+# 仓库根目录
+python mobile/scripts/build_release.py --require-release-key   # 发版包 → dist/mini-todo_<版本>_android-<abi>.apk
+python mobile/scripts/build_release.py --abi x86_64            # 只打模拟器用的（有 key.properties 就是正式签名）
+python mobile/scripts/gen_launcher_icons.py                    # 重新生成启动图标
 ```
+
+`flutter` 不在 PATH 时给 `build_release.py` 设环境变量 `FLUTTER`（如 `E:/SDK/FlutterSDK/bin/flutter.bat`）。`rust/Cargo.lock` 与
+pc-gpui 的锁文件保持同版本：core 的依赖变了要同步更新它（CI 一律 `--locked`）。
+
+## 版本号
+
+手机版与 PC 同一个版本号、同一个 tag（`v<版本>`），唯一来源是 `pc-gpui/Cargo.toml` 的 `[workspace.package] version`。
+`build_release.py` 传 `--build-name <版本> --build-number <主×10000 + 次×100 + 修订>`（次、修订都 < 100；预发布与正式版同号），
+按 ABI 分包时 Flutter 再加 ABI 号 × 1000（armeabi-v7a 31102、arm64-v8a 32102、x86_64 34102 这样）。`pubspec.yaml` 的
+`version: 0.0.0+1` 只用于开发构建；「设置 → 关于」显示的是构建时的版本（`appBuildName`）。
 
 Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认 `ndkVersion`，SDK 路径不要带空格）、Rust 的
 `x86_64/aarch64/armv7-linux-android(eabi)` 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里的版本一致）。
@@ -47,9 +64,20 @@ Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认
   `FF:F5:A7:1A:C7:28:71:20:9D:B9:21:77:2D:4B:7D:F1:F8:E4:55:CB:F7:79:EE:29:23:28:03:13:D2:3F:D0:0A`
   （核对：`apksigner verify --print-certs <apk>`）。**密钥库与口令丢了，已安装的用户就无法再升级**，务必多处备份
 - 同一包名换签名的包装不上去（只能卸载重装、丢本机数据）：从 debug 签名的测试包换成正式包时要先卸载
-- 打包：`flutter build apk --release` 是三个 ABI 合在一起的大包（约 78MB）；对外发布用 `--split-per-abi` 按 ABI 分包
-  （真机主要是 arm64-v8a，老设备 armeabi-v7a，x86_64 只给模拟器）
-- CI（待做）：把 `.jks` 的 base64 与口令存成 GitHub Secrets，作业里还原出密钥库和 `key.properties` 再构建
+- 打包：一律用 `scripts/build_release.py`（按 ABI 分包：arm64-v8a 约 27MB、armeabi-v7a 约 24MB、x86_64 约 29MB；
+  真机主要是 arm64-v8a，老设备 armeabi-v7a，x86_64 只给模拟器）。直接 `flutter build apk --release` 是三个 ABI 的合包（约 78MB），
+  版本号也是开发用的 0.0.0
+- CI（`.github/workflows/release.yml`）：`build-android` 不碰任何 Secrets（构建期会执行几百个依赖的构建脚本），打出 debug 签名的包；
+  `sign-android` 在另一台 runner 上只跑 `build_release.py --sign-only`（apksigner 重新签名 + 核对证书指纹）再上传到 Release。
+  密钥放在仓库的**环境** `android-release` 里（`sign-android` 声明了 `environment: android-release`）：Settings → Environments →
+  `android-release`，"Deployment branches and tags" 选 Selected branches and tags，只放行分支 `main`（手动补建用）与 tag `v*`，
+  这样别的分支上的工作流拿不到正式密钥。环境里添加两个 Environment secret：
+  - `ANDROID_KEYSTORE_BASE64`：密钥库文件的 base64（单行）。Windows PowerShell：
+    `[Convert]::ToBase64String([IO.File]::ReadAllBytes('E:\keys\mini-todo-release.jks')) | Set-Clipboard`
+  - `ANDROID_KEYSTORE_PASSWORD`：密钥库口令（= 密钥口令）
+
+  没配或配错时 `sign-android` 失败、Release 里没有 APK（不挡 PC 发布，publish 出 warning），配好后 workflow_dispatch
+  （platforms=`android`）补建
 
 flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37（Android SDK 需要装 platform 37）。通知相关的清单权限
 （POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM）、接收器与 core library desugaring 已配好；
@@ -59,4 +87,5 @@ flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37�
 workmanager 0.10.10（compileSdk 35）：插件清单自带 `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SHORT_SERVICE`（加急任务用，本 App 不用；
 都是普通权限，不弹框）。周期任务不能提前强制执行（`cmd jobscheduler run -f` 会被 WorkManager 以"执行早于计划"推迟），手测要等到
 下一个周期（登记后第一次会立即执行一次）；WorkManager 的作业在命名空间 `androidx.work.systemjobscheduler` 里，强制执行要带
-`-n androidx.work.systemjobscheduler`。
+`-n androidx.work.systemjobscheduler`。构建时 Flutter 会警告 workmanager_android 还在用 Kotlin Gradle 插件（"Future versions of Flutter will
+fail…"）：现在能编，升级 Flutter 前先看插件有没有迁到 Built-in Kotlin。

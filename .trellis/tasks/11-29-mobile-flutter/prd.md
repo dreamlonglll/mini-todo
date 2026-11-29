@@ -85,8 +85,16 @@ mobile/                         Flutter 工程（Android 先行；ios/ 目录保
   后台 WorkManager 周期任务（workmanager 0.10.10，`max(15, 间隔)` 分钟、需联网）；后台任务在 App 进程里另起 isolate，经 `IsolateNameServer`
   与界面协调（界面在前台 → 跳过；在后台 → 转交界面；不在 → 自己打开数据库、同步、重排提醒），同一时刻只有一方排提醒。设置页「自动同步」开关与
   「同步间隔」（本机设置，与 PC 同一组键）。`flutter test` 102 个通过、`flutter analyze` 零问题。MuMu 实测见 `notes-sync.md` 第 5 节；
-  已知：App 被划掉后 MuMu（与国产 ROM 一样）不让后台任务拉起进程，要等用户再打开 App
-- 下一步：P4 其余（CI 构建 APK 与 Secrets、按 ABI 分包、图标、文档）→ 发版
+  实测四种情形（前台、界面在后台转交、进程被回收后后台 isolate 自己同步并排提醒、之后同一进程再开 App）都通过；已知：App 被划掉后 MuMu（与国产 ROM 一样）不让后台任务拉起进程，要等用户再打开 App
+- P4 其余：版本号与 PC 相同（`mobile/scripts/build_release.py` 从 `pc-gpui/Cargo.toml` 取，versionCode = 主×10000 + 次×100 + 修订，
+  分包再加 ABI 号 × 1000；「关于」显示 `appBuildName`）；按 ABI 分包（arm64-v8a 27.4MB / armeabi-v7a 24.1MB / x86_64 29.3MB，原合包 78MB）；
+  启动图标由 PC 图标生成（`mobile/scripts/gen_launcher_icons.py`：自适应图标 + Android 13 单色层 + 旧版 PNG）；`release.yml` 加
+  `build-android`（不碰 Secrets）→ `sign-android`（另一台 runner 只跑签名脚本：Secrets 还原密钥库、apksigner 重新签名、核对证书指纹），
+  失败不挡发布；新增 `mobile-ci.yml`；CLAUDE.md、README、`mobile/README.md`、`.trellis/spec/pc-gpui/{release,verification}.md` 补上手机版。
+  本机实测：三个包都是正式证书、versionName 3.1.2、versionCode 32102 / 31102 / 34102；模拟 CI 的重新签名（debug → 正式）与"用错密钥直接失败"；
+  MuMu 上 versionCode 1 → 34102 覆盖安装、数据保留，桌面图标与「关于 3.1.2」正确。**CI 两个工作流还没在 GitHub 上跑过**（要推分支），
+  Secrets 要维护者在仓库设置里添加
+- 下一步：推分支跑 `mobile-ci.yml`、配 Secrets → 发版（版本号、发布说明、更新日志）
 
 ## 6. 验证
 

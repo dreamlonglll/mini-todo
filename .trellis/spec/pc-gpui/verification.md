@@ -22,6 +22,8 @@
 | 不依赖 GPUI 的 mac 源文件：`platform/macos/ns.rs`、`services/autostart.rs`、`services/single_instance/unix_socket.rs`、`services/tray/mac_icon.rs`、core 的 `services/fence_fs/mac.rs`（`scripts/mac-check/src/lib.rs` 收录的那些） | + §7.1 `mac-check` 交叉检查（本机就能跑） |
 | `cfg(target_os = "macos")` 代码与 mac 行为：`platform/{macos/,mac_geometry.rs,mod.rs,fence_win.rs}`、`windows/mod.rs`（建窗 / 红绿灯）、`windows/fence/`、`services/{mac_menu,tray,single_instance,autostart,notify,logging,scheduler,window_mode,fences}` 的 mac 分支、`theme.rs` 的 mac 字体、`lib.rs`、core `services/fence_fs/` 的 mac 分支、`crates/{app,core}/Cargo.toml` 的 mac 依赖 | + §7.1（能覆盖的部分）+ §7.2 推 `claude/**` 分支跑 `pc-gpui-e2e-macos.yml`（mac 代码唯一的编译门），交付说明里写明哪些只在 runner 上验证过 |
 | 共享代码里会影响 mac 的改动（新窗口种类 / `WindowSpec`、新快捷键、托盘菜单、文件对话框、`cfg(not(windows))` 分支、测试里的临时目录路径） | + §7.2：mac 上 `cfg(not(windows))` 落到 mac 而不是 Linux，测试路径有 `/var` → `/private/var` 陷阱（[gpui-conventions.md §2.15](./gpui-conventions.md)） |
+| core 的任何改动（手机版 `mobile/rust` 直接 path 依赖 core） | + `mobile/rust` 下 `cargo clippy --all-targets --locked -- -D warnings && cargo test --locked`（core 的依赖变了先同步 `mobile/rust/Cargo.lock`）；CI 的 `mobile-ci.yml` 也会跑 |
+| `mobile/**`（手机版） | `mobile/` 下 `flutter analyze` / `flutter test`、`mobile/rust` 下 fmt / clippy / test；涉及界面、提醒、同步的在模拟器上手测，同步改动跑 `mobile/integration_test/run_sync_interop.py`（只连本机临时 WebDAV），见 `mobile/README.md` 与 `.trellis/tasks/11-29-mobile-flutter/` |
 | 升级 `gpui-kit` | 以上全部（[gpui-conventions.md §3](./gpui-conventions.md)） |
 
 ---

@@ -5,6 +5,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/services.dart' show appBuildName;
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -21,8 +22,9 @@ import '../home/sync_action.dart';
 import '../theme.dart';
 import 'reminder_settings.dart';
 
-/// 版本号（与 pubspec.yaml 的 version 一致）
-const String kAppVersion = '1.0.0';
+/// 版本号：构建时的 `--build-name`（发版由 mobile/scripts/build_release.py 按 pc-gpui 的版本号传入，与 PC 同一个版本号），
+/// 没传时是 pubspec.yaml 的 version（开发构建）
+String get appVersion => appBuildName ?? '开发版';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -275,7 +277,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   contentPadding: EdgeInsets.zero,
                   title: const Text('版本'),
                   trailing: Text(
-                    kAppVersion,
+                    appVersion,
                     style: TextStyle(color: colors.textSecondary),
                   ),
                 ),

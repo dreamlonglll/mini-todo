@@ -18,6 +18,10 @@ git 历史取（删除前的最后一个提交是 `749405a`，例如 `git show 7
 `cloud/` 是云端 HTTP API（mini-todo 在远程 VPS 上的复刻，通过同一个 WebDAV 通道与 PC 同步数据，供 AI / Claude Code Skill 通过 REST 读写），
 详见下文「cloud/ 子项目」与 `cloud/README.md`。
 
+`mobile/` 是 Android 手机版（Flutter + flutter_rust_bridge，业务逻辑直接复用 `pc-gpui/crates/core`），是同步网络里的又一台设备：
+同一个 WebDAV 同步文档、同一套合并规则、同一份数据库结构；与 PC 同一个版本号、随同一个 tag 发布。iOS 暂不做。
+详见下文「mobile/ 子项目」与 `mobile/README.md`。
+
 ## 技术栈
 
 | 层级 | 技术选型 | 说明 |
@@ -34,7 +38,7 @@ git 历史取（删除前的最后一个提交是 `749405a`，例如 `git show 7
 
 ## 项目结构
 
-> 项目按平台拆分子目录。`pc-gpui/` 为 Windows / macOS 桌面端（GPUI），`cloud/` 为云端 API，未来可平行加入 `mobile/`、`web/`。
+> 项目按平台拆分子目录。`pc-gpui/` 为 Windows / macOS 桌面端（GPUI），`cloud/` 为云端 API，`mobile/` 为 Android 手机版，未来可平行加入 `web/`。
 
 ```
 mini-todo/
@@ -107,7 +111,8 @@ mini-todo/
 ├── shared/
 │   └── mini-todo-protocol/                 # PC 与 Cloud 共用协议 crate（ID 生成、K5 图片名/MIME、WebDAV XML/ETag、可选 E2EE）
 ├── cloud/                                  # 云端 HTTP API（独立 Rust crate，见下文）
-├── .github/workflows/                      # release / cache-warm / pc-gpui-ci / pc-gpui-e2e-windows / pc-gpui-e2e-macos / cloud-ci
+├── mobile/                                 # Android 手机版（Flutter 工程 + 桥接 crate mobile/rust + cargokit，见下文）
+├── .github/workflows/                      # release / cache-warm / pc-gpui-ci / pc-gpui-e2e-windows / pc-gpui-e2e-macos / cloud-ci / mobile-ci
 ├── CLAUDE.md                               # 项目指南（本文档）
 ├── README.md
 └── AGENTS.md
@@ -833,6 +838,30 @@ todo 可写字段以 `src/model.rs` 的 `TODO_FIELDS` 为准（`title` / `descri
 所有响应附 `X-Sync-Status: healthy | stale | offline` 与 `X-Last-Sync-At`；offline
 时额外加 `Warning: 110 "sync offline"`。
 
+## mobile/ 子项目（Android 手机版）
+
+Flutter 3.50.1 + flutter_rust_bridge 2.13.0。设计、范围、进度与实测记录在 `.trellis/tasks/11-29-mobile-flutter/`（`prd.md`，
+构建 `notes-build.md`、界面 `notes-ui.md`、提醒 `notes-reminders.md`、自动同步 `notes-sync.md`），工程说明见 `mobile/README.md`。
+
+- **业务逻辑全部在 core**：桥接 crate `mobile/rust`（`mini_todo_mobile`，独立 Cargo 工程、自己的 `Cargo.lock`，与 pc-gpui 的锁文件保持同版本，
+  core 的依赖变了要同步更新；CI 一律 `--locked`）只做类型转换、进程级 `Database` 单例与线程切换，**不在桥接层或 Dart 里重写**合并、
+  时间规范化、清单兜底、重复提醒推算。改了 `mobile/rust/src/api/**` 要重新生成 `mobile/lib/src/rust/`（`flutter_rust_bridge_codegen generate`）
+- **为手机版做的 core 改动**（PC 行为不变）：`db::paths::set_app_data_dir`（宿主指定数据目录）、reqwest 按平台分两份声明（Android / iOS 用
+  rustls + webpki-roots）、`reminder::upcoming` 与 `Reminder::fire_time`（接下来的触发时刻交给系统排通知）
+- 手机是一台普通设备：自己的 `device_id`；每个清单的列表 / 四象限、日历筛选存在 `window_prefs`（设备本地、不同步）；自动同步开关与间隔
+  沿用 PC 的同一组本机设置键；WebDAV 密码与加密口令明文存在 App 私有目录（沙箱），第一版不上 Keystore
+- 提醒：core 算触发时刻 → `flutter_local_notifications`（AlarmManager）交给系统排，App 被杀也照样弹；回到 App 时结算（core `run_due`）
+- 自动同步：前台（启动、回到前台、修改后去抖 3 秒、按间隔定时）+ WorkManager 周期任务（App 进程里另起 isolate，经 `IsolateNameServer`
+  与界面协调，同一时刻只有一方排提醒）。App 被从最近任务划掉后，部分系统（MuMu、国产 ROM）不让后台任务拉起进程
+- **版本号与 PC 相同**（唯一来源 `pc-gpui/Cargo.toml`）：`mobile/scripts/build_release.py` 传 `--build-name` / `--build-number`
+  （主×10000 + 次×100 + 修订，按 ABI 分包时 Flutter 再加 ABI 号 × 1000）；`pubspec.yaml` 的 `0.0.0+1` 只用于开发构建
+- **签名**：正式密钥库在维护者本机（别名 `mini-todo`，证书 SHA-256 见 `mobile/README.md`），`mobile/android/key.properties` 与密钥库**绝不提交**；
+  丢了密钥库已安装的用户就无法升级。CI 里构建作业不碰密钥，签名作业用环境 `android-release`（只放行 `main` 与 `v*` tag）里的 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` 重新签名
+- 依赖钉版本：`flutter_local_notifications` 22.3.3（23 要 compileSdk 37）、`workmanager` 0.10.10；Flutter 3.50 的 Material 在
+  `package:material_ui/material_ui.dart`（`package:flutter/material.dart` 已废弃）
+- 测试设备是 MuMu 模拟器（Android 15，x86_64，adb `127.0.0.1:16416`）；同步互通测试只连本机临时 WebDAV（`mobile/integration_test/run_sync_interop.py`
+  + 宿主机上的另一台"设备" `mobile/rust/examples/peer.rs`），**绝不连用户真实的 WebDAV / 数据目录**
+
 ## 开发命令
 
 ```bash
@@ -858,6 +887,12 @@ python3 scripts/intro-video/capture.py --no-build && node scripts/intro-video/re
 # cloud（在 cloud/ 下）
 cargo test --locked        # 含 mock_dav 场景测试（Apache / nginx 语义）
 python3 -m unittest discover -s skill/minitodo -p 'test_*.py'
+
+# mobile（在 mobile/ 下；Windows 上 Flutter 在 E:\SDK\FlutterSDK，Android SDK 经无空格的 junction E:\SDK\AndroidSdk）
+flutter analyze && flutter test                         # 界面 / 逻辑测试（假 Repository，不需要 Rust 动态库）
+(cd rust && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked)
+flutter_rust_bridge_codegen generate                    # 改了 rust/src/api/** 之后
+python scripts/build_release.py --require-release-key  # 发版包 → 仓库根目录 dist/mini-todo_<版本>_android-<abi>.apk
 
 # 端到端（仓库根目录）：Linux 见 pc-gpui/scripts/e2e-linux/README.md；Windows 见 pc-gpui/scripts/e2e-windows/README.md；
 # macOS 见 pc-gpui/scripts/e2e-macos/README.md（一般推 claude/** 分支由 CI pc-gpui-e2e-macos.yml 跑）
@@ -894,9 +929,11 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
 - `release.yml`：推 `v*` tag → 先建 **draft** release（tag 含 `-` 自动标 pre-release）→ Windows 作业构建 pc-gpui release 版并打 NSIS 安装包
   `mini-todo_<版本>_x64-setup.exe` + 便携包 `mini-todo_<版本>_x64-portable.zip`、macOS 作业（`macos-15` arm64，一次构建 aarch64 + x86_64 →
   `lipo` → `bundle.sh` 组装 `.app` 并整包 ad-hoc 签名 → `make-dmg.sh`）出 `mini-todo_<版本>_universal.dmg`、cloud 作业构建 `minitodo-cloud`
-  （linux x86_64 / aarch64）→ publish 作业上传 `SHA256SUMS.txt` 并把 draft 转正。Windows / cloud 失败时不发布；**macOS 失败不挡发布**
-  （mac 是预览平台：照常转正，只出 warning，之后 Re-run failed jobs 或 `workflow_dispatch` 补建 dmg）。`workflow_dispatch`（tag + platforms：
-  `windows` / `macos` / `cloud-x86_64` / `cloud-aarch64`）给已有 release 补建产物。tag 必须等于 `v<pc-gpui 工作区版本>`，否则直接失败
+  （linux x86_64 / aarch64）、手机版 `build-android`（不碰密钥，出 debug 签名的包）→ `sign-android`（另一台 runner 上只跑签名脚本：Secrets 还原
+  密钥库、apksigner 重新签名、核对证书指纹）出 `mini-todo_<版本>_android-{arm64-v8a,armeabi-v7a,x86_64}.apk` → publish 作业上传
+  `SHA256SUMS.txt` 并把 draft 转正。Windows / cloud 失败时不发布；**macOS 与 Android 失败不挡发布**（照常转正，只出 warning，之后
+  Re-run failed jobs 或 `workflow_dispatch` 补建）。`workflow_dispatch`（tag + platforms：`windows` / `macos` / `android` / `cloud-x86_64` /
+  `cloud-aarch64`）给已有 release 补建产物。tag 必须等于 `v<pc-gpui 工作区版本>`，否则直接失败
 - `cache-warm.yml`：在 main 上预热 release 用的 Rust 缓存（`release.yml` 只读缓存；`gpui-windows` / `gpui-macos` / `cloud` 三个作业与 release 逐字对齐）
 - `pc-gpui-ci.yml`：Windows fmt / clippy / test + release 构建（上传 `mini-todo-gpui-windows-x64` 产物），Linux clippy / test，
   macOS clippy / test + universal release 构建并组装 `.app`（上传 `mini-todo-gpui-macos-universal` 产物）
@@ -904,8 +941,10 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
 - `pc-gpui-e2e-macos.yml`：macOS 编译门 + e2e（`checks` clippy / test、`smoke` debug `.app` 的 M 组与收纳箱 MF 组、`release-smoke` release `.app` 不隔离的 P 组）；
   触发条件同 Windows e2e。mac 代码没有别的编译门，改了就推分支看它
 - `cloud-ci.yml`：fmt / clippy / test + Skill 单测
-- **版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `Cargo.lock` 同步），当前 `3.1.2`。cloud 版本在
-  `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`
+- `mobile-ci.yml`：`mobile/**`、core 或 `shared/**` 改动时：桥接 crate fmt / clippy / test、`flutter analyze` / `flutter test`、按发版方式打一个
+  arm64-v8a 的 release 包（debug 签名，上传为产物）
+- **版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `Cargo.lock` 同步），当前 `3.1.2`；手机版用同一个版本号。
+  cloud 版本在 `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`
 - 改版本号时同步改应用内更新日志 `pc-gpui/crates/app/assets/changelog.md`：把 `## 未发布` 改成 `## <版本号>（日期）`（或补写该版本的段落）；
   忘了写时单测 `current_version_has_a_changelog_section` 让 `cargo test` / CI 失败
 

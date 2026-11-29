@@ -4,7 +4,7 @@
 
 # Mini Todo
 
-**简洁、聚焦的 Windows / macOS 桌面待办**
+**简洁、聚焦的 Windows / macOS 桌面待办，另有 Android 手机版**
 
 原生 GPUI 渲染，无需 WebView2 · 列表 / 四象限 / 日历 · Markdown 与子任务 · 提醒与重复 · 桌面收纳箱 · WebDAV 同步
 
@@ -33,6 +33,7 @@ macOS 上是 Apple 芯片 / Intel 通用的 `mini-todo.app`，都**不需要 Web
 
 - **Windows 10 / 11（x64）**：正式支持
 - **macOS 11+（Apple 芯片 / Intel）**：**预览版**，只在 GitHub Actions 的 macOS 虚拟机上做过自动化测试，未经真机验收，欢迎反馈
+- **Android 7.0+ 手机版**：第一版，与电脑通过同一个 WebDAV 互相同步（见[下载与安装](#android-70手机版)）；iOS 暂不提供
 - 不提供 Linux 桌面包
 
 ## 亮点
@@ -43,7 +44,7 @@ macOS 上是 Apple 芯片 / Intel 通用的 `mini-todo.app`，都**不需要 Web
 - **不会忘**：系统通知或应用内通知，提前提醒，按天 / 周 / 月重复
 - **融入桌面**：浅色主题与半透明深色主题，固定模式钉在桌面上，Windows 11 24H2+ 还能嵌入桌面
 - **桌面收纳箱**：把桌面上的文件真正收进一个个收纳箱，与清单、日历窗口拖动时互相吸附对齐
-- **多设备同步**：WebDAV 逐条合并，多台电脑同时改不同的待办也不丢；另有可选的云端 API，让 AI 帮你管待办
+- **多设备同步**：WebDAV 逐条合并，多台电脑、手机同时改不同的待办也不丢；另有可选的云端 API，让 AI 帮你管待办
 
 ## 功能一览
 
@@ -166,6 +167,26 @@ WebDAV 密码明文保存在本机数据库中（与 2.5.0 mac 版相同）；�
 由于没有开发者签名，升级后系统可能会再问一次。遇到问题请到
 [Issues](https://github.com/dreamlonglll/mini-todo/issues) 反馈，最好附上截图与日志。
 
+### Android 7.0+（手机版）
+
+| 文件 | 说明 |
+|---|---|
+| `mini-todo_<版本>_android-arm64-v8a.apk` | 绝大多数手机下这个 |
+| `mini-todo_<版本>_android-armeabi-v7a.apk` | 很老的 32 位手机 |
+| `mini-todo_<版本>_android-x86_64.apk` | 只给电脑上的安卓模拟器 |
+
+1. 安装时系统会请求「允许安装未知来源的应用」，允许即可。以后下载新版本直接覆盖安装，数据保留
+2. 设置里填上与电脑相同的 WebDAV 地址、账号（用了加密口令的也要填同一个口令），就会与电脑互相同步待办、清单、子任务与图片
+3. 第一次有带提醒的待办时会请求通知权限；想让提醒准点，在「设置 → 提醒」里允许「精确闹钟」（不允许时系统可能推迟几分钟）
+
+手机版有：多清单、列表 / 四象限、详情（Markdown 与图片）、子任务、日历（农历、节假日）、提醒（提前提醒、重复）、自动同步。
+没有桌面收纳箱、窗口模式、导入导出。
+
+自动同步：打开或回到 App、修改待办后几秒内都会同步；App 不在前台时由系统安排，最短 15 分钟一次，省电模式下可能推迟。
+部分手机（尤其国产系统）在把 App 从最近任务里划掉后不允许它在后台运行：想让电脑上新建的提醒及时出现在手机上，
+请在系统设置里允许 Mini Todo 自启动 / 后台运行，或时不时打开一下 App。已经同步到手机上的提醒不受影响，到点照常弹出。
+数据保存在 App 的私有目录里（卸载即删除，请先确认已同步到云端）；WebDAV 密码与加密口令也保存在那里（未另外加密）。
+
 ### 数据放在哪里
 
 | | Windows | macOS |
@@ -242,7 +263,8 @@ cargo build --release -p mini-todo --locked              # Windows release → t
   [Linux](pc-gpui/scripts/e2e-linux/README.md) / [Windows](pc-gpui/scripts/e2e-windows/README.md) / [macOS](pc-gpui/scripts/e2e-macos/README.md)；
   mac 的 GPUI 代码在 Linux / Windows 上编不了，只能靠 CI 的 macOS 作业
 - **介绍视频与 README 截图**：由 [`pc-gpui/scripts/intro-video/`](pc-gpui/scripts/intro-video/README.md) 从真实应用生成，界面改版后可一键重新生成
-- **发布**：推 `v*` tag 由 `release.yml` 构建 Windows 安装包 / 便携包、macOS dmg 与 cloud 二进制，版本号只在 `pc-gpui/Cargo.toml` 一处
+- **发布**：推 `v*` tag 由 `release.yml` 构建 Windows 安装包 / 便携包、macOS dmg、Android APK 与 cloud 二进制，版本号只在 `pc-gpui/Cargo.toml` 一处
+- **手机版**：Flutter 工程在 `mobile/`，业务逻辑直接复用 `crates/core`（flutter_rust_bridge），工程说明与命令见 [`mobile/README.md`](mobile/README.md)
 - **文档**：代码结构与约定见 [`crates/app/README.md`](pc-gpui/crates/app/README.md)、[`crates/core/README.md`](pc-gpui/crates/core/README.md)；
   项目总览与维护检查清单见 [`CLAUDE.md`](CLAUDE.md)；GPUI 约定、数据兼容、同步协议、验证门槛与发布流程见 [`.trellis/spec/`](.trellis/spec/)
 - **云端 API**：独立 crate，在 `cloud/` 下 `cargo test --locked`；Skill 单测 `python3 -m unittest discover -s skill/minitodo -p 'test_*.py'`
@@ -259,7 +281,8 @@ cargo build --release -p mini-todo --locked              # Windows release → t
 | 云同步 | WebDAV（reqwest） | 兼容坚果云、Nextcloud、Apache / nginx 自建等 |
 | 农历 | tyme4rs | 结果与 lunar-javascript 逐日比对一致 |
 | 平台集成 | windows crate（Win32）、objc2（AppKit）、tray-icon、notify-rust、auto-launch | 窗口模式与嵌入桌面、托盘 / 菜单栏图标、系统通知、开机自启 |
-| 安装包 | NSIS / dmg | Windows x64 安装包与便携 zip；macOS universal dmg（ad-hoc 签名） |
+| 安装包 | NSIS / dmg / APK | Windows x64 安装包与便携 zip；macOS universal dmg（ad-hoc 签名）；Android 按 ABI 分包的 APK |
+| 手机版 | Flutter + flutter_rust_bridge | Android；同步、提醒推算等业务逻辑与电脑共用同一份 Rust 核心 |
 | 云端 API | Rust + Axum | 独立 HTTP 服务，供 AI Skill / 定时任务读写待办 |
 | CI / 测试 | GitHub Actions + 本地脚本 | Windows / macOS / Linux 的 lint 与单测、Windows / macOS 端到端测试、发布流水线；Linux 截图回归与端到端测试 |
 
@@ -272,6 +295,7 @@ mini-todo/
 │   ├── crates/app/          # GPUI 界面、窗口与平台集成（托盘 / 菜单栏图标、通知、开机自启……）
 │   └── scripts/             # 截图回归、端到端测试、介绍视频生成、Windows 安装器与 macOS 打包脚本
 ├── cloud/                   # 云端 HTTP API（Rust + Axum，独立 crate）与 Claude Code / openclaw Skill
+├── mobile/                  # Android 手机版（Flutter + flutter_rust_bridge，复用 crates/core）
 ├── docs/
 │   ├── 开发文档/             # 项目概述、技术架构、功能需求、UI 设计规范、数据库设计等
 │   ├── images/              # README 截图
