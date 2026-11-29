@@ -232,6 +232,9 @@ mini-todo.app/Contents/
 - 工具链版本（`release.yml` 与 `mobile-ci.yml` 两处一致）：Flutter 3.50.1（从官方仓库 git clone 对应 tag，不用第三方 action）、
   NDK 28.2.13676358（= Flutter 默认的 `ndkVersion`）、JDK 21（runner 的 `JAVA_HOME_21_X64`）、platform / build-tools 36。
   没有 Rust 缓存（没有对应的 cache-warm 作业），一次构建三个 ABI
+- **Maven Central 限流**：GitHub runner 的共享 IP 下载 Gradle 依赖时常收到 HTTP 429（v3.2.0 前第一次跑 mobile-ci 就遇到）。两道防线：
+  `gradle/actions/setup-gradle` 缓存 `~/.gradle`（只在 main 上的 mobile-ci 写，`build-android` 只读）；`build_release.py` 发现构建输出里有
+  下载失败 / 429 时等 90 秒重试，最多 3 次（编译错误不重试）。都没救回来时就是 Android 构建失败（不挡发布），稍后 `platforms=android` 补建
 - **密钥放在环境 `android-release`**（`sign-android` 的 `environment:`）：环境只放行分支 `main`（workflow_dispatch 补建时 ref 是分支）与
   tag `v*`，别的分支上的工作流（含改了工作流的 PR 分支）拿不到 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD`。
   Secrets 必须建成这个环境的 Environment secret（建成别的环境的读不到；仓库级 Secret 也读得到，但没有分支限制）

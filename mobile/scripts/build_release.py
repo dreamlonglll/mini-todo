@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +117,45 @@ def verify_signature(apksigner: str, apk: Path) -> None:
     print(f"  签名 OK（正式证书）：{apk.name}")
 
 
+# Gradle 下载依赖失败的特征：CI runner 的共享 IP 常被 Maven Central / Gradle 插件仓库限流（HTTP 429），过一会儿再试就好。
+# 只有输出里出现这些时才重试；编译错误等其它失败直接退出
+NETWORK_ERROR_MARKERS = (
+    "Gradle threw an error while downloading artifacts from the network",
+    "Received status code 429",
+    "Too Many Requests",
+    "Could not GET 'http",
+    "Could not HEAD 'http",
+    "Connection reset",
+    "Read timed out",
+)
+BUILD_ATTEMPTS = 3
+RETRY_WAIT_SECONDS = 90
+
+
+def run_build(cmd: list[str]) -> None:
+    """执行 flutter build：输出照常打印，遇到网络错误等一会儿重试（最多 BUILD_ATTEMPTS 次）"""
+    for attempt in range(1, BUILD_ATTEMPTS + 1):
+        print("$", " ".join(cmd), flush=True)
+        network_error = False
+        # Windows 上 flutter 是 .bat：经 shell 才能执行
+        with subprocess.Popen(
+            cmd, cwd=MOBILE, shell=os.name == "nt",
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                print(line, end="", flush=True)
+                if any(marker in line for marker in NETWORK_ERROR_MARKERS):
+                    network_error = True
+        if proc.returncode == 0:
+            return
+        if not network_error or attempt == BUILD_ATTEMPTS:
+            sys.exit(f"flutter build 失败（退出码 {proc.returncode}，第 {attempt} 次）")
+        print(f"下载依赖时网络出错（多半是限流），{RETRY_WAIT_SECONDS} 秒后重试（第 {attempt + 1} / {BUILD_ATTEMPTS} 次）", flush=True)
+        time.sleep(RETRY_WAIT_SECONDS)
+
+
 def resign(apksigner: str, keystore: Path, apk: Path) -> None:
     """用正式密钥重新签名（替换掉 debug 签名；minSdk 24 只有 v2 / v3 签名，不生成 v4 的 .idsig）"""
     if not os.environ.get("ANDROID_KEYSTORE_PASSWORD"):
@@ -187,9 +227,7 @@ def main() -> None:
         "--target-platform", ",".join(ABIS[a] for a in abis),
         "--build-name", version, "--build-number", str(code),
     ]
-    print("$", " ".join(cmd), flush=True)
-    # Windows 上 flutter 是 .bat：经 shell 才能执行
-    subprocess.run(cmd, cwd=MOBILE, check=True, shell=os.name == "nt")
+    run_build(cmd)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

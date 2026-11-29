@@ -483,6 +483,13 @@ jobs:
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
+      # Gradle 依赖缓存：只读 mobile-ci.yml 在 main 上存的那份（runner 的共享 IP 常被 Maven Central 限流 429；
+      # 没命中时照常联网，build_release.py 遇到下载失败会等一会儿重试）
+      - name: Gradle cache (read-only)
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: true
+
       - name: Android SDK / NDK / JDK
         shell: bash
         run: |

@@ -58,6 +58,11 @@ jobs:
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
+      # Gradle 依赖缓存（~/.gradle）：按 gradle/actions 的默认规则只在 main 上写，其它分支与 release.yml 的 build-android 只读。
+      # runner 的共享 IP 常被 Maven Central 限流（HTTP 429），缓存命中就不用再下载
+      - name: Gradle cache
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
       - name: Android SDK / NDK / JDK
         run: |
           set -euo pipefail
