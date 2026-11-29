@@ -490,6 +490,25 @@ jobs:
         with:
           cache-read-only: true
 
+      # Flutter 引擎包（io.flutter:*）只在 Flutter 自己的仓库里，但 Gradle 默认会先去 Maven Central 查：那边常对 runner 限流（429），
+      # 一次 429 就让整个构建失败（v3.2.0 第一次发版就因此缺了 APK）。用初始化脚本把 io.flutter 限定到 Flutter 仓库。
+      # ⚠️ 与 mobile-ci.yml 同名步骤逐字一致；写在工作流里而不是仓库文件里：手动补建时工作流取自 main、代码取自 tag，旧 tag 也能用上
+      - name: Gradle init script (io.flutter only from Flutter storage)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
+          def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
+          allprojects {
+              repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri(flutterStorage) } }
+                      filter { includeGroup 'io.flutter' }
+                  }
+              }
+          }
+          EOF
+
       - name: Android SDK / NDK / JDK
         shell: bash
         run: |

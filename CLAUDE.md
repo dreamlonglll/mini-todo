@@ -942,7 +942,7 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
   触发条件同 Windows e2e。mac 代码没有别的编译门，改了就推分支看它
 - `cloud-ci.yml`：fmt / clippy / test + Skill 单测
 - `mobile-ci.yml`：`mobile/**`、core 或 `shared/**` 改动时：桥接 crate fmt / clippy / test、`flutter analyze` / `flutter test`、按发版方式打一个
-  arm64-v8a 的 release 包（debug 签名，上传为产物）
+  三个 ABI 的 release 包（debug 签名，上传为产物；同时在 main 上存 Gradle 依赖缓存给发版用）
 - **版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `Cargo.lock` 同步），当前 `3.1.2`；手机版用同一个版本号。
   cloud 版本在 `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`
 - 改版本号时同步改应用内更新日志 `pc-gpui/crates/app/assets/changelog.md`：把 `## 未发布` 改成 `## <版本号>（日期）`（或补写该版本的段落）；

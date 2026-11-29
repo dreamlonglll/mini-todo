@@ -1,7 +1,7 @@
 name: Mobile CI
 
 # 手机版（mobile/，Flutter + flutter_rust_bridge + mini-todo-core）的编译门：桥接 crate 的 fmt / clippy / test、
-# flutter analyze / test，再按发版的方式打一个 arm64-v8a 的 release 包（release.yml 的 build-android 同一个脚本、
+# flutter analyze / test，再按发版的方式打三个 ABI 的 release 包（release.yml 的 build-android 同一个脚本、
 # 同一套工具链版本，发版前就能发现 Gradle / cargokit / NDK 的问题；这里没有密钥，包是 debug 签名的）。
 # core 改了也要跑：手机版直接 path 依赖 pc-gpui/crates/core。
 
@@ -63,6 +63,23 @@ jobs:
       - name: Gradle cache
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
 
+      # ⚠️ 与 release.yml 的 build-android 同名步骤逐字一致（说明见那边）
+      - name: Gradle init script (io.flutter only from Flutter storage)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
+          def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
+          allprojects {
+              repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri(flutterStorage) } }
+                      filter { includeGroup 'io.flutter' }
+                  }
+              }
+          }
+          EOF
+
       - name: Android SDK / NDK / JDK
         run: |
           set -euo pipefail
@@ -87,12 +104,13 @@ jobs:
           flutter analyze
           flutter test
 
-      - name: Release APK (arm64-v8a, debug-signed)
-        run: python3 mobile/scripts/build_release.py --abi arm64-v8a --out dist
+      # 三个 ABI 都打（与发版相同）：发版前就能发现某个 ABI 的问题，main 上存的 Gradle 缓存也带齐三个 ABI 的 Flutter 引擎包
+      - name: Release APKs (debug-signed)
+        run: python3 mobile/scripts/build_release.py --out dist
 
-      - name: Upload APK
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: mini-todo-android-arm64-v8a
-          path: dist/mini-todo_*_android-arm64-v8a.apk
+          name: mini-todo-android-apks
+          path: dist/mini-todo_*_android-*.apk
           if-no-files-found: error

@@ -235,6 +235,10 @@ mini-todo.app/Contents/
 - **Maven Central 限流**：GitHub runner 的共享 IP 下载 Gradle 依赖时常收到 HTTP 429（v3.2.0 前第一次跑 mobile-ci 就遇到）。两道防线：
   `gradle/actions/setup-gradle` 缓存 `~/.gradle`（只在 main 上的 mobile-ci 写，`build-android` 只读）；`build_release.py` 发现构建输出里有
   下载失败 / 429 时等 90 秒重试，最多 3 次（编译错误不重试）。都没救回来时就是 Android 构建失败（不挡发布），稍后 `platforms=android` 补建
+- **Flutter 引擎包只从 Flutter 仓库取**：`io.flutter:*`（各 ABI 的引擎、embedding）只在 `download.flutter.io`，但 Gradle 默认先问 Maven Central，
+  一次 429 就整个失败（v3.2.0 第一次发版 armeabi-v7a / x86_64 的引擎包就这样缺了 APK，补建修好）。两个工作流都在构建前写一个 Gradle 初始化脚本
+  `~/.gradle/init.d/flutter-artifacts.gradle`，用 `exclusiveContent` 把 `io.flutter` 限定到 Flutter 仓库（尊重 `FLUTTER_STORAGE_BASE_URL`）。
+  写在工作流里而不是仓库文件里：补建时工作流取自 main、代码取自 tag，旧 tag 也用得上；两处逐字一致。mobile-ci 打三个 ABI，缓存里也有全部引擎包
 - **密钥放在环境 `android-release`**（`sign-android` 的 `environment:`）：环境只放行分支 `main`（workflow_dispatch 补建时 ref 是分支）与
   tag `v*`，别的分支上的工作流（含改了工作流的 PR 分支）拿不到 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD`。
   Secrets 必须建成这个环境的 Environment secret（建成别的环境的读不到；仓库级 Secret 也读得到，但没有分支限制）
