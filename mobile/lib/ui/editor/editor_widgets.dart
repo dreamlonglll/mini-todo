@@ -1,4 +1,4 @@
-// 编辑页的表单控件：表单项、可点的选择框、数字输入、颜色、象限、日期 + 时间行。
+// 编辑页的表单控件：表单项、可点的选择框、一体化数字步进器、颜色、象限、日期 + 时间行、元信息徽章。
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../logic/datetime.dart';
 import '../../logic/todo_logic.dart';
 import '../ep_icon.dart';
+import '../motion.dart';
 import '../theme.dart';
 
 /// 一个表单项（label 在上，PC `el-form label-position="top"`）
@@ -16,18 +17,20 @@ class FormItem extends StatelessWidget {
     required this.child,
     this.required = false,
     this.trailing,
+    this.bottom = 16,
   });
 
   final String label;
   final Widget child;
   final bool required;
   final Widget? trailing;
+  final double bottom;
 
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 18),
+      padding: EdgeInsets.only(bottom: bottom),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -40,12 +43,16 @@ class FormItem extends StatelessWidget {
                 ),
               Text(
                 label,
-                style: TextStyle(fontSize: 14, color: colors.textSecondary),
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: colors.textSecondary,
+                ),
               ),
               if (trailing != null) ...[const Spacer(), trailing!],
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 7),
           child,
         ],
       ),
@@ -74,24 +81,37 @@ class PickerField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final enabled = onTap != null;
     final value = text;
     return InkWell(
-      borderRadius: BorderRadius.circular(Radii.md),
-      onTap: onTap,
-      child: Container(
-        height: 40,
-        padding: const EdgeInsets.only(left: 10, right: 4),
+      borderRadius: BorderRadius.circular(10),
+      onTap: onTap == null
+          ? null
+          : () {
+              HapticFeedback.selectionClick();
+              onTap!();
+            },
+      child: AnimatedContainer(
+        duration: reduce ? Duration.zero : AppMotion.fast,
+        height: 44,
+        padding: const EdgeInsets.only(left: 12, right: 6),
         decoration: BoxDecoration(
           border: Border.all(color: colors.border),
-          borderRadius: BorderRadius.circular(Radii.md),
-          color: enabled ? null : colors.bgTertiary,
+          borderRadius: BorderRadius.circular(10),
+          color: enabled ? colors.bgSecondary : colors.bgTertiary,
         ),
         child: Row(
           children: [
             if (icon != null) ...[
-              EpIcon(icon!, size: 15, color: colors.textTertiary),
-              const SizedBox(width: 6),
+              EpIcon(
+                icon!,
+                size: 15,
+                color: value == null || !enabled
+                    ? colors.textTertiary
+                    : colors.textSecondary,
+              ),
+              const SizedBox(width: 8),
             ],
             Expanded(
               child: Text(
@@ -113,7 +133,19 @@ class PickerField extends StatelessWidget {
                   padding: EdgeInsets.zero,
                   tooltip: '清除',
                   icon: EpIcon(Ep.close, size: 14, color: colors.textTertiary),
-                  onPressed: onClear,
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    onClear!();
+                  },
+                ),
+              )
+            else if (enabled)
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: EpIcon(
+                  Ep.arrowRight,
+                  size: 13,
+                  color: colors.textTertiary,
                 ),
               )
             else
@@ -204,7 +236,7 @@ class DateTimeFields extends StatelessWidget {
   }
 }
 
-/// 数字输入：− [数字] +，超出范围夹回
+/// 数字输入：一体化圆角步进器 `− | [数字] | +`，超出范围夹回
 class NumberInput extends StatefulWidget {
   const NumberInput({
     super.key,
@@ -246,6 +278,7 @@ class _NumberInputState extends State<NumberInput> {
   }
 
   void _set(int v) {
+    HapticFeedback.selectionClick();
     final clamped = v.clamp(widget.min, widget.max);
     _controller.text = '$clamped';
     widget.onChanged(clamped);
@@ -257,47 +290,104 @@ class _NumberInputState extends State<NumberInput> {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        IconButton(
-          tooltip: '减少',
-          onPressed: widget.value > widget.min
-              ? () => _set(widget.value - 1)
-              : null,
-          icon: Text(
-            '−',
-            style: TextStyle(fontSize: 20, color: colors.textSecondary),
+        Container(
+          height: 40,
+          decoration: BoxDecoration(
+            color: colors.bgSecondary,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colors.border),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 38,
+                height: 38,
+                child: IconButton(
+                  padding: EdgeInsets.zero,
+                  tooltip: '减少',
+                  onPressed: widget.value > widget.min
+                      ? () => _set(widget.value - 1)
+                      : null,
+                  icon: Text(
+                    '−',
+                    style: TextStyle(
+                      fontSize: 18,
+                      color: widget.value > widget.min
+                          ? colors.textPrimary
+                          : colors.textTertiary,
+                    ),
+                  ),
+                ),
+              ),
+              Container(width: 0.8, height: 22, color: colors.dividerSubtle),
+              SizedBox(
+                width: 56,
+                child: TextField(
+                  controller: _controller,
+                  textAlign: TextAlign.center,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    filled: false,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 8,
+                    ),
+                  ),
+                  onChanged: (text) {
+                    final v = int.tryParse(text);
+                    if (v != null) {
+                      widget.onChanged(v.clamp(widget.min, widget.max));
+                    }
+                  },
+                  onEditingComplete: () => _set(widget.value),
+                ),
+              ),
+              Container(width: 0.8, height: 22, color: colors.dividerSubtle),
+              SizedBox(
+                width: 38,
+                height: 38,
+                child: IconButton(
+                  padding: EdgeInsets.zero,
+                  tooltip: '增加',
+                  onPressed: widget.value < widget.max
+                      ? () => _set(widget.value + 1)
+                      : null,
+                  icon: EpIcon(
+                    Ep.plus,
+                    size: 15,
+                    color: widget.value < widget.max
+                        ? colors.textPrimary
+                        : colors.textTertiary,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
-        SizedBox(
-          width: 64,
-          child: TextField(
-            controller: _controller,
-            textAlign: TextAlign.center,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            onChanged: (text) {
-              final v = int.tryParse(text);
-              if (v != null) {
-                widget.onChanged(v.clamp(widget.min, widget.max));
-              }
-            },
-            onEditingComplete: () => _set(widget.value),
+        if (widget.suffix != null) ...[
+          const SizedBox(width: 8),
+          Text(
+            widget.suffix!,
+            style: TextStyle(fontSize: 13, color: colors.textSecondary),
           ),
-        ),
-        IconButton(
-          tooltip: '增加',
-          onPressed: widget.value < widget.max
-              ? () => _set(widget.value + 1)
-              : null,
-          icon: EpIcon(Ep.plus, size: 16, color: colors.textSecondary),
-        ),
-        if (widget.suffix != null)
-          Text(widget.suffix!, style: TextStyle(color: colors.textSecondary)),
+        ],
       ],
     );
   }
 }
 
-/// 颜色：8 个预设色（自定义的颜色额外显示一格）
+/// 颜色：8 个预设色（自定义的颜色额外显示一格；选中弹跳放大 + 彩色光晕）
 class ColorChoices extends StatelessWidget {
   const ColorChoices({super.key, required this.value, required this.onChanged});
 
@@ -306,33 +396,66 @@ class ColorChoices extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final custom = !kPresetColors.any((c) => c.$2 == value);
     Widget swatch(String name, String hex) {
       // 激活判断是区分大小写的字符串相等（与 PC 一致）
       final active = hex == value;
+      final c = todoColor(hex);
+      final dur = reduce ? Duration.zero : AppMotion.fast;
       return Tooltip(
         message: name,
         child: Semantics(
           button: true,
           selected: active,
           label: name,
-          child: GestureDetector(
-            onTap: () => onChanged(hex),
-            child: Container(
-              width: 30,
-              height: 30,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: todoColor(hex),
-                borderRadius: BorderRadius.circular(Radii.base),
-                border: Border.all(
-                  color: active ? kPrimary : Colors.transparent,
-                  width: 2,
+          child: TapScale(
+            haptic: true,
+            scale: 0.90,
+            child: GestureDetector(
+              onTap: () => onChanged(hex),
+              child: AnimatedScale(
+                scale: active ? 1.10 : 1.0,
+                duration: dur,
+                curve: AppMotion.bounce,
+                child: AnimatedContainer(
+                  duration: dur,
+                  width: 32,
+                  height: 32,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: c,
+                    borderRadius: BorderRadius.circular(Radii.md),
+                    border: Border.all(
+                      color: active ? Colors.white : Colors.transparent,
+                      width: 2,
+                    ),
+                    boxShadow: active
+                        ? [
+                            BoxShadow(
+                              color: c.withValues(alpha: 0.4),
+                              blurRadius: 8,
+                              spreadRadius: 1,
+                            ),
+                          ]
+                        : const [],
+                  ),
+                  child: AnimatedScale(
+                    scale: active ? 1.0 : 0.0,
+                    duration: dur,
+                    curve: AppMotion.bounce,
+                    child: AnimatedOpacity(
+                      opacity: active ? 1.0 : 0.0,
+                      duration: dur,
+                      child: const EpIcon(
+                        Ep.check,
+                        size: 15,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
                 ),
               ),
-              child: active
-                  ? const EpIcon(Ep.check, size: 14, color: Colors.white)
-                  : null,
             ),
           ),
         ),
@@ -364,44 +487,81 @@ class QuadrantChoices extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     Widget tile(QuadrantInfo q) {
       final color = Color(q.argb);
       final active = q.id == value;
+      final dur = reduce ? Duration.zero : AppMotion.fast;
       return Expanded(
         child: Semantics(
           button: true,
           selected: active,
-          child: GestureDetector(
-            onTap: () => onChanged(q.id),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-              decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(Radii.md),
-                border: Border.all(
-                  color: active ? color : Colors.transparent,
-                  width: 2,
+          child: TapScale(
+            haptic: true,
+            child: GestureDetector(
+              onTap: () => onChanged(q.id),
+              child: AnimatedContainer(
+                duration: dur,
+                curve: AppMotion.standard,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 11,
                 ),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: color,
-                      shape: BoxShape.circle,
-                    ),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: active ? 0.15 : 0.07),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: active
+                        ? color
+                        : colors.border.withValues(alpha: 0.6),
+                    width: active ? 1.8 : 1,
                   ),
-                  const SizedBox(width: 8),
-                  Flexible(
-                    child: Text(
-                      q.name,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13, color: colors.textPrimary),
+                  boxShadow: active
+                      ? [
+                          BoxShadow(
+                            color: color.withValues(alpha: 0.14),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ]
+                      : const [],
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: color,
+                        shape: BoxShape.circle,
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        q.name,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: active
+                              ? FontWeight.w600
+                              : FontWeight.normal,
+                          color: colors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    AnimatedScale(
+                      scale: active ? 1.0 : 0.0,
+                      duration: dur,
+                      curve: AppMotion.bounce,
+                      child: AnimatedOpacity(
+                        opacity: active ? 1.0 : 0.0,
+                        duration: dur,
+                        child: EpIcon(Ep.check, size: 14, color: color),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -450,10 +610,11 @@ class InfoBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
     decoration: BoxDecoration(
       color: background,
-      borderRadius: BorderRadius.circular(20),
+      borderRadius: BorderRadius.circular(Radii.pill),
+      border: Border.all(color: color.withValues(alpha: 0.18), width: 0.6),
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
@@ -475,7 +636,7 @@ class InfoBadge extends StatelessWidget {
             style: TextStyle(
               fontSize: FontSizes.meta,
               color: color,
-              height: 1.6,
+              height: 1.45,
             ),
           ),
         ),

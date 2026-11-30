@@ -24,7 +24,13 @@ typedef ImageTapCallback = void Function(MarkdownImage image);
 
 /// Markdown 里的一张图片
 class MarkdownImage {
-  const MarkdownImage({this.file, this.url, required this.alt, this.size});
+  const MarkdownImage({
+    this.file,
+    this.url,
+    required this.alt,
+    this.size,
+    this.heroTag,
+  });
 
   /// 本机图片文件
   final File? file;
@@ -33,6 +39,9 @@ class MarkdownImage {
   final String? url;
   final String alt;
   final ImageSize? size;
+
+  /// 全屏预览 Hero 动画标签
+  final Object? heroTag;
 }
 
 class MarkdownView extends StatefulWidget {
@@ -150,6 +159,8 @@ class _MdBuilder {
   final void Function(String href)? onTapLink;
   final ImageTapCallback? onTapImage;
   final List<GestureRecognizer> recognizers;
+
+  int _imageIndex = 0;
 
   static const double _blockGap = 8;
 
@@ -559,9 +570,15 @@ class _MdBuilder {
 
     MarkdownImage? image;
     Widget child;
+    final heroTag = 'md-img-$src-${_imageIndex++}';
     if (name != null && imagesDir.isNotEmpty) {
       final file = File('$imagesDir/$name');
-      image = MarkdownImage(file: file, alt: alt, size: size);
+      image = MarkdownImage(
+        file: file,
+        alt: alt,
+        size: size,
+        heroTag: heroTag,
+      );
       child = Image.file(
         file,
         width: width,
@@ -570,7 +587,12 @@ class _MdBuilder {
         errorBuilder: (_, _, _) => broken(),
       );
     } else if (src.startsWith('http://') || src.startsWith('https://')) {
-      image = MarkdownImage(url: src, alt: alt, size: size);
+      image = MarkdownImage(
+        url: src,
+        alt: alt,
+        size: size,
+        heroTag: heroTag,
+      );
       child = Image.network(
         src,
         width: width,
@@ -582,14 +604,17 @@ class _MdBuilder {
       child = broken();
     }
     final tapped = image;
+    final clipped = ClipRRect(
+      borderRadius: BorderRadius.circular(Radii.sm),
+      child: child,
+    );
     return GestureDetector(
       onTap: tapped == null || onTapImage == null
           ? null
           : () => onTapImage!(tapped),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(Radii.sm),
-        child: child,
-      ),
+      child: (tapped != null && onTapImage != null && tapped.heroTag != null)
+          ? Hero(tag: tapped.heroTag!, child: clipped)
+          : clipped,
     );
   }
 }

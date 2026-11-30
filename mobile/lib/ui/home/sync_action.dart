@@ -1,6 +1,7 @@
-// 同步：标题栏按钮（同步中转圈）与共用的"执行一次同步并提示结果"（PC `services/sync.rs` 的提示规则：没有变化是
+// 同步：标题栏按钮（同步中转圈，结束时平滑归位）与共用的"执行一次同步并提示结果"（PC `services/sync.rs` 的提示规则：没有变化是
 // info、其它 success；有跳过的记录另给警告；已有同步在进行时 info；其余 `前缀：详情`）。
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -9,6 +10,7 @@ import '../../logic/todo_logic.dart';
 import '../../state/app_state.dart';
 import '../ep_icon.dart';
 import '../feedback.dart';
+import '../theme.dart';
 
 /// 执行一次同步并提示结果；返回是否成功
 Future<bool> runSyncWithFeedback(
@@ -58,6 +60,7 @@ class _SyncButtonState extends State<SyncButton>
     vsync: this,
     duration: const Duration(milliseconds: 900),
   );
+  bool _wasSyncing = false;
 
   @override
   void dispose() {
@@ -65,22 +68,42 @@ class _SyncButtonState extends State<SyncButton>
     super.dispose();
   }
 
+  void _syncAnimation(bool syncing) {
+    if (syncing == _wasSyncing) return;
+    _wasSyncing = syncing;
+    if (syncing) {
+      _spin.repeat();
+    } else if (_spin.isAnimating || _spin.value > 0) {
+      final remaining = (1.0 - _spin.value).clamp(0.05, 1.0);
+      final ms = (remaining * 700).round().clamp(120, 700);
+      _spin
+          .animateTo(
+            1.0,
+            duration: Duration(milliseconds: ms),
+            curve: Curves.easeOutCubic,
+          )
+          .then((_) {
+            if (mounted && !_wasSyncing) _spin.reset();
+          });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final syncing = context.select<AppState, bool>((s) => s.syncing);
-    if (syncing && !_spin.isAnimating) {
-      _spin.repeat();
-    } else if (!syncing && _spin.isAnimating) {
-      _spin
-        ..stop()
-        ..reset();
-    }
+    _syncAnimation(syncing);
     return IconButton(
       tooltip: syncing ? '同步中' : '同步',
       onPressed: syncing
           ? null
-          : () => runSyncWithFeedback(context, SyncKind.manual),
-      icon: RotationTransition(turns: _spin, child: const EpIcon(Ep.refresh)),
+          : () {
+              HapticFeedback.lightImpact();
+              runSyncWithFeedback(context, SyncKind.manual);
+            },
+      icon: RotationTransition(
+        turns: _spin,
+        child: EpIcon(Ep.refresh, color: syncing ? kPrimary : null),
+      ),
     );
   }
 }

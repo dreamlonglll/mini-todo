@@ -3,6 +3,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -11,6 +12,7 @@ import '../calendar/calendar_page.dart';
 import '../editor/editor_page.dart';
 import '../ep_icon.dart';
 import '../feedback.dart';
+import '../motion.dart';
 import '../settings/settings_page.dart';
 import '../theme.dart';
 import 'list_drawer.dart';
@@ -64,6 +66,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _toggleView(AppState state, int listId, bool quadrant) async {
+    HapticFeedback.selectionClick();
     try {
       await state.setViewMode(listId, quadrant ? kViewList : kViewQuadrant);
     } catch (e) {
@@ -75,13 +78,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final listId = state.currentListId;
+    final listTitle = state.listName(listId);
     final quadrant = state.viewModeOf(listId) == kViewQuadrant;
     final Widget body;
     if (!state.loaded) {
-      body = const Center(child: CircularProgressIndicator());
+      body = const Center(
+        key: ValueKey('home-loading'),
+        child: CircularProgressIndicator(),
+      );
     } else if (state.loadError != null && state.entries.isEmpty) {
       body = Center(
+        key: const ValueKey('home-error'),
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
@@ -110,17 +119,67 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           builder: (context) => IconButton(
             tooltip: '清单',
             icon: const EpIcon(Ep.expand),
-            onPressed: () => Scaffold.of(context).openDrawer(),
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              Scaffold.of(context).openDrawer();
+            },
           ),
         ),
         titleSpacing: 0,
-        title: Text(state.listName(listId), overflow: TextOverflow.ellipsis),
+        title: AnimatedSwitcher(
+          duration: reduce ? Duration.zero : AppMotion.fast,
+          switchInCurve: AppMotion.standard,
+          layoutBuilder: (currentChild, previousChildren) => Stack(
+            alignment: Alignment.centerLeft,
+            children: [...previousChildren, ?currentChild],
+          ),
+          transitionBuilder: (child, anim) => reduce
+              ? child
+              : FadeTransition(
+                  opacity: anim,
+                  child: SlideTransition(
+                    position: Tween<Offset>(
+                      begin: const Offset(0, 0.15),
+                      end: Offset.zero,
+                    ).animate(anim),
+                    child: child,
+                  ),
+                ),
+          child: Text(
+            listTitle,
+            key: ValueKey('title-$listId-$listTitle'),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(0.5),
+          child: Divider(
+            height: 0.5,
+            thickness: 0.5,
+            color: colors.border.withValues(alpha: 0.6),
+          ),
+        ),
         actions: [
           IconButton(
             tooltip: quadrant ? '列表视图' : '四象限视图',
-            icon: quadrant
-                ? const EpIcon(Ep.list)
-                : const EpIcon.app(AppIcons.quadGrid),
+            icon: AnimatedSwitcher(
+              duration: reduce ? Duration.zero : AppMotion.fast,
+              transitionBuilder: (child, anim) => reduce
+                  ? child
+                  : FadeTransition(
+                      opacity: anim,
+                      child: ScaleTransition(
+                        scale: Tween<double>(begin: 0.85, end: 1.0).animate(anim),
+                        child: child,
+                      ),
+                    ),
+              child: quadrant
+                  ? const EpIcon(Ep.list, key: ValueKey('mode-list'))
+                  : const EpIcon.app(
+                      AppIcons.quadGrid,
+                      key: ValueKey('mode-quad'),
+                    ),
+            ),
             onPressed: () => _toggleView(state, listId, quadrant),
           ),
           const SyncButton(),
@@ -140,15 +199,32 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         ],
       ),
-      body: body,
-      floatingActionButton: state.loaded
-          ? FloatingActionButton(
-              tooltip: '新建待办',
-              onPressed: () => openTodoEditor(
-                context,
-                preset: NewTodoPreset(listId: listId),
+      body: AnimatedSwitcher(
+        duration: reduce ? Duration.zero : AppMotion.medium,
+        switchInCurve: AppMotion.standard,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) => reduce
+            ? child
+            : FadeTransition(
+                opacity: anim,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.985, end: 1.0).animate(anim),
+                  child: child,
+                ),
               ),
-              child: const EpIcon(Ep.plus, color: Colors.white, size: 24),
+        child: body,
+      ),
+      floatingActionButton: state.loaded
+          ? TapScale(
+              haptic: true,
+              child: FloatingActionButton(
+                tooltip: '新建待办',
+                onPressed: () => openTodoEditor(
+                  context,
+                  preset: NewTodoPreset(listId: listId),
+                ),
+                child: const EpIcon(Ep.plus, color: Colors.white, size: 24),
+              ),
             )
           : null,
     );

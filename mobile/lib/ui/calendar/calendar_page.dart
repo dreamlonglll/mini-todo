@@ -1,8 +1,9 @@
 // 日历页（PC `windows/calendar_window/` 的手机版）：月视图（周一开头 6×7），每格 公历日 + 农历文字（节日 / 节气高亮）
-// + 法定节假日「休」/ 调休「班」角标 + 跨天的待办条（按行拆段、泳道避让，每格最多两条，多的显示"+N"）。
-// 显示所有清单的待办（含已完成），可按清单筛选（只在本次运行内记住）。点某天在下方列出当天的待办；
-// 「+」或长按某天新建，预填开始时间 = 那天 00:00，清单 = 筛选恰好只选了一个时是它、否则默认清单。左右滑动切换月份。
+// + 法定节假日「休」/ 调休「班」角标 + 跨天的待办条（按行拆段、泳道避让、起止圆角，每格最多两条，多的显示"+N"）。
+// 显示所有清单的待办（含已完成），可按清单筛选（设备本地记住）。点某天在下方列出当天的待办；
+// 「+」或长按某天新建，预填开始时间 = 那天 00:00，清单 = 筛选恰好只选了一个时是它、否则默认清单。左右滑动带方向感切换月份。
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -15,10 +16,11 @@ import '../editor/editor_page.dart';
 import '../ep_icon.dart';
 import '../home/todo_actions.dart';
 import '../home/todo_row.dart';
+import '../motion.dart';
 import '../theme.dart';
 
-const double _rowHeight = 76;
-const double _barTop = 34;
+const double _rowHeight = 78;
+const double _barTop = 36;
 const double _barHeight = 13;
 const double _barGap = 2;
 const int _visibleLanes = 2;
@@ -37,6 +39,9 @@ class _CalendarPageState extends State<CalendarPage> {
   late DateTime _selected = dateOnly(widget.initialDay ?? DateTime.now());
   late int _year = _selected.year;
   late int _month = _selected.month;
+
+  /// 切月滑动方向（`1` 下个月从右滑入，`-1` 上个月从左滑入）
+  int _monthDirection = 1;
 
   /// `YYYY-MM-DD` → 农历（按月缓存）
   final Map<String, LunarDay> _lunar = {};
@@ -93,8 +98,10 @@ class _CalendarPageState extends State<CalendarPage> {
   HolidayInfo? _holiday(DateTime day) => _holidays[day.year]?[formatYmd(day)];
 
   void _shift(int delta) {
+    HapticFeedback.selectionClick();
     final (year, month) = shiftMonth(_year, _month, delta);
     setState(() {
+      _monthDirection = delta >= 0 ? 1 : -1;
       _year = year;
       _month = month;
       _ensureMonthData();
@@ -102,8 +109,11 @@ class _CalendarPageState extends State<CalendarPage> {
   }
 
   void _goToday() {
+    HapticFeedback.selectionClick();
     final today = dateOnly(DateTime.now());
+    final diff = (today.year * 12 + today.month) - (_year * 12 + _month);
     setState(() {
+      if (diff != 0) _monthDirection = diff > 0 ? 1 : -1;
       _selected = today;
       _year = today.year;
       _month = today.month;
@@ -112,9 +122,12 @@ class _CalendarPageState extends State<CalendarPage> {
   }
 
   void _select(DateTime day) {
+    HapticFeedback.selectionClick();
     setState(() {
       _selected = day;
       if (day.year != _year || day.month != _month) {
+        final diff = (day.year * 12 + day.month) - (_year * 12 + _month);
+        _monthDirection = diff >= 0 ? 1 : -1;
         _year = day.year;
         _month = day.month;
         _ensureMonthData();
@@ -141,6 +154,7 @@ class _CalendarPageState extends State<CalendarPage> {
     builder: (context) => SafeArea(
       child: Consumer<AppState>(
         builder: (context, state, _) {
+          final colors = AppColors.of(context);
           final filter = state.calendarFilter;
           return ConstrainedBox(
             constraints: BoxConstraints(
@@ -149,18 +163,31 @@ class _CalendarPageState extends State<CalendarPage> {
             child: ListView(
               shrinkWrap: true,
               children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                  child: Text(
+                    '按清单筛选',
+                    style: TextStyle(
+                      fontSize: FontSizes.body,
+                      fontWeight: FontWeight.w600,
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
+                Divider(height: 1, color: colors.dividerSubtle),
                 CheckboxListTile(
                   title: const Text('全部清单'),
                   value: filter == null,
                   onChanged: (_) => state.showAllListsInCalendar(),
                 ),
-                const Divider(height: 1),
+                Divider(height: 1, color: colors.dividerSubtle),
                 for (final list in state.lists)
                   CheckboxListTile(
                     title: Text(list.name, overflow: TextOverflow.ellipsis),
                     value: filter == null || filter.contains(list.id),
                     onChanged: (_) => state.toggleCalendarFilter(list.id),
                   ),
+                const SizedBox(height: 6),
               ],
             ),
           );
@@ -173,6 +200,7 @@ class _CalendarPageState extends State<CalendarPage> {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final today = dateOnly(DateTime.now());
     final cells = monthCells(_year, _month, today);
     final todos = state.calendarTodos();
@@ -195,16 +223,21 @@ class _CalendarPageState extends State<CalendarPage> {
           const SizedBox(width: 4),
         ],
       ),
-      floatingActionButton: FloatingActionButton(
-        tooltip: '在这一天新建待办',
-        onPressed: () => _newTodo(_selected),
-        child: const EpIcon(Ep.plus, color: Colors.white, size: 24),
+      floatingActionButton: TapScale(
+        haptic: true,
+        child: FloatingActionButton(
+          tooltip: '在这一天新建待办',
+          onPressed: () => _newTodo(_selected),
+          child: const EpIcon(Ep.plus, color: Colors.white, size: 24),
+        ),
       ),
       body: CustomScrollView(
         slivers: [
           SliverToBoxAdapter(
             child: _MonthHeader(
+              monthKey: '$_year-$_month',
               text: monthText(_year, _month),
+              direction: _monthDirection,
               onPrev: () => _shift(-1),
               onNext: () => _shift(1),
             ),
@@ -214,73 +247,132 @@ class _CalendarPageState extends State<CalendarPage> {
             child: GestureDetector(
               onHorizontalDragEnd: (details) {
                 final v = details.primaryVelocity ?? 0;
-                if (v < -250) _shift(1);
-                if (v > 250) _shift(-1);
+                if (v < -200) _shift(1);
+                if (v > 200) _shift(-1);
               },
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final cellWidth = constraints.maxWidth / 7;
-                  return Column(
-                    children: [
-                      for (var row = 0; row < 6; row++)
-                        _buildRow(
-                          row,
-                          cells,
-                          bars.where((b) => b.row == row).toList(),
-                          byId,
-                          cellWidth,
-                          colors,
-                        ),
-                    ],
-                  );
-                },
+              child: DirectionalSlideSwitcher(
+                direction: _monthDirection,
+                offset: 0.16,
+                duration: AppMotion.medium,
+                child: KeyedSubtree(
+                  key: ValueKey('month-grid-$_year-$_month'),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final cellWidth = constraints.maxWidth / 7;
+                      return Column(
+                        children: [
+                          for (var row = 0; row < 6; row++)
+                            _buildRow(
+                              row,
+                              cells,
+                              bars.where((b) => b.row == row).toList(),
+                              byId,
+                              cellWidth,
+                              colors,
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
               ),
             ),
           ),
           SliverToBoxAdapter(child: _dayHeader(colors, dayTodos.length)),
-          if (dayTodos.isEmpty)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 24),
-                child: Center(
-                  child: Text(
-                    '这一天没有待办',
-                    style: TextStyle(color: colors.textTertiary, fontSize: 13),
-                  ),
-                ),
-              ),
-            )
-          else
-            SliverList.list(
-              children: [
-                for (final todo in dayTodos)
-                  GestureDetector(
-                    onLongPress: () => showTodoMenu(context, todo),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TodoRow(
-                            todo: todo,
-                            onTap: () =>
-                                openTodoEditor(context, todoId: todo.id),
-                            onToggle: () => toggleTodo(context, todo),
-                          ),
+          SliverToBoxAdapter(
+            child: AnimatedSwitcher(
+              duration: reduce ? Duration.zero : AppMotion.fast,
+              switchInCurve: AppMotion.standard,
+              transitionBuilder: (child, anim) => reduce
+                  ? child
+                  : FadeTransition(
+                      opacity: anim,
+                      child: SlideTransition(
+                        position: Tween<Offset>(
+                          begin: const Offset(0, 0.04),
+                          end: Offset.zero,
+                        ).animate(anim),
+                        child: child,
+                      ),
+                    ),
+              child: dayTodos.isEmpty
+                  ? Padding(
+                      key: ValueKey('day-empty-${formatYmd(_selected)}'),
+                      padding: const EdgeInsets.symmetric(vertical: 28),
+                      child: Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            EpIcon(
+                              Ep.calendar,
+                              size: 28,
+                              color: colors.textTertiary.withValues(alpha: 0.6),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '这一天没有待办',
+                              style: TextStyle(
+                                color: colors.textTertiary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
                         ),
-                        Padding(
-                          padding: const EdgeInsets.only(right: 12),
-                          child: Text(
-                            state.listName(state.effectiveListIdOf(todo.id)),
-                            style: TextStyle(
-                              fontSize: FontSizes.small,
-                              color: colors.textTertiary,
+                      ),
+                    )
+                  : Column(
+                      key: ValueKey('day-list-${formatYmd(_selected)}'),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < dayTodos.length; i++)
+                          GestureDetector(
+                            onLongPress: () =>
+                                showTodoMenu(context, dayTodos[i]),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: TodoRow(
+                                    todo: dayTodos[i],
+                                    showDivider: i < dayTodos.length - 1,
+                                    onTap: () => openTodoEditor(
+                                      context,
+                                      todoId: dayTodos[i].id,
+                                    ),
+                                    onToggle: () =>
+                                        toggleTodo(context, dayTodos[i]),
+                                  ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 12),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: colors.bgTertiary,
+                                      borderRadius: BorderRadius.circular(
+                                        Radii.pill,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      state.listName(
+                                        state.effectiveListIdOf(dayTodos[i].id),
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: FontSizes.small,
+                                        color: colors.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                        ),
                       ],
                     ),
-                  ),
-              ],
             ),
+          ),
           const SliverToBoxAdapter(child: SizedBox(height: 96)),
         ],
       ),
@@ -296,8 +388,15 @@ class _CalendarPageState extends State<CalendarPage> {
       if (lunar != null) lunar.fullText,
       if (holiday != null) '${holiday.name}${holiday.isOffDay ? '（休）' : '（班）'}',
     ];
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 11, 16, 11),
+      decoration: BoxDecoration(
+        color: colors.bgSecondary,
+        border: Border(
+          top: BorderSide(color: colors.dividerSubtle, width: 0.5),
+          bottom: BorderSide(color: colors.dividerSubtle, width: 0.5),
+        ),
+      ),
       child: Row(
         children: [
           Expanded(
@@ -311,11 +410,19 @@ class _CalendarPageState extends State<CalendarPage> {
             ),
           ),
           if (count > 0)
-            Text(
-              '$count 项',
-              style: TextStyle(
-                fontSize: FontSizes.meta,
-                color: colors.textTertiary,
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: colors.bgTertiary,
+                borderRadius: BorderRadius.circular(Radii.pill),
+              ),
+              child: Text(
+                '$count 项',
+                style: TextStyle(
+                  fontSize: FontSizes.small,
+                  fontWeight: FontWeight.w500,
+                  color: colors.textSecondary,
+                ),
               ),
             ),
         ],
@@ -367,12 +474,20 @@ class _CalendarPageState extends State<CalendarPage> {
                 bar.endCol >= bar.startCol &&
                 byId[bar.todoId] != null)
               Positioned(
-                left: bar.startCol * cellWidth + 2,
-                width: (bar.endCol - bar.startCol + 1) * cellWidth - 4,
+                left: bar.startCol * cellWidth + (bar.isStart ? 2.0 : 0.0),
+                width:
+                    (bar.endCol - bar.startCol + 1) * cellWidth -
+                    (bar.isStart ? 2.0 : 0.0) -
+                    (bar.isEnd ? 2.0 : 0.0),
                 top: _barTop + bar.lane * (_barHeight + _barGap),
                 height: _barHeight,
                 child: IgnorePointer(
-                  child: _Bar(todo: byId[bar.todoId]!, showTitle: bar.isStart),
+                  child: _Bar(
+                    todo: byId[bar.todoId]!,
+                    showTitle: bar.isStart,
+                    isStart: bar.isStart,
+                    isEnd: bar.isEnd,
+                  ),
                 ),
               ),
         ],
@@ -383,12 +498,16 @@ class _CalendarPageState extends State<CalendarPage> {
 
 class _MonthHeader extends StatelessWidget {
   const _MonthHeader({
+    required this.monthKey,
     required this.text,
+    required this.direction,
     required this.onPrev,
     required this.onNext,
   });
 
+  final String monthKey;
   final String text;
+  final int direction;
   final VoidCallback onPrev;
   final VoidCallback onNext;
 
@@ -405,13 +524,19 @@ class _MonthHeader extends StatelessWidget {
             onPressed: onPrev,
           ),
           Expanded(
-            child: Text(
-              text,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: colors.textPrimary,
+            child: DirectionalSlideSwitcher(
+              direction: direction,
+              offset: 0.14,
+              duration: AppMotion.fast,
+              child: Text(
+                text,
+                key: ValueKey('month-title-$monthKey'),
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: colors.textPrimary,
+                ),
               ),
             ),
           ),
@@ -432,28 +557,31 @@ class _WeekdayHeader extends StatelessWidget {
   final AppColors colors;
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(vertical: 6),
-    decoration: BoxDecoration(
-      border: Border(bottom: BorderSide(color: colors.border, width: 0.5)),
-    ),
-    child: Row(
-      children: [
-        for (final name in ['一', '二', '三', '四', '五', '六', '日'])
-          Expanded(
-            child: Text(
-              name,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: FontSizes.meta,
-                fontWeight: FontWeight.w500,
-                color: colors.textSecondary,
+  Widget build(BuildContext context) {
+    const names = ['一', '二', '三', '四', '五', '六', '日'];
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: colors.border, width: 0.5)),
+      ),
+      child: Row(
+        children: [
+          for (var i = 0; i < names.length; i++)
+            Expanded(
+              child: Text(
+                names[i],
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: FontSizes.meta,
+                  fontWeight: FontWeight.w500,
+                  color: i >= 5 ? colors.textTertiary : colors.textSecondary,
+                ),
               ),
             ),
-          ),
-      ],
-    ),
-  );
+        ],
+      ),
+    );
+  }
 }
 
 class _DayCell extends StatelessWidget {
@@ -479,7 +607,8 @@ class _DayCell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final faded = cell.isCurrentMonth ? 1.0 : 0.4;
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    final faded = cell.isCurrentMonth ? 1.0 : 0.38;
     final lunarText = lunar;
     final (lunarColor, lunarWeight) = switch (lunarText?.kind) {
       LunarTextKind.festival => (kDanger, FontWeight.w500),
@@ -490,8 +619,11 @@ class _DayCell extends StatelessWidget {
       '${cell.date.day}',
       style: TextStyle(
         fontSize: 13,
-        fontWeight: FontWeight.w500,
+        fontWeight: cell.isToday || selected
+            ? FontWeight.w600
+            : FontWeight.w500,
         color: cell.isToday ? Colors.white : colors.textPrimary,
+        fontFeatures: const [FontFeature.tabularFigures()],
       ),
     );
     final h = holiday;
@@ -505,87 +637,115 @@ class _DayCell extends StatelessWidget {
         onLongPress: onLongPress,
         child: Container(
           decoration: BoxDecoration(
-            color: selected ? colors.rowHighlight : null,
             border: Border(
-              bottom: BorderSide(color: colors.border, width: 0.5),
-              right: BorderSide(color: colors.border, width: 0.5),
+              bottom: BorderSide(color: colors.dividerSubtle, width: 0.5),
+              right: BorderSide(color: colors.dividerSubtle, width: 0.5),
             ),
           ),
-          padding: const EdgeInsets.only(top: 2),
-          child: Opacity(
-            opacity: faded,
-            child: Column(
-              children: [
-                SizedBox(
-                  height: 20,
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      if (cell.isToday)
-                        Container(
-                          width: 20,
-                          height: 20,
-                          alignment: Alignment.center,
-                          decoration: const BoxDecoration(
-                            color: kPrimary,
-                            shape: BoxShape.circle,
-                          ),
-                          child: day,
-                        )
-                      else
-                        day,
-                      if (h != null)
-                        Container(
-                          margin: const EdgeInsets.only(left: 2),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 2,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: h.isOffDay ? kHolidayOff : kHolidayWork,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                          child: Text(
-                            h.isOffDay ? '休' : '班',
-                            style: const TextStyle(
-                              fontSize: 8,
-                              height: 1,
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
+          padding: const EdgeInsets.all(1.5),
+          child: AnimatedContainer(
+            duration: reduce ? Duration.zero : AppMotion.fast,
+            curve: AppMotion.standard,
+            padding: const EdgeInsets.only(top: 1.5),
+            decoration: BoxDecoration(
+              color: selected ? colors.rowHighlight : Colors.transparent,
+              borderRadius: BorderRadius.circular(Radii.md),
+              border: Border.all(
+                color: selected
+                    ? kPrimary.withValues(alpha: 0.35)
+                    : Colors.transparent,
+                width: 1,
+              ),
+            ),
+            child: Opacity(
+              opacity: faded,
+              child: Column(
+                children: [
+                  SizedBox(
+                    height: 22,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (cell.isToday)
+                          Container(
+                            width: 22,
+                            height: 22,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: kPrimary,
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: kPrimary.withValues(alpha: 0.3),
+                                  blurRadius: 6,
+                                  offset: const Offset(0, 2),
+                                ),
+                              ],
+                            ),
+                            child: day,
+                          )
+                        else
+                          day,
+                        if (h != null)
+                          Container(
+                            margin: const EdgeInsets.only(left: 2),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 2.5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: h.isOffDay ? kHolidayOff : kHolidayWork,
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                            child: Text(
+                              h.isOffDay ? '休' : '班',
+                              style: const TextStyle(
+                                fontSize: 8,
+                                height: 1,
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                ),
-                SizedBox(
-                  height: 12,
-                  child: Text(
-                    lunarText?.text ?? '',
-                    maxLines: 1,
-                    overflow: TextOverflow.clip,
-                    style: TextStyle(
-                      fontSize: 9,
-                      height: 1.2,
-                      color: lunarColor,
-                      fontWeight: lunarWeight,
+                      ],
                     ),
                   ),
-                ),
-                const Spacer(),
-                if (hiddenCount > 0)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 1),
+                  SizedBox(
+                    height: 12,
                     child: Text(
-                      '+$hiddenCount',
+                      lunarText?.text ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.clip,
                       style: TextStyle(
                         fontSize: 9,
-                        height: 1.1,
-                        color: colors.textTertiary,
+                        height: 1.2,
+                        color: lunarColor,
+                        fontWeight: lunarWeight,
                       ),
                     ),
                   ),
-              ],
+                  const Spacer(),
+                  if (hiddenCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 1.5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        decoration: BoxDecoration(
+                          color: colors.bgTertiary,
+                          borderRadius: BorderRadius.circular(Radii.pill),
+                        ),
+                        child: Text(
+                          '+$hiddenCount',
+                          style: TextStyle(
+                            fontSize: 8.5,
+                            height: 1.25,
+                            color: colors.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
         ),
@@ -595,20 +755,30 @@ class _DayCell extends StatelessWidget {
 }
 
 class _Bar extends StatelessWidget {
-  const _Bar({required this.todo, required this.showTitle});
+  const _Bar({
+    required this.todo,
+    required this.showTitle,
+    required this.isStart,
+    required this.isEnd,
+  });
 
   final Todo todo;
   final bool showTitle;
+  final bool isStart;
+  final bool isEnd;
 
   @override
   Widget build(BuildContext context) => Opacity(
-    opacity: todo.completed ? 0.5 : 1,
+    opacity: todo.completed ? 0.45 : 1,
     child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 4),
       alignment: Alignment.centerLeft,
       decoration: BoxDecoration(
         color: todoColor(todo.color),
-        borderRadius: BorderRadius.circular(3),
+        borderRadius: BorderRadius.horizontal(
+          left: Radius.circular(isStart ? 3.5 : 0),
+          right: Radius.circular(isEnd ? 3.5 : 0),
+        ),
       ),
       child: showTitle
           ? Text(

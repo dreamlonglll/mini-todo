@@ -8,11 +8,12 @@
 //
 // 保存规则同 PC `editor/save.rs`：防重入；空标题拦下；新建 → `createTodo`（重复提醒没保存上时提示并原地切成"编辑该待办"，
 // 再点保存走更新、不会重复建）→ 逐个建暂存子任务（失败即停，剩下的下次保存重试）；编辑 → `saveTodo(id, 表单, 原值)`
-// （提醒 / 清单改没改在 Rust 里判断，这里只把加载时的原值原样传回）。有未保存修改时返回要确认。
+// （提醒 / 清单改没改在 Rust 里判断，这里只把加载时的原值原样传回）。有未保存修改时返回要确认，无未保存修改允许原生预测性返回。
 
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -27,6 +28,7 @@ import '../feedback.dart';
 import '../markdown/markdown_actions.dart';
 import '../markdown/markdown_field.dart';
 import '../markdown/markdown_view.dart';
+import '../motion.dart';
 import '../theme.dart';
 import 'editor_widgets.dart';
 import 'subtask_page.dart';
@@ -123,6 +125,7 @@ class _EditorPageState extends State<EditorPage> {
   String? _originalStart;
   String? _originalEnd;
   String _clean = '';
+  bool _hasUnsavedChanges = false;
   bool _saving = false;
   bool _updatingComplete = false;
 
@@ -156,6 +159,8 @@ class _EditorPageState extends State<EditorPage> {
     }
     _originalListId = _listId;
     _clean = _snapshot();
+    _title.addListener(_syncDirtyFlag);
+    _desc.addListener(_syncDirtyFlag);
     _state.addListener(_onStateChanged);
     if (_todoId != null) _load();
   }
@@ -163,10 +168,27 @@ class _EditorPageState extends State<EditorPage> {
   @override
   void dispose() {
     _state.removeListener(_onStateChanged);
+    _title.removeListener(_syncDirtyFlag);
+    _desc.removeListener(_syncDirtyFlag);
     _title.dispose();
     _desc.dispose();
     _addSubtask.dispose();
     super.dispose();
+  }
+
+  void _syncDirtyFlag() {
+    if (!mounted) return;
+    final dirty = !_viewMode && _dirty;
+    if (dirty != _hasUnsavedChanges) {
+      setState(() => _hasUnsavedChanges = dirty);
+    }
+  }
+
+  void _setForm(VoidCallback fn) {
+    setState(() {
+      fn();
+      _hasUnsavedChanges = !_viewMode && _dirty;
+    });
   }
 
   // ------------------------------------------------------------------
@@ -182,8 +204,9 @@ class _EditorPageState extends State<EditorPage> {
         _fill(todo);
         _todo = todo;
         _loading = false;
+        _clean = _snapshot();
+        _hasUnsavedChanges = !_viewMode && _dirty;
       });
-      _clean = _snapshot();
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -241,6 +264,8 @@ class _EditorPageState extends State<EditorPage> {
     _originalStart = todo.startTime;
     _originalEnd = todo.endTime;
     _todo = todo;
+    _clean = _snapshot();
+    _hasUnsavedChanges = false;
   }
 
   /// 清单列表或待办变了：选中 / 预选的清单被删除时退回；只读详情跟着待办现在的有效清单
@@ -258,7 +283,7 @@ class _EditorPageState extends State<EditorPage> {
       );
     }
     if (selected != _listId || original != _originalListId) {
-      setState(() {
+      _setForm(() {
         _listId = selected;
         _originalListId = original;
       });
@@ -413,7 +438,7 @@ class _EditorPageState extends State<EditorPage> {
               ? null
               : toStorageMarkdown(content),
         );
-        if (mounted) setState(() => _drafts.remove(draft));
+        if (mounted) _setForm(() => _drafts.remove(draft));
         if (draft.completed) {
           try {
             await _state.updateSubtask(created.id, completed: true);
@@ -518,9 +543,10 @@ class _EditorPageState extends State<EditorPage> {
   Future<void> _addSubtaskFromInput() async {
     final title = _addSubtask.text.trim();
     if (title.isEmpty) return;
+    HapticFeedback.lightImpact();
     final parentId = _todoId;
     if (parentId == null) {
-      setState(() {
+      _setForm(() {
         _drafts.add(DraftSubtask(--_draftSeq, title));
         _addSubtask.clear();
       });
@@ -536,8 +562,9 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _toggleSubtask(int id, bool completed) async {
+    HapticFeedback.lightImpact();
     if (!_isEdit) {
-      setState(() => _draft(id)?.completed = !completed);
+      _setForm(() => _draft(id)?.completed = !completed);
       return;
     }
     try {
@@ -558,7 +585,7 @@ class _EditorPageState extends State<EditorPage> {
     );
     if (!ok || !mounted) return;
     if (!_isEdit) {
-      setState(() => _drafts.removeWhere((d) => d.id == id));
+      _setForm(() => _drafts.removeWhere((d) => d.id == id));
       return;
     }
     try {
@@ -577,7 +604,7 @@ class _EditorPageState extends State<EditorPage> {
       newIndex,
     );
     if (!_isEdit) {
-      setState(() {
+      _setForm(() {
         final byId = {for (final d in _drafts) d.id: d};
         _drafts
           ..clear()
@@ -625,7 +652,7 @@ class _EditorPageState extends State<EditorPage> {
                   if (!_isEdit) {
                     final draft = _draft(row.id);
                     if (draft != null) {
-                      setState(() {
+                      _setForm(() {
                         draft.title = title;
                         draft.content = content.isEmpty ? null : content;
                       });
@@ -663,10 +690,14 @@ class _EditorPageState extends State<EditorPage> {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final actions = <Widget>[
       if (_viewMode && !_loading)
         TextButton.icon(
-          onPressed: () => setState(() => _viewMode = false),
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            _setForm(() => _viewMode = false);
+          },
           icon: const EpIcon(Ep.edit, size: 16, color: kPrimary),
           label: const Text('编辑'),
         ),
@@ -706,43 +737,90 @@ class _EditorPageState extends State<EditorPage> {
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
             sliver: SliverToBoxAdapter(
-              child: _viewMode ? _buildView(colors) : _buildForm(colors),
+              child: AnimatedSwitcher(
+                duration: reduce ? Duration.zero : AppMotion.medium,
+                switchInCurve: AppMotion.standard,
+                transitionBuilder: (child, anim) => reduce
+                    ? child
+                    : FadeTransition(
+                        opacity: anim,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, 0.02),
+                            end: Offset.zero,
+                          ).animate(anim),
+                          child: child,
+                        ),
+                      ),
+                child: KeyedSubtree(
+                  key: ValueKey(_viewMode ? 'view' : 'form'),
+                  child: _viewMode ? _buildView(colors) : _buildForm(colors),
+                ),
+              ),
             ),
           ),
-          ..._buildSubtaskSlivers(colors),
+          ..._buildSubtaskSlivers(colors, reduce),
           const SliverToBoxAdapter(child: SizedBox(height: 32)),
         ],
       );
     }
     final todo = _todo;
+    final actionColor = (todo?.completed ?? false) ? kWarning : kSuccess;
     return PopScope(
-      canPop: false,
+      canPop: _viewMode || !_hasUnsavedChanges,
       onPopInvokedWithResult: (didPop, _) => _onPop(didPop),
       child: Scaffold(
-        appBar: AppBar(title: Text(_headerTitle), actions: actions),
+        appBar: AppBar(
+          title: AnimatedSwitcher(
+            duration: reduce ? Duration.zero : AppMotion.fast,
+            layoutBuilder: (current, previous) => Stack(
+              alignment: Alignment.centerLeft,
+              children: [...previous, ?current],
+            ),
+            child: Text(_headerTitle, key: ValueKey(_headerTitle)),
+          ),
+          actions: actions,
+        ),
         body: body,
         bottomNavigationBar: _isEdit && todo != null && !_loading
-            ? SafeArea(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
-                  child: OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: todo.completed ? kWarning : kSuccess,
-                      side: BorderSide(
-                        color: (todo.completed ? kWarning : kSuccess)
-                            .withValues(alpha: 0.5),
+            ? Container(
+                decoration: BoxDecoration(
+                  color: colors.background,
+                  border: Border(
+                    top: BorderSide(color: colors.dividerSubtle, width: 0.8),
+                  ),
+                ),
+                child: SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                    child: TapScale(
+                      haptic: true,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: actionColor,
+                          backgroundColor: actionColor.withValues(alpha: 0.08),
+                          side: BorderSide(
+                            color: actionColor.withValues(alpha: 0.45),
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(Radii.lg),
+                          ),
+                          minimumSize: const Size.fromHeight(46),
+                        ),
+                        onPressed: _updatingComplete
+                            ? null
+                            : () => _setCompleted(!todo.completed),
+                        icon: EpIcon(
+                          todo.completed ? Ep.refreshLeft : Ep.circleCheck,
+                          size: 16,
+                          color: actionColor,
+                        ),
+                        label: Text(
+                          todo.completed ? '重新打开' : '完成任务',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
                       ),
-                      minimumSize: const Size.fromHeight(44),
                     ),
-                    onPressed: _updatingComplete
-                        ? null
-                        : () => _setCompleted(!todo.completed),
-                    icon: EpIcon(
-                      todo.completed ? Ep.refreshLeft : Ep.circleCheck,
-                      size: 16,
-                      color: todo.completed ? kWarning : kSuccess,
-                    ),
-                    label: Text(todo.completed ? '重新打开' : '完成任务'),
                   ),
                 ),
               )
@@ -774,16 +852,34 @@ class _EditorPageState extends State<EditorPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          _title.text,
-          style: TextStyle(
-            fontSize: FontSizes.detailTitle,
-            fontWeight: FontWeight.w700,
-            height: 1.35,
-            color: completed ? colors.textTertiary : colors.textPrimary,
-            decoration: completed ? TextDecoration.lineThrough : null,
-            decorationColor: colors.textTertiary,
-          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 4,
+              height: 26,
+              margin: const EdgeInsets.only(top: 2, right: 10),
+              decoration: BoxDecoration(
+                color: completed
+                    ? todoColor(_color).withValues(alpha: 0.4)
+                    : todoColor(_color),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            Expanded(
+              child: Text(
+                _title.text,
+                style: TextStyle(
+                  fontSize: FontSizes.detailTitle,
+                  fontWeight: FontWeight.w700,
+                  height: 1.35,
+                  color: completed ? colors.textTertiary : colors.textPrimary,
+                  decoration: completed ? TextDecoration.lineThrough : null,
+                  decorationColor: colors.textTertiary,
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 14),
         Wrap(
@@ -825,11 +921,20 @@ class _EditorPageState extends State<EditorPage> {
             style: TextStyle(fontSize: 13, color: colors.textTertiary),
           )
         else
-          MarkdownView(
-            data: description,
-            imagesDir: _state.imagesDir,
-            onTapLink: (href) => openMarkdownLink(context, href),
-            onTapImage: (image) => openImagePreview(context, image),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: colors.bgSecondary,
+              borderRadius: BorderRadius.circular(Radii.lg),
+              border: Border.all(color: colors.dividerSubtle),
+            ),
+            child: MarkdownView(
+              data: description,
+              imagesDir: _state.imagesDir,
+              onTapLink: (href) => openMarkdownLink(context, href),
+              onTapImage: (image) => openImagePreview(context, image),
+            ),
           ),
         const SizedBox(height: 12),
       ],
@@ -872,19 +977,20 @@ class _EditorPageState extends State<EditorPage> {
                   '$priority优先级',
                   style: TextStyle(
                     fontSize: FontSizes.meta,
+                    fontWeight: FontWeight.w500,
                     color: todoColor(_color),
                   ),
                 ),
           child: ColorChoices(
             value: _color,
-            onChanged: (c) => setState(() => _color = c),
+            onChanged: (c) => _setForm(() => _color = c),
           ),
         ),
         FormItem(
           label: '四象限',
           child: QuadrantChoices(
             value: _quadrant,
-            onChanged: (q) => setState(() {
+            onChanged: (q) => _setForm(() {
               // 颜色还是旧象限默认色时跟随新象限
               _color = resolveQuadrantColor(_color, _quadrant, q) ?? _color;
               _quadrant = q;
@@ -909,8 +1015,8 @@ class _EditorPageState extends State<EditorPage> {
                 time: _startTime,
                 datePlaceholder: '开始日期',
                 kind: DateTimeKind.start,
-                onDateChanged: (d) => setState(() => _startDate = d),
-                onTimeChanged: (t) => setState(() => _startTime = t),
+                onDateChanged: (d) => _setForm(() => _startDate = d),
+                onTimeChanged: (t) => _setForm(() => _startTime = t),
               ),
               const SizedBox(height: 8),
               DateTimeFields(
@@ -918,8 +1024,8 @@ class _EditorPageState extends State<EditorPage> {
                 time: _endTime,
                 datePlaceholder: '截止日期',
                 kind: DateTimeKind.end,
-                onDateChanged: (d) => setState(() => _endDate = d),
-                onTimeChanged: (t) => setState(() => _endTime = t),
+                onDateChanged: (d) => _setForm(() => _endDate = d),
+                onTimeChanged: (t) => _setForm(() => _endTime = t),
               ),
             ],
           ),
@@ -931,12 +1037,13 @@ class _EditorPageState extends State<EditorPage> {
             time: _notifyTime,
             datePlaceholder: '选择日期',
             kind: DateTimeKind.notify,
-            onDateChanged: (d) => setState(() => _notifyDate = d),
-            onTimeChanged: (t) => setState(() => _notifyTime = t),
+            onDateChanged: (d) => _setForm(() => _notifyDate = d),
+            onTimeChanged: (t) => _setForm(() => _notifyTime = t),
           ),
         ),
-        if (_formNotifyAt != null && !_repeatEnabled)
-          FormItem(
+        AnimatedReveal(
+          visible: _formNotifyAt != null && !_repeatEnabled,
+          child: FormItem(
             label: '提前提醒',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -955,88 +1062,110 @@ class _EditorPageState extends State<EditorPage> {
                   placeholder: '提前提醒',
                   onTap: _chooseNotifyBefore,
                 ),
-                if (_customBefore)
-                  Padding(
+                AnimatedReveal(
+                  visible: _customBefore,
+                  child: Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: NumberInput(
                       value: _customBeforeValue,
                       min: 1,
                       max: 1440,
                       suffix: '分钟前',
-                      onChanged: (v) => setState(() => _customBeforeValue = v),
+                      onChanged: (v) => _setForm(() => _customBeforeValue = v),
                     ),
                   ),
+                ),
               ],
             ),
           ),
+        ),
         FormItem(
           label: '重复',
           trailing: Switch(
             value: _repeatEnabled,
-            onChanged: (v) => setState(() => _repeatEnabled = v),
+            onChanged: (v) {
+              HapticFeedback.selectionClick();
+              _setForm(() => _repeatEnabled = v);
+            },
           ),
           child: const SizedBox.shrink(),
         ),
-        if (_repeatEnabled) ...[
-          FormItem(
-            label: '重复方式',
-            child: SegmentedButton<RepeatType>(
-              showSelectedIcon: false,
-              segments: [
-                for (final t in RepeatType.values)
-                  ButtonSegment(value: t, label: Text(t.label)),
-              ],
-              selected: {_repeatType},
-              onSelectionChanged: (s) => setState(() => _repeatType = s.first),
-            ),
-          ),
-          FormItem(
-            label: '每 $_repeatInterval ${_repeatType.unit}',
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: NumberInput(
-                value: _repeatInterval,
-                min: 1,
-                max: 99,
-                onChanged: (v) => setState(() => _repeatInterval = v),
-              ),
-            ),
-          ),
-          if (_repeatType == RepeatType.weekly)
-            FormItem(
-              label: '星期',
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final (day, name) in kWeekdays)
-                    FilterChip(
-                      label: Text(name),
-                      selected: _weekdays.contains(day),
-                      showCheckmark: false,
-                      onSelected: (selected) => setState(() {
-                        _weekdays.remove(day);
-                        if (selected) _weekdays.add(day);
-                      }),
-                    ),
-                ],
-              ),
-            ),
-          if (_repeatType == RepeatType.monthly)
-            FormItem(
-              label: '每月几号',
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: NumberInput(
-                  value: _monthDay,
-                  min: 1,
-                  max: 31,
-                  suffix: '号',
-                  onChanged: (v) => setState(() => _monthDay = v),
+        AnimatedReveal(
+          visible: _repeatEnabled,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FormItem(
+                label: '重复方式',
+                child: SegmentedButton<RepeatType>(
+                  showSelectedIcon: false,
+                  segments: [
+                    for (final t in RepeatType.values)
+                      ButtonSegment(value: t, label: Text(t.label)),
+                  ],
+                  selected: {_repeatType},
+                  onSelectionChanged: (s) {
+                    HapticFeedback.selectionClick();
+                    _setForm(() => _repeatType = s.first);
+                  },
                 ),
               ),
-            ),
-        ],
+              FormItem(
+                label: '每 $_repeatInterval ${_repeatType.unit}',
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: NumberInput(
+                    value: _repeatInterval,
+                    min: 1,
+                    max: 99,
+                    onChanged: (v) => _setForm(() => _repeatInterval = v),
+                  ),
+                ),
+              ),
+              AnimatedReveal(
+                visible: _repeatType == RepeatType.weekly,
+                child: FormItem(
+                  label: '星期',
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final (day, name) in kWeekdays)
+                        FilterChip(
+                          label: Text(name),
+                          selected: _weekdays.contains(day),
+                          showCheckmark: false,
+                          onSelected: (selected) {
+                            HapticFeedback.selectionClick();
+                            _setForm(() {
+                              _weekdays.remove(day);
+                              if (selected) _weekdays.add(day);
+                            });
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              AnimatedReveal(
+                visible: _repeatType == RepeatType.monthly,
+                child: FormItem(
+                  label: '每月几号',
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: NumberInput(
+                      value: _monthDay,
+                      min: 1,
+                      max: 31,
+                      suffix: '号',
+                      onChanged: (v) => _setForm(() => _monthDay = v),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -1045,53 +1174,110 @@ class _EditorPageState extends State<EditorPage> {
     final lists = _state.lists;
     final picked = await showModalBottomSheet<int>(
       context: context,
-      builder: (context) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * 0.6,
-          ),
-          child: ListView(
-            shrinkWrap: true,
-            children: [
-              for (final list in lists)
-                ListTile(
-                  leading: const EpIcon(Ep.list),
-                  title: Text(list.name, overflow: TextOverflow.ellipsis),
-                  trailing: list.id == _listId
-                      ? const EpIcon(Ep.check, color: kPrimary)
-                      : null,
-                  onTap: () => Navigator.of(context).pop(list.id),
+      builder: (context) {
+        final colors = AppColors.of(context);
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+            ),
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                  child: Text(
+                    '选择清单',
+                    style: TextStyle(
+                      fontSize: FontSizes.body,
+                      fontWeight: FontWeight.w600,
+                      color: colors.textPrimary,
+                    ),
+                  ),
                 ),
-            ],
+                Divider(height: 1, color: colors.dividerSubtle),
+                for (final list in lists)
+                  ListTile(
+                    leading: EpIcon(
+                      Ep.list,
+                      color: list.id == _listId ? kPrimary : null,
+                    ),
+                    title: Text(
+                      list.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: list.id == _listId ? kPrimary : null,
+                        fontWeight: list.id == _listId ? FontWeight.w600 : null,
+                      ),
+                    ),
+                    trailing: list.id == _listId
+                        ? const EpIcon(Ep.check, color: kPrimary)
+                        : null,
+                    onTap: () {
+                      HapticFeedback.selectionClick();
+                      Navigator.of(context).pop(list.id);
+                    },
+                  ),
+                const SizedBox(height: 6),
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
-    if (picked != null && mounted) setState(() => _listId = picked);
+    if (picked != null && mounted) _setForm(() => _listId = picked);
   }
 
   Future<void> _chooseNotifyBefore() async {
     final current = _customBefore ? -1 : _notifyBefore;
     final picked = await showModalBottomSheet<int>(
       context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            for (final (value, label) in kNotifyBeforeOptions)
-              ListTile(
-                title: Text(label),
-                trailing: value == current
-                    ? const EpIcon(Ep.check, color: kPrimary)
-                    : null,
-                onTap: () => Navigator.of(context).pop(value),
+      builder: (context) {
+        final colors = AppColors.of(context);
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '提前提醒',
+                    style: TextStyle(
+                      fontSize: FontSizes.body,
+                      fontWeight: FontWeight.w600,
+                      color: colors.textPrimary,
+                    ),
+                  ),
+                ),
               ),
-          ],
-        ),
-      ),
+              Divider(height: 1, color: colors.dividerSubtle),
+              for (final (value, label) in kNotifyBeforeOptions)
+                ListTile(
+                  title: Text(
+                    label,
+                    style: TextStyle(
+                      color: value == current ? kPrimary : null,
+                      fontWeight: value == current ? FontWeight.w600 : null,
+                    ),
+                  ),
+                  trailing: value == current
+                      ? const EpIcon(Ep.check, color: kPrimary)
+                      : null,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    Navigator.of(context).pop(value);
+                  },
+                ),
+              const SizedBox(height: 6),
+            ],
+          ),
+        );
+      },
     );
     if (picked == null || !mounted) return;
-    setState(() {
+    _setForm(() {
       if (picked == -1) {
         _customBefore = true;
       } else {
@@ -1103,9 +1289,10 @@ class _EditorPageState extends State<EditorPage> {
 
   // ---- 子任务区 ----
 
-  List<Widget> _buildSubtaskSlivers(AppColors colors) {
+  List<Widget> _buildSubtaskSlivers(AppColors colors, bool reduce) {
     final rows = _subtaskRows;
     final done = rows.where((r) => r.completed).length;
+    final allDone = rows.isNotEmpty && done == rows.length;
     final editable = !_viewMode;
     final pendingWarning = _isEdit && _drafts.isNotEmpty;
     return [
@@ -1115,8 +1302,8 @@ class _EditorPageState extends State<EditorPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Divider(color: colors.border),
-              const SizedBox(height: 6),
+              Divider(color: colors.dividerSubtle),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   Text(
@@ -1129,15 +1316,52 @@ class _EditorPageState extends State<EditorPage> {
                   ),
                   const SizedBox(width: 8),
                   if (rows.isNotEmpty)
-                    Text(
-                      '$done/${rows.length}',
-                      style: TextStyle(
-                        fontSize: FontSizes.meta,
-                        color: colors.textTertiary,
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: allDone
+                            ? kSuccess.withValues(alpha: 0.14)
+                            : colors.bgTertiary,
+                        borderRadius: BorderRadius.circular(Radii.pill),
+                      ),
+                      child: Text(
+                        '$done/${rows.length}',
+                        style: TextStyle(
+                          fontSize: FontSizes.small,
+                          fontWeight: FontWeight.w600,
+                          color: allDone ? kSuccess : colors.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
                       ),
                     ),
                 ],
               ),
+              if (rows.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8, bottom: 4),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(Radii.pill),
+                    child: Container(
+                      height: 3.5,
+                      color: colors.bgTertiary,
+                      alignment: Alignment.centerLeft,
+                      child: AnimatedFractionallySizedBox(
+                        duration: reduce ? Duration.zero : AppMotion.medium,
+                        curve: AppMotion.standard,
+                        widthFactor: done / rows.length,
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: allDone ? kSuccess : kPrimary,
+                            borderRadius: BorderRadius.circular(Radii.pill),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (rows.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 12),
@@ -1154,7 +1378,7 @@ class _EditorPageState extends State<EditorPage> {
         itemCount: rows.length,
         onReorderItem: _reorderSubtasks,
         proxyDecorator: (child, index, animation) =>
-            Material(elevation: 4, color: colors.rowHighlight, child: child),
+            buildDragProxy(child, animation, colors),
         itemBuilder: (context, index) {
           final row = rows[index];
           return Material(
@@ -1171,10 +1395,8 @@ class _EditorPageState extends State<EditorPage> {
                       onChanged: (_) => _toggleSubtask(row.id, row.completed),
                     ),
                     Expanded(
-                      child: Text(
-                        row.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
+                      child: AnimatedDefaultTextStyle(
+                        duration: reduce ? Duration.zero : AppMotion.fast,
                         style: TextStyle(
                           fontSize: 14,
                           color: row.completed
@@ -1184,6 +1406,11 @@ class _EditorPageState extends State<EditorPage> {
                               ? TextDecoration.lineThrough
                               : null,
                           decorationColor: colors.textTertiary,
+                        ),
+                        child: Text(
+                          row.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
                     ),

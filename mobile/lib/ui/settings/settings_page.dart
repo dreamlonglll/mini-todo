@@ -1,11 +1,11 @@
 // 设置页（PC `windows/settings/data.rs` 的「云同步」与「关于」的手机版）：WebDAV 地址 / 用户名 / 密码（已保存时显示占位、
-// 留空保留；可清除）、测试连接、保存、立即同步、上次同步时间与结果；高级：端到端加密口令（留空保留 / 清除）、
-// 「用云端覆盖本地」「用本地覆盖云端」（二次确认）；自动同步开关与间隔（改了立即保存，同 PC）；关于（版本）。文案照搬 PC。
+// 留空保留；可清除；支持显示/隐藏切换）、测试连接、保存、立即同步、上次同步时间与结果；高级：端到端加密口令（留空保留 / 清除）、
+// 「用云端覆盖本地」「用本地覆盖云端」（二次确认）；自动同步开关与间隔（改了立即保存，同 PC）；关于（版本 + 设备 ID 一键复制）。
 // 每次保存成功后让 [AutoSyncController] 按新设置重建。「提醒」区（通知 / 精确闹钟权限、测试通知）在 reminder_settings.dart。
 
 import 'dart:async';
 
-import 'package:flutter/services.dart' show appBuildName;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -19,6 +19,7 @@ import '../editor/editor_widgets.dart';
 import '../ep_icon.dart';
 import '../feedback.dart';
 import '../home/sync_action.dart';
+import '../motion.dart';
 import '../theme.dart';
 import 'reminder_settings.dart';
 
@@ -45,6 +46,8 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _loading = true;
   bool _saving = false;
   bool _testing = false;
+  bool _showPassword = false;
+  bool _showPassphrase = false;
   _SyncAction? _running;
 
   @override
@@ -134,6 +137,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _saveAutoSync({bool? enabled, int? interval}) async {
     final before = _settings;
     if (before == null || _saving) return;
+    HapticFeedback.selectionClick();
     setState(
       () => _settings = before.copyWith(
         autoSync: enabled ?? before.autoSync,
@@ -254,61 +258,106 @@ class _SettingsPageState extends State<SettingsPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
               children: [
-                _sectionTitle('云同步 (WebDAV)', colors),
+                _sectionTitle('云同步 (WebDAV)', colors, icon: Ep.upload),
                 _hint(
                   '通过 WebDAV 协议同步待办数据和图片：本地与云端的新增、修改、删除会自动合并，以较新的修改为准',
                   colors,
                 ),
-                const SizedBox(height: 12),
-                ..._webdavForm(colors),
                 const SizedBox(height: 8),
-                _syncStatus(colors),
-                const SizedBox(height: 24),
+                _SettingsGroup(
+                  colors: colors,
+                  children: [
+                    ..._webdavForm(colors),
+                    const SizedBox(height: 8),
+                    _syncStatus(colors),
+                  ],
+                ),
+                const SizedBox(height: 14),
                 // 「提醒」区（自带下边距；没有调度器时整块不占位）
                 const ReminderSettingsSection(),
-                _sectionTitle('高级', colors),
-                const SizedBox(height: 8),
+                _sectionTitle('高级', colors, icon: Ep.setting),
+                const SizedBox(height: 6),
                 ..._advanced(colors),
-                const SizedBox(height: 24),
-                _sectionTitle('关于', colors),
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('版本'),
-                  trailing: Text(
-                    appVersion,
-                    style: TextStyle(color: colors.textSecondary),
+                const SizedBox(height: 16),
+                _sectionTitle('关于', colors, icon: Ep.infoFilled),
+                const SizedBox(height: 6),
+                _SettingsGroup(
+                  colors: colors,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 4,
                   ),
-                ),
-                if ((_settings?.deviceId ?? '').isNotEmpty)
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('设备 ID'),
-                    subtitle: Text(
-                      _settings!.deviceId,
-                      style: TextStyle(
-                        fontSize: FontSizes.meta,
-                        color: colors.textTertiary,
+                  children: [
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('版本'),
+                      trailing: Text(
+                        appVersion,
+                        style: TextStyle(color: colors.textSecondary),
                       ),
                     ),
-                  ),
+                    if ((_settings?.deviceId ?? '').isNotEmpty) ...[
+                      Divider(height: 1, color: colors.dividerSubtle),
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('设备 ID'),
+                        subtitle: Text(
+                          _settings!.deviceId,
+                          style: TextStyle(
+                            fontSize: FontSizes.meta,
+                            color: colors.textTertiary,
+                          ),
+                        ),
+                        trailing: Text(
+                          '复制',
+                          style: TextStyle(
+                            fontSize: FontSizes.meta,
+                            color: kPrimary,
+                          ),
+                        ),
+                        onTap: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: _settings!.deviceId),
+                          );
+                          if (context.mounted) {
+                            showMessage(
+                              context,
+                              '已复制设备 ID',
+                              kind: MessageKind.success,
+                            );
+                          }
+                        },
+                      ),
+                    ],
+                  ],
+                ),
               ],
             ),
     );
   }
 
-  Widget _sectionTitle(String text, AppColors colors) => Padding(
-    padding: const EdgeInsets.only(top: 8, bottom: 4),
-    child: Text(
-      text,
-      style: TextStyle(
-        fontSize: 15,
-        fontWeight: FontWeight.w600,
-        color: colors.textPrimary,
-      ),
-    ),
-  );
+  Widget _sectionTitle(String text, AppColors colors, {String? icon}) =>
+      Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 4),
+        child: Row(
+          children: [
+            if (icon != null) ...[
+              EpIcon(icon, size: 15, color: kPrimary),
+              const SizedBox(width: 6),
+            ],
+            Text(
+              text,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: colors.textPrimary,
+              ),
+            ),
+          ],
+        ),
+      );
 
   Widget _hint(String text, AppColors colors, {Color? color}) => Text(
     text,
@@ -319,6 +368,12 @@ class _SettingsPageState extends State<SettingsPage> {
     ),
   );
 
+  Widget _busySpinner([Color? color]) => SizedBox(
+    width: 14,
+    height: 14,
+    child: CircularProgressIndicator(strokeWidth: 2, color: color),
+  );
+
   List<Widget> _webdavForm(AppColors colors) {
     final settings = _settings;
     final hasPassword = settings?.hasPassword ?? false;
@@ -326,81 +381,146 @@ class _SettingsPageState extends State<SettingsPage> {
     return [
       FormItem(
         label: '服务器地址',
+        bottom: 10,
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             TextField(
               controller: _url,
               keyboardType: TextInputType.url,
               autocorrect: false,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
+                fillColor: colors.background,
                 hintText: 'https://dav.example.com/mini-todo/',
               ),
             ),
-            if (insecure)
-              Padding(
+            AnimatedReveal(
+              visible: insecure,
+              child: Padding(
                 padding: const EdgeInsets.only(top: 6),
-                child: _hint(
-                  '当前地址使用 http://，账号密码与待办数据将以明文传输，建议改用 https://',
-                  colors,
-                  color: kWarning,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: kWarning.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(Radii.md),
+                    border: Border.all(
+                      color: kWarning.withValues(alpha: 0.35),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(top: 1),
+                        child: EpIcon(Ep.warning, size: 14, color: kWarning),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: _hint(
+                          '当前地址使用 http://，账号密码与待办数据将以明文传输，建议改用 https://',
+                          colors,
+                          color: kWarning,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
+            ),
           ],
         ),
       ),
       FormItem(
         label: '用户名',
+        bottom: 10,
         child: TextField(
           controller: _user,
           autocorrect: false,
-          decoration: const InputDecoration(hintText: '用户名'),
+          decoration: InputDecoration(
+            fillColor: colors.background,
+            hintText: '用户名',
+          ),
         ),
       ),
       FormItem(
         label: '密码',
+        bottom: 8,
         trailing: hasPassword
             ? TextButton(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
                 onPressed: _saving ? null : _clearPassword,
                 child: const Text('清除已保存的密码'),
               )
             : null,
         child: TextField(
           controller: _password,
-          obscureText: true,
+          obscureText: !_showPassword,
           autocorrect: false,
           enableSuggestions: false,
           decoration: InputDecoration(
+            fillColor: colors.background,
             hintText: hasPassword ? '已保存（留空则不修改）' : '密码',
+            suffixIconConstraints: const BoxConstraints(
+              minWidth: 36,
+              minHeight: 36,
+            ),
+            suffixIcon: IconButton(
+              padding: EdgeInsets.zero,
+              tooltip: _showPassword ? '隐藏密码' : '显示密码',
+              icon: EpIcon(
+                Ep.view,
+                size: 16,
+                color: _showPassword ? kPrimary : colors.textTertiary,
+              ),
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                setState(() => _showPassword = !_showPassword);
+              },
+            ),
           ),
         ),
       ),
       _hint('密码与加密口令保存在本机应用的私有数据里（未加密）', colors),
-      const SizedBox(height: 12),
+      const SizedBox(height: 8),
       Row(
         children: [
           Expanded(
             child: OutlinedButton.icon(
               onPressed: _testing ? null : _test,
-              icon: const EpIcon(Ep.connection, size: 16),
+              icon: _testing
+                  ? _busySpinner()
+                  : const EpIcon(Ep.connection, size: 16),
               label: Text(_testing ? '测试中...' : '测试连接'),
             ),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
           Expanded(
             child: FilledButton(
               onPressed: _saving ? null : () => _persist('同步设置已保存'),
-              child: const Text('保存配置'),
+              child: _saving
+                  ? _busySpinner(Colors.white)
+                  : const Text('保存配置'),
             ),
           ),
         ],
       ),
-      const SizedBox(height: 4),
+      const SizedBox(height: 6),
+      Divider(height: 1, color: colors.dividerSubtle),
       ..._autoSyncRows(colors),
-      const SizedBox(height: 12),
+      const SizedBox(height: 6),
       FilledButton.tonalIcon(
         onPressed: _running != null ? null : () => _runSync(_SyncAction.sync),
-        icon: const EpIcon(Ep.refresh, size: 16),
+        icon: _running == _SyncAction.sync
+            ? _busySpinner(kPrimary)
+            : const EpIcon(Ep.refresh, size: 16),
         label: Text(_running == _SyncAction.sync ? '同步中...' : '立即同步'),
       ),
     ];
@@ -414,6 +534,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final background = backgroundSyncFrequency(interval).inMinutes;
     return [
       SwitchListTile(
+        dense: true,
         contentPadding: EdgeInsets.zero,
         title: const Text('自动同步'),
         subtitle: Text(
@@ -426,32 +547,39 @@ class _SettingsPageState extends State<SettingsPage> {
         value: settings.autoSync,
         onChanged: _saving ? null : (value) => _saveAutoSync(enabled: value),
       ),
-      if (settings.autoSync) ...[
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('同步间隔'),
-          trailing: DropdownButton<int>(
-            value: interval,
-            underline: const SizedBox.shrink(),
-            items: [
-              for (final m in options)
-                DropdownMenuItem(value: m, child: Text('$m 分钟')),
-            ],
-            onChanged: _saving
-                ? null
-                : (value) {
-                    if (value != null && value != interval) {
-                      _saveAutoSync(interval: value);
-                    }
-                  },
-          ),
+      AnimatedReveal(
+        visible: settings.autoSync,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('同步间隔'),
+              trailing: DropdownButton<int>(
+                value: interval,
+                underline: const SizedBox.shrink(),
+                items: [
+                  for (final m in options)
+                    DropdownMenuItem(value: m, child: Text('$m 分钟')),
+                ],
+                onChanged: _saving
+                    ? null
+                    : (value) {
+                        if (value != null && value != interval) {
+                          _saveAutoSync(interval: value);
+                        }
+                      },
+              ),
+            ),
+            _hint(
+              '打开或回到 App、修改待办后也会同步；App 在后台时由系统安排，约每 $background 分钟一次'
+              '（最短 15 分钟，省电模式或系统的后台限制下可能推迟）',
+              colors,
+            ),
+            const SizedBox(height: 4),
+          ],
         ),
-        _hint(
-          '打开或回到 App、修改待办后也会同步；App 在后台时由系统安排，约每 $background 分钟一次'
-          '（最短 15 分钟，省电模式或系统的后台限制下可能推迟）',
-          colors,
-        ),
-      ],
+      ),
     ];
   }
 
@@ -460,92 +588,205 @@ class _SettingsPageState extends State<SettingsPage> {
     final lastAt = _settings?.lastSyncAt;
     final report = state.lastReport;
     final error = state.lastSyncError;
+    final hasSynced = lastAt != null && lastAt.isNotEmpty;
+    final statusDotColor = error != null
+        ? kDanger
+        : hasSynced
+        ? kSuccess
+        : colors.textTertiary;
     final lines = <Widget>[
-      _hint(
-        lastAt == null || lastAt.isEmpty
-            ? '尚未同步'
-            : '上次同步: ${formatLastSync(lastAt)}',
-        colors,
-        color: colors.textSecondary,
+      Row(
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            margin: const EdgeInsets.only(right: 6),
+            decoration: BoxDecoration(
+              color: statusDotColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          Expanded(
+            child: _hint(
+              hasSynced ? '上次同步: ${formatLastSync(lastAt)}' : '尚未同步',
+              colors,
+              color: colors.textSecondary,
+            ),
+          ),
+        ],
       ),
       if (error != null)
         _hint('上次同步失败：$error', colors, color: kDanger)
       else if (report != null)
         _hint('上次结果：${describeSyncReport(report)}', colors),
     ];
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        for (final line in lines)
-          Padding(padding: const EdgeInsets.only(top: 4), child: line),
-      ],
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: colors.background,
+        borderRadius: BorderRadius.circular(Radii.md),
+        border: Border.all(color: colors.dividerSubtle),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var i = 0; i < lines.length; i++)
+            Padding(
+              padding: EdgeInsets.only(top: i == 0 ? 0 : 4),
+              child: lines[i],
+            ),
+        ],
+      ),
     );
   }
 
   List<Widget> _advanced(AppColors colors) {
     final hasPassphrase = _settings?.hasSyncPassphrase ?? false;
     return [
-      FormItem(
-        label: '端到端同步加密口令（可选）',
-        trailing: hasPassphrase
-            ? TextButton(
-                onPressed: _saving ? null : _clearPassphrase,
-                child: const Text('清除已保存的口令'),
-              )
-            : null,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              controller: _passphrase,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: InputDecoration(
-                hintText: hasPassphrase ? '已设置加密口令（留空则不修改）' : '留空表示不加密',
-              ),
-            ),
-            const SizedBox(height: 6),
-            _hint(
-              '开启后同步文档在本地加密再上传（ChaCha20-Poly1305）；所有 PC 与云端服务必须使用相同口令，遗忘口令将无法解密云端数据',
-              colors,
-            ),
-            const SizedBox(height: 8),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton(
-                onPressed: _saving ? null : () => _persist('同步设置已保存'),
-                child: const Text('保存口令'),
-              ),
-            ),
-          ],
-        ),
-      ),
-      _hint('仅在两端数据出现异常时使用：会以一端为准整体覆盖另一端，被覆盖一端独有的数据将被删除', colors),
-      const SizedBox(height: 8),
-      Row(
+      _SettingsGroup(
+        colors: colors,
         children: [
-          Expanded(
-            child: OutlinedButton(
-              style: OutlinedButton.styleFrom(foregroundColor: kDanger),
-              onPressed: _running != null
-                  ? null
-                  : () => _runSync(_SyncAction.pull),
-              child: Text(_running == _SyncAction.pull ? '覆盖中...' : '用云端覆盖本地'),
+          FormItem(
+            label: '端到端同步加密口令（可选）',
+            bottom: 0,
+            trailing: hasPassphrase
+                ? TextButton(
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: _saving ? null : _clearPassphrase,
+                    child: const Text('清除已保存的口令'),
+                  )
+                : null,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _passphrase,
+                  obscureText: !_showPassphrase,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: InputDecoration(
+                    fillColor: colors.background,
+                    hintText: hasPassphrase
+                        ? '已设置加密口令（留空则不修改）'
+                        : '留空表示不加密',
+                    suffixIconConstraints: const BoxConstraints(
+                      minWidth: 36,
+                      minHeight: 36,
+                    ),
+                    suffixIcon: IconButton(
+                      padding: EdgeInsets.zero,
+                      tooltip: _showPassphrase ? '隐藏口令' : '显示口令',
+                      icon: EpIcon(
+                        Ep.view,
+                        size: 16,
+                        color: _showPassphrase ? kPrimary : colors.textTertiary,
+                      ),
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _showPassphrase = !_showPassphrase);
+                      },
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _hint(
+                  '开启后同步文档在本地加密再上传（ChaCha20-Poly1305）；所有 PC 与云端服务必须使用相同口令，遗忘口令将无法解密云端数据',
+                  colors,
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton(
+                    onPressed: _saving ? null : () => _persist('同步设置已保存'),
+                    child: const Text('保存口令'),
+                  ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: OutlinedButton(
-              style: OutlinedButton.styleFrom(foregroundColor: kDanger),
-              onPressed: _running != null
-                  ? null
-                  : () => _runSync(_SyncAction.push),
-              child: Text(_running == _SyncAction.push ? '覆盖中...' : '用本地覆盖云端'),
-            ),
+        ],
+      ),
+      const SizedBox(height: 26),
+      _hint('仅在两端数据出现异常时使用：会以一端为准整体覆盖另一端，被覆盖一端独有的数据将被删除', colors),
+      const SizedBox(height: 18),
+      _SettingsGroup(
+        colors: colors,
+        borderColor: kDanger.withValues(alpha: 0.22),
+        padding: const EdgeInsets.all(8),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: kDanger,
+                    side: BorderSide(color: kDanger.withValues(alpha: 0.4)),
+                  ),
+                  onPressed: _running != null
+                      ? null
+                      : () => _runSync(_SyncAction.pull),
+                  child: Text(
+                    _running == _SyncAction.pull ? '覆盖中...' : '用云端覆盖本地',
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: kDanger,
+                    side: BorderSide(color: kDanger.withValues(alpha: 0.4)),
+                  ),
+                  onPressed: _running != null
+                      ? null
+                      : () => _runSync(_SyncAction.push),
+                  child: Text(
+                    _running == _SyncAction.push ? '覆盖中...' : '用本地覆盖云端',
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
       ),
     ];
   }
+}
+
+class _SettingsGroup extends StatelessWidget {
+  const _SettingsGroup({
+    required this.colors,
+    required this.children,
+    this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+    this.borderColor,
+  });
+
+  final AppColors colors;
+  final List<Widget> children;
+  final EdgeInsetsGeometry padding;
+  final Color? borderColor;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: colors.bgSecondary,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(Radii.lg),
+      side: BorderSide(
+        color: borderColor ?? colors.dividerSubtle,
+        width: 0.8,
+      ),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: Padding(
+      padding: padding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: children,
+      ),
+    ),
+  );
 }

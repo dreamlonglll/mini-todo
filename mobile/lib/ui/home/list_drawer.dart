@@ -1,6 +1,7 @@
 // 清单抽屉：列出清单（默认清单第一，其余按 sortOrder），切换当前清单；新建 / 改名 / 删除（默认清单不可删）。
 // 名称规则与提示同 PC（`windows/list_window/name.rs`、core `lists::normalize_name`）：去首尾空白、1~50 字、不区分大小写不重名。
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -9,6 +10,7 @@ import '../../logic/todo_logic.dart';
 import '../../state/app_state.dart';
 import '../ep_icon.dart';
 import '../feedback.dart';
+import '../motion.dart';
 import '../theme.dart';
 
 class ListDrawer extends StatelessWidget {
@@ -18,28 +20,76 @@ class ListDrawer extends StatelessWidget {
   Widget build(BuildContext context) {
     final state = context.watch<AppState>();
     final colors = AppColors.of(context);
+    final totalPending = state.entries.where((e) => !e.todo.completed).length;
     return Drawer(
       child: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-              child: Text(
-                'Mini Todo',
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w700,
-                  color: colors.textPrimary,
-                ),
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 14),
+              child: Row(
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFF409EFF), Color(0xFF2563EB)],
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                      boxShadow: [
+                        BoxShadow(
+                          color: kPrimary.withValues(alpha: 0.28),
+                          blurRadius: 8,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: const EpIcon(
+                      Ep.finished,
+                      size: 19,
+                      color: Colors.white,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Mini Todo',
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                            color: colors.textPrimary,
+                          ),
+                        ),
+                        Text(
+                          '共 $totalPending 项待办',
+                          style: TextStyle(
+                            fontSize: FontSizes.meta,
+                            color: colors.textTertiary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
+            Divider(height: 1, color: colors.dividerSubtle),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 6),
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
               child: Text(
                 '待办清单',
                 style: TextStyle(
                   fontSize: FontSizes.meta,
+                  fontWeight: FontWeight.w600,
                   color: colors.textTertiary,
                 ),
               ),
@@ -58,11 +108,17 @@ class ListDrawer extends StatelessWidget {
                 ],
               ),
             ),
-            Divider(height: 1, color: colors.border),
-            ListTile(
-              leading: const EpIcon(Ep.plus),
-              title: const Text('新建清单'),
-              onTap: () => createListFlow(context),
+            Divider(height: 1, color: colors.dividerSubtle),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+              child: ListTile(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                leading: const EpIcon(Ep.plus, color: kPrimary),
+                title: const Text('新建清单'),
+                onTap: () => createListFlow(context),
+              ),
             ),
           ],
         ),
@@ -87,47 +143,74 @@ class _ListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
-    return ListTile(
-      selected: selected,
-      selectedColor: kPrimary,
-      selectedTileColor: colors.rowHighlight,
-      leading: EpIcon(Ep.list, color: selected ? kPrimary : null),
-      title: Text(list.name, overflow: TextOverflow.ellipsis),
-      onTap: () {
-        context.read<AppState>().selectList(list.id);
-        Navigator.of(context).pop();
-      },
-      onLongPress: () => _showMenu(context),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (count > 0)
-            Text(
-              '$count',
-              style: TextStyle(
-                fontSize: FontSizes.meta,
-                color: colors.textTertiary,
-              ),
-            ),
-          PopupMenuButton<String>(
-            tooltip: '清单操作',
-            icon: EpIcon(Ep.moreFilled, size: 16, color: colors.textTertiary),
-            onSelected: (value) => _onAction(context, value),
-            itemBuilder: (_) => [
-              const PopupMenuItem(value: 'rename', child: Text('重命名')),
-              PopupMenuItem(
-                value: 'delete',
-                enabled: !isDefault,
-                child: const Text('删除清单'),
-              ),
-            ],
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      child: ListTile(
+        selected: selected,
+        selectedColor: kPrimary,
+        selectedTileColor: colors.primarySoft,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        contentPadding: const EdgeInsets.only(left: 12, right: 4),
+        leading: EpIcon(
+          Ep.list,
+          color: selected ? kPrimary : colors.textSecondary,
+        ),
+        title: Text(
+          list.name,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
           ),
-        ],
+        ),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          context.read<AppState>().selectList(list.id);
+          Navigator.of(context).pop();
+        },
+        onLongPress: () => _showMenu(context),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (count > 0)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? kPrimary.withValues(alpha: 0.14)
+                      : colors.bgTertiary,
+                  borderRadius: BorderRadius.circular(Radii.pill),
+                ),
+                child: Text(
+                  '$count',
+                  style: TextStyle(
+                    fontSize: FontSizes.small,
+                    fontWeight: FontWeight.w600,
+                    color: selected ? kPrimary : colors.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            PopupMenuButton<String>(
+              tooltip: '清单操作',
+              icon: EpIcon(Ep.moreFilled, size: 16, color: colors.textTertiary),
+              onSelected: (value) => _onAction(context, value),
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'rename', child: Text('重命名')),
+                PopupMenuItem(
+                  value: 'delete',
+                  enabled: !isDefault,
+                  child: const Text('删除清单'),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
 
   Future<void> _showMenu(BuildContext context) async {
+    HapticFeedback.lightImpact();
     final value = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
@@ -146,6 +229,7 @@ class _ListTile extends StatelessWidget {
               enabled: !isDefault,
               onTap: () => Navigator.of(context).pop('delete'),
             ),
+            const SizedBox(height: 6),
           ],
         ),
       ),
@@ -166,7 +250,7 @@ class _ListTile extends StatelessWidget {
 /// 新建清单：输入名称（预填"清单 / 清单 2…"）→ 建好后切到它
 Future<void> createListFlow(BuildContext context) async {
   final state = context.read<AppState>();
-  final created = await showDialog<TodoList>(
+  final created = await showAnimatedDialog<TodoList>(
     context: context,
     builder: (_) => ListNameDialog(
       title: '新建清单',
@@ -189,7 +273,7 @@ Future<void> createListFlow(BuildContext context) async {
 /// 改名（默认清单也可以）
 Future<void> renameListFlow(BuildContext context, TodoList list) async {
   final state = context.read<AppState>();
-  await showDialog<TodoList>(
+  await showAnimatedDialog<TodoList>(
     context: context,
     builder: (_) => ListNameDialog(
       title: '重命名清单',
@@ -310,7 +394,10 @@ class _ListNameDialogState extends State<ListNameDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.title),
+    title: Text(
+      widget.title,
+      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+    ),
     content: TextField(
       controller: _controller,
       autofocus: true,
@@ -330,7 +417,10 @@ class _ListNameDialogState extends State<ListNameDialog> {
         onPressed: () => Navigator.of(context).pop(),
         child: const Text('取消'),
       ),
-      TextButton(onPressed: _busy ? null : _confirm, child: const Text('确定')),
+      FilledButton(
+        onPressed: _busy ? null : _confirm,
+        child: const Text('确定'),
+      ),
     ],
   );
 }

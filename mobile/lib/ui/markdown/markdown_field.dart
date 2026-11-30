@@ -1,7 +1,8 @@
 // Markdown 编辑框："源码 + 预览"（同 PC `ui/markdown_editor.rs` 的思路）：平时显示渲染结果，点一下切到源码编辑；
-// 「源码 / 预览」可以随时切换。从相册插入图片：保存到本机 images 目录（Rust `saveImage`，扩展名白名单、≤20MB、
+// 分段胶囊「源码 / 预览」平滑切换。从相册插入图片：保存到本机 images 目录（Rust `saveImage`，扩展名白名单、≤20MB、
 // 文件名由后端生成）→ 在光标处插入 `![<文件名>](minitodo-image://<文件名>)`，原图宽于 240 时带 `|240`。
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -9,6 +10,7 @@ import '../../logic/markdown_refs.dart';
 import '../../services/platform_services.dart';
 import '../../state/app_state.dart';
 import '../feedback.dart';
+import '../motion.dart';
 import '../theme.dart';
 import 'markdown_actions.dart';
 import 'markdown_view.dart';
@@ -110,23 +112,42 @@ class _MarkdownFieldState extends State<MarkdownField> {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final toolbar = Row(
       children: [
-        _ModeChip(
-          label: '源码',
-          selected: _editing,
-          onTap: () {
-            if (!_editing) _startEditing();
-          },
-        ),
-        const SizedBox(width: 6),
-        _ModeChip(
-          label: '预览',
-          selected: !_editing,
-          onTap: () {
-            _focus.unfocus();
-            setState(() => _editing = false);
-          },
+        Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: colors.bgTertiary,
+            borderRadius: BorderRadius.circular(Radii.md),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _ModeChip(
+                label: '源码',
+                selected: _editing,
+                onTap: () {
+                  if (!_editing) {
+                    HapticFeedback.selectionClick();
+                    _startEditing();
+                  }
+                },
+              ),
+              const SizedBox(width: 2),
+              _ModeChip(
+                label: '预览',
+                selected: !_editing,
+                onTap: () {
+                  if (_editing) {
+                    HapticFeedback.selectionClick();
+                    _focus.unfocus();
+                    setState(() => _editing = false);
+                  }
+                },
+              ),
+            ],
+          ),
         ),
         const Spacer(),
         TextButton.icon(
@@ -145,6 +166,7 @@ class _MarkdownFieldState extends State<MarkdownField> {
     final Widget body;
     if (_editing) {
       body = TextField(
+        key: const ValueKey('md-source'),
         controller: widget.controller,
         focusNode: _focus,
         minLines: widget.minLines,
@@ -158,15 +180,17 @@ class _MarkdownFieldState extends State<MarkdownField> {
     } else {
       final text = widget.controller.text;
       body = GestureDetector(
+        key: const ValueKey('md-preview'),
         behavior: HitTestBehavior.opaque,
         onTap: _startEditing,
         child: Container(
           width: double.infinity,
-          constraints: BoxConstraints(minHeight: widget.minLines * 16.0),
+          constraints: BoxConstraints(minHeight: widget.minLines * 18.0),
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
+            color: colors.bgSecondary,
             border: Border.all(color: colors.border),
-            borderRadius: BorderRadius.circular(Radii.md),
+            borderRadius: BorderRadius.circular(10),
           ),
           child: text.trim().isEmpty
               ? Text(
@@ -185,7 +209,15 @@ class _MarkdownFieldState extends State<MarkdownField> {
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [toolbar, const SizedBox(height: 4), body],
+      children: [
+        toolbar,
+        const SizedBox(height: 6),
+        AnimatedSwitcher(
+          duration: reduce ? Duration.zero : AppMotion.fast,
+          switchInCurve: AppMotion.standard,
+          child: body,
+        ),
+      ],
     );
   }
 }
@@ -204,19 +236,31 @@ class _ModeChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = AppColors.of(context);
+    final reduce = MediaQuery.disableAnimationsOf(context);
     return InkWell(
-      borderRadius: BorderRadius.circular(Radii.sm),
+      borderRadius: BorderRadius.circular(Radii.base),
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      child: AnimatedContainer(
+        duration: reduce ? Duration.zero : AppMotion.fast,
+        curve: AppMotion.standard,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
         decoration: BoxDecoration(
-          color: selected ? kPrimary.withValues(alpha: 0.12) : null,
-          borderRadius: BorderRadius.circular(Radii.sm),
+          color: selected ? colors.surfaceElevated : Colors.transparent,
+          borderRadius: BorderRadius.circular(Radii.base),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.06),
+                    blurRadius: 4,
+                    offset: const Offset(0, 1),
+                  ),
+                ]
+              : const [],
         ),
         child: Text(
           label,
           style: TextStyle(
-            fontSize: FontSizes.meta + 1,
+            fontSize: FontSizes.meta + 0.5,
             color: selected ? kPrimary : colors.textSecondary,
             fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
           ),

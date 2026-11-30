@@ -1,6 +1,7 @@
 // 待办行上的操作（列表与四象限共用）：完成、长按菜单（置顶 / 移动到 ▸ / 完成 / 删除）、删除确认。
 // 文案同 PC（`todo_item.rs` 的操作条、`row_menu.rs` 的「移动到」）；失败提示 `前缀：详情`。
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -41,57 +42,109 @@ Future<void> deleteTodo(BuildContext context, Todo todo) async {
   }
 }
 
+Widget _menuIconBadge(AppColors colors, String icon, {bool danger = false}) =>
+    Container(
+      width: 34,
+      height: 34,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: danger ? kDanger.withValues(alpha: 0.10) : colors.bgTertiary,
+        borderRadius: BorderRadius.circular(9),
+      ),
+      child: EpIcon(
+        icon,
+        size: 16,
+        color: danger ? kDanger : colors.textSecondary,
+      ),
+    );
+
 /// 长按菜单
 Future<void> showTodoMenu(BuildContext context, Todo todo) async {
+  HapticFeedback.lightImpact();
   final state = context.read<AppState>();
   final current = state.effectiveListIdOf(todo.id);
   final targets = moveTargets(state.lists, current);
   final action = await showModalBottomSheet<String>(
     context: context,
-    builder: (context) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-            child: Text(
-              todo.title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: FontSizes.body,
-                fontWeight: FontWeight.w600,
-                color: AppColors.of(context).textPrimary,
+    builder: (context) {
+      final colors = AppColors.of(context);
+      return SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+              child: Row(
+                children: [
+                  Container(
+                    width: 3.5,
+                    height: 18,
+                    margin: const EdgeInsets.only(right: 10),
+                    decoration: BoxDecoration(
+                      color: todoColor(todo.color),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  Expanded(
+                    child: Text(
+                      todo.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: FontSizes.body,
+                        fontWeight: FontWeight.w600,
+                        color: colors.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-          ),
-          if (!todo.completed)
+            Divider(height: 1, color: colors.dividerSubtle),
+            if (!todo.completed)
+              ListTile(
+                leading: _menuIconBadge(colors, Ep.top),
+                title: const Text('置顶'),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  Navigator.of(context).pop('top');
+                },
+              ),
             ListTile(
-              leading: const EpIcon(Ep.top),
-              title: const Text('置顶'),
-              onTap: () => Navigator.of(context).pop('top'),
+              leading: _menuIconBadge(colors, Ep.rank),
+              title: const Text('移动到'),
+              subtitle: targets.isEmpty ? const Text(kNoOtherLists) : null,
+              trailing: const EpIcon(Ep.arrowRight, size: 16),
+              enabled: targets.isNotEmpty,
+              onTap: () {
+                HapticFeedback.selectionClick();
+                Navigator.of(context).pop('move');
+              },
             ),
-          ListTile(
-            leading: const EpIcon(Ep.rank),
-            title: const Text('移动到'),
-            subtitle: targets.isEmpty ? const Text(kNoOtherLists) : null,
-            trailing: const EpIcon(Ep.arrowRight, size: 16),
-            enabled: targets.isNotEmpty,
-            onTap: () => Navigator.of(context).pop('move'),
-          ),
-          ListTile(
-            leading: EpIcon(todo.completed ? Ep.refreshLeft : Ep.select),
-            title: Text(todo.completed ? '取消完成' : '完成'),
-            onTap: () => Navigator.of(context).pop('toggle'),
-          ),
-          ListTile(
-            leading: const EpIcon(Ep.delete, color: kDanger),
-            title: const Text('删除', style: TextStyle(color: kDanger)),
-            onTap: () => Navigator.of(context).pop('delete'),
-          ),
-        ],
-      ),
-    ),
+            ListTile(
+              leading: _menuIconBadge(
+                colors,
+                todo.completed ? Ep.refreshLeft : Ep.select,
+              ),
+              title: Text(todo.completed ? '取消完成' : '完成'),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                Navigator.of(context).pop('toggle');
+              },
+            ),
+            ListTile(
+              leading: _menuIconBadge(colors, Ep.delete, danger: true),
+              title: const Text('删除', style: TextStyle(color: kDanger)),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                Navigator.of(context).pop('delete');
+              },
+            ),
+            const SizedBox(height: 6),
+          ],
+        ),
+      );
+    },
   );
   if (!context.mounted || action == null) return;
   switch (action) {
@@ -120,34 +173,43 @@ Future<void> _chooseMoveTarget(
   final state = context.read<AppState>();
   final target = await showModalBottomSheet<int>(
     context: context,
-    builder: (context) => SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.6,
-        ),
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Text(
-                '移动到',
-                style: TextStyle(
-                  fontSize: FontSizes.body,
-                  fontWeight: FontWeight.w600,
+    builder: (context) {
+      final colors = AppColors.of(context);
+      return SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.6,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                child: Text(
+                  '移动到',
+                  style: TextStyle(
+                    fontSize: FontSizes.body,
+                    fontWeight: FontWeight.w600,
+                    color: colors.textPrimary,
+                  ),
                 ),
               ),
-            ),
-            for (final list in targets)
-              ListTile(
-                leading: const EpIcon(Ep.list),
-                title: Text(list.name, overflow: TextOverflow.ellipsis),
-                onTap: () => Navigator.of(context).pop(list.id),
-              ),
-          ],
+              Divider(height: 1, color: colors.dividerSubtle),
+              for (final list in targets)
+                ListTile(
+                  leading: _menuIconBadge(colors, Ep.list),
+                  title: Text(list.name, overflow: TextOverflow.ellipsis),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    Navigator.of(context).pop(list.id);
+                  },
+                ),
+              const SizedBox(height: 6),
+            ],
+          ),
         ),
-      ),
-    ),
+      );
+    },
   );
   if (target == null || !context.mounted) return;
   try {
