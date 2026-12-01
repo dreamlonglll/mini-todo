@@ -142,7 +142,7 @@ pc-gpui/scripts/shot.sh --no-build --open main,list:new --window 清单 /tmp/sho
 | `gallery` | 控件样例窗口（`ui/` 里的 Element Plus 风格控件，改控件后对照用） |
 | `toast:<success\|info\|warning\|error>:<文字>` | 在默认清单窗口里弹一条 ElMessage（3s 后消失，截图用 `--wait 1`） |
 | `confirm:<标题>:<内容>` | 在默认清单窗口里弹 ElMessageBox.confirm（`确定` / `取消`） |
-| `calendar` | 显示日历窗口（与设置里打开「展示日历」、托盘勾选「显示日历」相同；3.1 起是独立的窗口（系统标题 `日历`），不再加宽主窗口） |
+| `calendar` | 显示日历窗口（与在设置 / 托盘里打开「显示日历」相同；3.1 起是独立的窗口（系统标题 `日历`），不再加宽主窗口） |
 
 这些窗口**不走模态关系**（清单窗口不显示遮罩、没有 owner），只用于截图；无法识别的项记 warning 并跳过。
 新增窗口种类时：在 `crates/app/src/windows/mod.rs` 的 `DebugOpen` / `parse_debug_open` / `open_debug` 里加一项，并更新本表。

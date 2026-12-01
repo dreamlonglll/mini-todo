@@ -311,7 +311,7 @@ def open_settings(app: App, tab: str = "常规") -> Win:
 
 
 def close_settings(app: App, st: Win) -> None:
-    app.x.raise_window(st)  # 「展示日历」刚打开的日历窗口可能盖住了右上角的 ×
+    app.x.raise_window(st)  # 「显示日历」刚打开的日历窗口可能盖住了右上角的 ×
     app.x.click(st, 636, 28)
     app.x.wait_window_gone(SETTINGS, 10)
     time.sleep(0.5)

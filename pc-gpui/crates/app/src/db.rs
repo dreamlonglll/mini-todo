@@ -9,11 +9,44 @@
 //!     this.update(cx, |this, cx| { this.todo = Some(todo); cx.notify(); })
 //! }).detach();
 //! ```
+//!
+//! 退出进程一律走 [`quit_after_pending`]：后台线程随进程退出被直接结束，正在执行的写事务来不及提交（下次打开回滚），
+//! 所以先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用跑完再 `cx.quit()`。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Global, Task};
 use mini_todo_core::Database;
+
+/// 已发起、还没结束的 [`spawn_db`] / [`spawn_db_arc`] 调用数（排队中的也算）
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// 退出前最多等多久（正常的写库是毫秒级；超时照样退出，只记警告）
+const QUIT_WAIT: Duration = Duration::from_secs(3);
+/// 等待时检查的间隔
+const QUIT_POLL: Duration = Duration::from_millis(15);
+
+/// 计数守卫：建出来时 +1，随后台任务一起结束（跑完，或任务没开始就被丢弃）时 -1
+struct PendingGuard;
+
+impl PendingGuard {
+    fn new() -> Self {
+        PENDING.fetch_add(1, Ordering::SeqCst);
+        PendingGuard
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn pending() -> usize {
+    PENDING.load(Ordering::SeqCst)
+}
 
 /// 进程内唯一的数据库（core 的 `Database` 内部是 `Mutex<Connection>`）
 #[derive(Clone)]
@@ -41,7 +74,11 @@ where
     F: FnOnce(&Database) -> Result<T, String> + Send + 'static,
 {
     let db = Db::get(cx);
-    cx.background_executor().spawn(async move { f(&db) })
+    let guard = PendingGuard::new();
+    cx.background_executor().spawn(async move {
+        let _guard = guard;
+        f(&db)
+    })
 }
 
 /// 同 [`spawn_db`]，但闭包拿到 `Arc<Database>`（需要再传给 core 的 `watch` 之类函数时用）
@@ -51,7 +88,29 @@ where
     F: FnOnce(Arc<Database>) -> Result<T, String> + Send + 'static,
 {
     let db = Db::get(cx);
-    cx.background_executor().spawn(async move { f(db) })
+    let guard = PendingGuard::new();
+    cx.background_executor().spawn(async move {
+        let _guard = guard;
+        f(db)
+    })
+}
+
+/// 退出进程（托盘「退出」、macOS ⌘Q、Linux 关掉最后一个窗口）：先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用
+/// 跑完（最多 [`QUIT_WAIT`]），再 `cx.quit()`。关窗时的几何 / 隐藏属性就是这样在退出前写进库的。
+/// 不等 [`spawn_io`]（WebDAV 同步等可能很久；同步是单事务，被打断下次重来）
+pub fn quit_after_pending(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let deadline = Instant::now() + QUIT_WAIT;
+        while pending() > 0 && Instant::now() < deadline {
+            cx.background_executor().timer(QUIT_POLL).await;
+        }
+        let left = pending();
+        if left > 0 {
+            log::warn!("[app] 退出时还有 {left} 个数据库操作没完成（已等 {QUIT_WAIT:?}）");
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
 }
 
 /// 在独立命名的 OS 线程执行长耗时阻塞 I/O（网络请求、WebDAV 同步、大目录清理等），
@@ -87,4 +146,24 @@ where
 {
     let db = Db::get(cx);
     spawn_io(cx, name, move || f(&db))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 守卫随任务结束归还计数（任务跑完、或排队中被丢弃都一样）：退出时等的就是这个数归零。
+    /// 别的测试不会并行建守卫（app 的单测里没有 `App`），所以可以直接比较全局计数
+    #[test]
+    fn pending_guard_counts_until_dropped() {
+        let before = pending();
+        let a = PendingGuard::new();
+        let b = PendingGuard::new();
+        assert_eq!(pending(), before + 2);
+        drop(a);
+        assert_eq!(pending(), before + 1);
+        let moved = std::thread::spawn(move || drop(b));
+        moved.join().unwrap();
+        assert_eq!(pending(), before);
+    }
 }

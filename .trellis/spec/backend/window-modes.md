@@ -202,7 +202,7 @@ There is **no** `is_desktop` column or key: "embedded" is not a third mode, it i
 | 关闭（Alt+F4 / 系统关闭、macOS ⌘W）→ `request_close` | 有模态子窗口时不关、把子窗口带到前台；否则保存几何、写 `hidden = true`（日历 = 关掉「显示日历」并回写托盘勾选）、`platform::hide_window`，**不注销**（`window_mode` / 吸附组照常找得到；隐藏的窗口不算吸附目标）。Linux 不能程序化隐藏：真的关窗，最后一个窗口关掉就退出 |
 | Windows 退出 | 没有"所有窗口都关了就退出"：只有托盘「退出」，同 macOS 的 ⌘Q |
 | 清单列表变化（`lists_revision`：同步 / 5 秒轮询 / 本机新建改名删除 / 窗口属性变化都会加一）→ `reconcile` | 清单已不存在的窗口关掉（先关它的模态子窗口；默认清单永不关）；没开窗的清单里，本机没有窗口记录（同步 / cloud 新建）或记录是显示中 → 开窗，记录是隐藏 → 不开。同步来的新清单：主显示器工作区里从右上角找不与显示中的吸附组窗口重叠的空位（`new_list_rect`，与 `fence::default_fence_rect` 同一算法，边距 24、步长 32 逻辑像素），380×600、未锁定、浅色、列表视图（`WindowPrefs` 默认值） |
-| 「显示日历」（设置 → 常规「展示日历」、托盘勾选、调试 `calendar`）→ `set_calendar_visible` | 写日历的 `hidden`、回写托盘勾选；显示时没建过就建（当前屏幕组合没有布局 → `calendar_window::logic::first_rect`：贴默认清单窗口右侧、等高，宽度按高度让日格大致是方的；右边放不下放左边，再放不下夹回工作区），建过就 `bring_to_front`；隐藏时保存几何 + 原生隐藏（Linux 关窗） |
+| 「显示日历」（设置 → 常规、托盘勾选、调试 `calendar`）→ `set_calendar_visible` | 写日历的 `hidden`、回写托盘勾选；显示时没建过就建（当前屏幕组合没有布局 → `calendar_window::logic::first_rect`：贴默认清单窗口右侧、等高，宽度按高度让日格大致是方的；右边放不下放左边，再放不下夹回工作区），建过就 `bring_to_front`；隐藏时保存几何 + 原生隐藏（Linux 关窗） |
 | 托盘「新增待办清单」（调试 `list:new`）→ `create_list` | `AppState::create_list(None)`（后台自动取名"清单 / 清单 2…"，同一个后台任务建好显示中的窗口记录）→ 光标所在显示器上找空位开 380×600 的窗口 → 进入改名。清单建好那一刻 `lists_revision` 加一、`reconcile` 先于回调开窗，所以位置事先放进 `BlockWindows.creating`，`reconcile` 对"有窗口记录、没开窗"的清单用它，回调再 `begin_rename` |
 
 - 窗口的系统标题：默认清单窗口固定 `Mini Todo`（e2e 按它找窗口），其它清单窗口 = 清单名（改名后跟着改），日历窗口 `日历`。

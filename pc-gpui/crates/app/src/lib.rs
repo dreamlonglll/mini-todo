@@ -75,11 +75,11 @@ pub fn run() {
 
         // Linux（只用于 CI 与截图）没有托盘、不能程序化隐藏窗口：清单 / 日历窗口关闭就真的关掉，最后一个窗口关掉就退出。
         // Windows / macOS 由托盘（菜单栏图标）常驻：关闭清单 / 日历窗口只是隐藏，所有窗口都关了也不退出（托盘「退出」/ ⌘Q 才退出），
-        // 从托盘 / 单实例 / Dock 再唤起
+        // 从托盘 / 单实例 / Dock 再唤起。退出前等关窗时发起的写库（几何、隐藏属性）完成，否则事务没提交就丢了
         #[cfg(target_os = "linux")]
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                db::quit_after_pending(cx);
             }
         })
         .detach();

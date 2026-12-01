@@ -581,9 +581,9 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         ui.click_title(app, "theme")
         wait_until(lambda: s.prefs()["dark"] == 0, 8, what="window_prefs list:1 dark=0")
         check(s.setting("text_theme") == theme0, f"global text_theme rewritten: {theme0!r} -> {s.setting('text_theme')!r}")
-        # 日历：设置 → 常规 → 展示日历 → 独立的「日历」窗口（默认清单窗口不再加宽）
+        # 日历：设置 → 常规 → 显示日历 → 独立的「日历」窗口（默认清单窗口不再加宽）
         st = ui.open_settings(app, "常规")
-        x, y = ui.settings_find(app, st, "展示日历", 0)
+        x, y = ui.settings_find(app, st, "显示日历", 0)
         app.x.click(st, 636, y + 8)
         wait_until(lambda: s.prefs("calendar").get("hidden") == 0, 8, what="window_prefs calendar hidden=0")
         ui.close_settings(app, st)
@@ -607,14 +607,14 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         app.key(ed, "Escape")
         app.x.wait_window_gone(ui.EDITOR, 8)
         st = ui.open_settings(app, "常规")
-        x, y = ui.settings_find(app, st, "展示日历", 0)
+        x, y = ui.settings_find(app, st, "显示日历", 0)
         app.x.click(st, 636, y + 8)
         wait_until(lambda: s.prefs("calendar").get("hidden") == 1, 8, what="window_prefs calendar hidden=1")
         ui.close_settings(app, st)
         app.x.wait_window_gone(ui.CALENDAR, 8)  # Linux 不能程序化隐藏：真的关窗
         check(app.alive(), "app exited when the calendar window closed")
         return f"bg {light_px}->{dark_px}; calendar window {cal.w}x{cal.h}+{cal.x}+{cal.y}"
-    res.run("F13 per-window day/night; 展示日历 opens the 日历 window, its bar opens the detail", f13, on_fail)
+    res.run("F13 per-window day/night; 显示日历 opens the 日历 window, its bar opens the detail", f13, on_fail)
 
     def f16():
         mark = LogMark(s)
@@ -805,7 +805,7 @@ def _list_cases(s: Session, ctx: dict) -> None:
     def f20():
         a = app()
         st = ui.open_settings(a, "常规")
-        x, y = ui.settings_find(a, st, "展示日历", 0)
+        x, y = ui.settings_find(a, st, "显示日历", 0)
         a.x.click(st, 636, y + 8)
         ui.close_settings(a, st)
         cal = a.win(ui.CALENDAR, 10)

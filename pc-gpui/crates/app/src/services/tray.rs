@@ -5,7 +5,7 @@
 //! Windows 与 macOS 都有（2.5.0 的 mac 托盘没有收纳箱；3.0 起 mac 也有桌面收纳箱）。左键单击 300ms 去抖后唤起所有清单窗口
 //! （含隐藏的）与显示中的日历窗口（`window_mode::bring_all_to_front`）；右键弹菜单；开发隔离时 tooltip 为
 //! `Mini Todo（开发版）`。「添加待办项」建到默认清单；「新增待办清单」/「显示日历」见 `services::block_windows`
-//! （「显示日历」与设置 → 常规「展示日历」是同一个状态：日历窗口的隐藏属性）。「重置位置」作用于所有清单窗口与日历窗口
+//! （与设置 → 常规「显示日历」是同一个开关：日历窗口的隐藏属性）。「重置位置」作用于所有清单窗口与日历窗口
 //! （`window_mode::reset_all`：错开排列、解除锁定、取消隐藏）。以前的「固定模式」勾选项已删除（任务 `11-09-multi-list-windows`
 //! 第 5 步）：锁定按窗口，用各窗口标题栏的锁按钮。
 //! 图标：Windows 取 exe 资源 ID 1；macOS 用单色模板图标（`tray/mac_icon.rs`，随菜单栏深浅色自动着色）。
@@ -121,7 +121,7 @@ pub fn handle_menu(cx: &mut App, id: &str) {
         }
         menu_id::QUIT => {
             log::info!("[tray] 退出");
-            cx.quit();
+            crate::db::quit_after_pending(cx);
         }
         other => log::warn!("[tray] 未知菜单项: {other}"),
     }

@@ -204,26 +204,40 @@ pub fn init() {
 mod tests {
     use super::*;
 
+    /// 测试结束（含断言失败）时删掉临时目录
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 只比较本模块会产生的文件（`mini-todo*.log`，区分大小写）：Windows 上删除旧日志的瞬间，目录里偶尔会冒出别的程序
+    /// 建的临时文件（实测是大写的 `MINI-TODO_<时间戳>.LOG.tmp`，很快自己消失；本机装有卡巴斯基，刚编译出的测试程序更常见），
+    /// 以前按"目录里只有一个文件"断言，所以偶发失败。轮转本身（[`prune_rotated`]）也只认自己的文件名，不受影响
     #[test]
     fn rotation_keeps_one_old_file() {
-        let dir = std::env::temp_dir().join(format!("mini-todo-log-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("mini-todo-log-test-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
         for stamp in [
             "2026-10-01_00-00-00",
             "2026-10-02_00-00-00",
             "2026-10-03_00-00-00",
         ] {
-            std::fs::write(dir.join(LOG_FILE_NAME), stamp).unwrap();
-            rotate(&dir, stamp);
+            std::fs::write(dir.0.join(LOG_FILE_NAME), stamp).unwrap();
+            rotate(&dir.0, stamp);
         }
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
+        let mut names: Vec<String> = std::fs::read_dir(&dir.0)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(LOG_STEM) && n.ends_with(".log"))
             .collect();
         names.sort();
         assert_eq!(names, vec!["mini-todo_2026-10-03_00-00-00.log".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

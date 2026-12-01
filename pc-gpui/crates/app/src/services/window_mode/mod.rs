@@ -45,7 +45,7 @@ use mini_todo_core::window_logic::{self, MonitorBounds, WindowPersistState};
 
 pub use self::machine::TargetMode;
 use self::machine::{AutoHideMove, ModeState, Op, Ops, TickFacts, TickPlan};
-use crate::db::Db;
+use crate::db::{Db, spawn_db};
 use crate::platform::{self, Hwnd, MonitorInfo, PhysRect};
 use crate::services::snap;
 use crate::state::AppState;
@@ -730,10 +730,7 @@ pub fn reset_all(cx: &mut App) {
         .clone();
     let records: Vec<(BlockKey, PhysRect, bool)> =
         plan.iter().map(|&(key, rect)| (key, rect, false)).collect();
-    let db = Db::get(cx);
-    let write = cx
-        .background_executor()
-        .spawn(async move { store::save_all(&db, &screen_id, &records) });
+    let write = spawn_db(cx, move |db| store::save_all(db, &screen_id, &records));
     cx.spawn(async move |cx| {
         if let Err(e) = write.await {
             // 已开的窗口照样摆好并各自保存；没开过窗的按原来的记录开窗、随后也被摆好
@@ -905,10 +902,10 @@ fn persist_window_state(cx: &mut App, key: BlockKey, persist: WindowPersistState
         persist.size.width as i32,
         persist.size.height as i32,
     );
-    let db = Db::get(cx);
-    let task = cx
-        .background_executor()
-        .spawn(async move { store::save(&db, key, &screen_id, placement, fixed) });
+    // 经 spawn_db：退出（Linux 关掉最后一个窗口、托盘「退出」）会等它写完
+    let task = spawn_db(cx, move |db| {
+        store::save(db, key, &screen_id, placement, fixed)
+    });
     cx.spawn(async move |_| {
         if let Err(e) = task.await {
             log::warn!("[window] 保存{key}的状态失败: {e}");

@@ -607,7 +607,7 @@ pub enum DebugOpen {
     Confirm(String, String),
     /// 控件样例窗口（`gallery`）
     Gallery,
-    /// 显示日历窗口（`calendar`：与设置里打开「展示日历」、托盘勾选「显示日历」相同）
+    /// 显示日历窗口（`calendar`：与在设置 / 托盘里打开「显示日历」相同）
     Calendar,
     /// 新建一个收纳箱（`fence:new`，与托盘「新增收纳箱」相同）
     NewFence,

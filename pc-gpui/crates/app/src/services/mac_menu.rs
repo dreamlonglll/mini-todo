@@ -52,7 +52,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Quit, cx| {
         log::info!("[app] 菜单退出");
-        cx.quit();
+        crate::db::quit_after_pending(cx);
     });
     cx.on_action(|_: &Minimize, cx| with_active_window(cx, minimize_window));
     cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, close_window));

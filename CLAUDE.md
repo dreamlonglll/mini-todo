@@ -48,7 +48,7 @@ mini-todo/
 │   └── video/                              # 功能介绍视频 mini-todo-intro.mp4（同上；README 内嵌的是它上传到 GitHub 后的附件链接）
 ├── pc-gpui/                                # PC 端（Cargo workspace；详见各 crate README）
 │   ├── Cargo.toml                          # [workspace] members = crates/core、crates/app；[workspace.package] version 是
-│   │                                       # 版本号唯一来源（当前 3.1.2）；release thin LTO + strip
+│   │                                       # 版本号唯一来源（当前 3.2.0）；release thin LTO + strip
 │   ├── Cargo.lock                          # 提交；CI 一律 --locked
 │   ├── crates/
 │   │   ├── core/                           # mini-todo-core：业务核心（不依赖 GPUI / Tauri / tokio，全部阻塞函数）
@@ -195,7 +195,7 @@ mini-todo/
 - 列表 / 四象限按清单窗口各自切换（标题栏按钮，存在该窗口的 `window_prefs.view_mode`），只显示本清单（有效清单）的待办
 - **列表视图**：按排序/优先级展示
 - **四象限视图**：拖拽分类
-- **日历窗口**（单例，设置 → 常规「展示日历」/ 托盘「显示日历」勾选，两者同一个设备本地状态 = 日历窗口的 `hidden`）：按日期展示所有清单的待办
+- **日历窗口**（单例，设置 → 常规 / 托盘的「显示日历」，两者同一个设备本地状态 = 日历窗口的 `hidden`）：按日期展示所有清单的待办
   （含农历、节气、传统节日、法定节假日与调休；跨天条用待办自己的颜色，点击打开只读详情）。**双击某天**（待办条以外的地方，含灰色的上 / 下月格子；
   锁定与否都行）新建待办：只预填开始时间 = 那天 00:00（截止、提醒留空；日历按开始时间放格子，保存后就在那天），清单 = 筛选恰好只选了一个且它还在时
   建到它、否则默认清单（`calendar_window::logic::new_todo_list_id`）。标题栏：月份导航、今天、清单筛选、日 / 夜、锁（设置与同步按钮只在默认清单窗口右上角显示）。
@@ -372,6 +372,19 @@ mini-todo/
 - 开机自启从 App Translocation 临时位置（下载后没拖进「应用程序」就直接打开）运行时拒绝写入，提示先拖进「应用程序」
 
 ## 开发规范
+
+### 工作约定
+
+- **不主动跑 e2e**：定位到问题后只做编译与单测层面的检查，并如实说明修复没经过 e2e 验证；包括用真实鼠标键盘输入的复现脚本，
+  要不要跑由用户决定（本机 e2e 会占用用户正在用的电脑）。用户放行时的不占桌面跑法（隐藏桌面、WSL Xvfb）记在 ai-memory 的
+  `procedures/e2e-environments`
+- **维护者没有 Mac**：mac 相关改动没法请用户实机验收，方案必须能在 GitHub macOS runner 上编译、启动、截图并自动化断言
+  （推 `claude/**` 分支跑 `pc-gpui-e2e-macos.yml`）；发布说明标明 mac 版未经真机验收。Windows 可以在用户本机验证
+- **平台专属能力做成设置开关**：只在某个平台生效的能力默认做成设置项，不做新模式 / 新入口；只在对应平台显示，说明文字写明
+  支持的最低系统版本（参照「固定模式时，嵌入桌面中」，`windows/settings/general.rs`）
+- **子代理上下文接近上限时自己交接**：上限按用户全局 CLAUDE.md。在给子代理的指令里写明：差不多到上限、或剩余工作明显装不下时，
+  提交能编译、测试通过的部分 → 写 `handoff-*-N.md`（已提交 / 半成品 / 剩余范围逐条状态 / 决定 / 坑 / 门槛）→ 单独提交交接说明 →
+  结束并回复"已交接"；主会话据交接说明另开新代理接手。不开后台脚本监控子代理的用量
 
 ### UI 设计规范
 - **控件**：`crates/app/src/ui/` 下自绘的 Element Plus 风格控件，同一种控件只保留一个实现（缺能力就给现有控件加 builder 方法）
@@ -943,7 +956,7 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
 - `cloud-ci.yml`：fmt / clippy / test + Skill 单测
 - `mobile-ci.yml`：`mobile/**`、core 或 `shared/**` 改动时：桥接 crate fmt / clippy / test、`flutter analyze` / `flutter test`、按发版方式打一个
   三个 ABI 的 release 包（debug 签名，上传为产物；同时在 main 上存 Gradle 依赖缓存给发版用）
-- **版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `Cargo.lock` 同步），当前 `3.1.2`；手机版用同一个版本号。
+- **版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `pc-gpui/Cargo.lock` 与 `mobile/rust/Cargo.lock` 同步，后者在 `mobile/rust` 下 `cargo update -p mini-todo-core`），当前 `3.2.0`；手机版用同一个版本号。
   cloud 版本在 `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`
 - 改版本号时同步改应用内更新日志 `pc-gpui/crates/app/assets/changelog.md`：把 `## 未发布` 改成 `## <版本号>（日期）`（或补写该版本的段落）；
   忘了写时单测 `current_version_has_a_changelog_section` 让 `cargo test` / CI 失败

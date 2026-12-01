@@ -1566,7 +1566,9 @@ mod tests {
     }
 
     /// `save_image`：扩展名白名单（大小写不敏感、可带点）、空图片与超限都拒绝且不落盘；
-    /// 成功时文件名由后端生成、内容原样写入
+    /// 成功时文件名由后端生成、内容原样写入。
+    /// 目录列表忽略 `.tmp` 结尾的文件（`save_image` 自己从不建这种文件）：Windows 上改名 / 删除的瞬间，目录里偶尔会冒出
+    /// 别的程序建的临时文件（同机的日志轮转测试实测到大写的 `….LOG.tmp`，很快自己消失），按"目录里只有这些"断言会偶发失败
     #[test]
     fn save_image_validates_extension_and_size_before_writing() {
         let dir = temp_dir("save-image");
@@ -1575,6 +1577,7 @@ mod tests {
                 .map(|it| {
                     it.flatten()
                         .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| !n.to_ascii_lowercase().ends_with(".tmp"))
                         .collect()
                 })
                 .unwrap_or_default();
