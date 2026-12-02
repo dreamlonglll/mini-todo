@@ -868,6 +868,7 @@ Flutter 3.50.1 + flutter_rust_bridge 2.13.0。设计、范围、进度与实测�
   与界面协调，同一时刻只有一方排提醒）。App 被从最近任务划掉后，部分系统（MuMu、国产 ROM）不让后台任务拉起进程
 - **版本号与 PC 相同**（唯一来源 `pc-gpui/Cargo.toml`）：`mobile/scripts/build_release.py` 传 `--build-name` / `--build-number`
   （主×10000 + 次×100 + 修订，按 ABI 分包时 Flutter 再加 ABI 号 × 1000）；`pubspec.yaml` 的 `0.0.0+1` 只用于开发构建
+- **应用内更新**（`mobile/lib/services/app_updater.dart`、`MainActivity.kt`）：启动静默检查（开发版跳过）+ 设置页「关于」手动检查 GitHub `releases/latest`、按 `Build.SUPPORTED_ABIS` 匹配 `mini-todo_<版本>_android-<abi>.apk`、流式下载并校验 `SHA256SUMS.txt`、经仅暴露 `cacheDir/updates/` 的 `FileProvider` 调起系统安装器（声明 `REQUEST_INSTALL_PACKAGES`，Android 8+ 未授权时引导前往系统设置页，返回前台后自动复用缓存包继续安装；异常或无适配包时可跳转 Release 页兜底）
 - **签名**：正式密钥库在维护者本机（别名 `mini-todo`，证书 SHA-256 见 `mobile/README.md`），`mobile/android/key.properties` 与密钥库**绝不提交**；
   丢了密钥库已安装的用户就无法升级。CI 里构建作业不碰密钥，签名作业用环境 `android-release`（只放行 `main` 与 `v*` tag）里的 Secrets `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` 重新签名
 - 依赖钉版本：`flutter_local_notifications` 22.3.3（23 要 compileSdk 37）、`workmanager` 0.10.10；Flutter 3.50 的 Material 在

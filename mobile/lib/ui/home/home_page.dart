@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../../services/app_updater.dart';
 import '../../state/app_state.dart';
 import '../calendar/calendar_page.dart';
 import '../editor/editor_page.dart';
@@ -190,12 +191,41 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               MaterialPageRoute<void>(builder: (_) => const CalendarPage()),
             ),
           ),
-          IconButton(
-            tooltip: '设置',
-            icon: const EpIcon(Ep.setting),
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
-            ),
+          Builder(
+            builder: (context) {
+              final hasUpdate = context.select<AppUpdateController?, bool>(
+                (u) => u?.hasInstallableUpdate ?? false,
+              );
+              return IconButton(
+                tooltip: hasUpdate ? '设置（有新版本）' : '设置',
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    const EpIcon(Ep.setting),
+                    if (hasUpdate)
+                      Positioned(
+                        right: -2,
+                        top: -2,
+                        child: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: kDanger,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: colors.background,
+                              width: 1.4,
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(builder: (_) => const SettingsPage()),
+                ),
+              );
+            },
           ),
         ],
       ),

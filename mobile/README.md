@@ -13,6 +13,7 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 | `lib/services/auto_sync.dart` | 自动同步（前台）：启动、回到前台、本地修改去抖 3 秒、前台定时、离开前台时推送没同步的修改；失败段只提示一次 |
 | `lib/services/background_sync.dart` | 后台周期同步（WorkManager，`max(15, 间隔)` 分钟、需联网）：任务入口 `backgroundSyncDispatcher`；界面在后台时转交界面，界面不在时自己打开数据库、同步、重排提醒 |
 | `lib/services/isolate_bridge.dart` | 界面 isolate 与后台任务 isolate 的协调（`IsolateNameServer`）：同一时刻只有一方排提醒 |
+| `lib/services/app_updater.dart` | 应用内更新：启动静默检查 / 设置页手动检查 GitHub `/releases/latest`、按设备 ABI 匹配 APK、流式下载并核对 `SHA256SUMS.txt`、调起系统安装器（平台桥接 `update_installer.dart`、纯逻辑 `logic/update_logic.dart`、界面 `ui/settings/update_settings.dart`） |
 | `lib/src/rust/` | flutter_rust_bridge 生成的绑定（不要手改） |
 | `lib/main_smoke.dart` | 冒烟入口：打开数据库、读数据、拉节假日（验证 Android 上的 rustls / 网络权限） |
 | `rust/` | 桥接 crate `mini_todo_mobile`（独立 Cargo 工程，path 依赖 core；`Cargo.lock` 与 pc-gpui 保持同版本，不要随手 `cargo update`） |
@@ -50,7 +51,7 @@ pc-gpui 的锁文件保持同版本：core 的依赖变了要同步更新它（C
 手机版与 PC 同一个版本号、同一个 tag（`v<版本>`），唯一来源是 `pc-gpui/Cargo.toml` 的 `[workspace.package] version`。
 `build_release.py` 传 `--build-name <版本> --build-number <主×10000 + 次×100 + 修订>`（次、修订都 < 100；预发布与正式版同号），
 按 ABI 分包时 Flutter 再加 ABI 号 × 1000（armeabi-v7a 31102、arm64-v8a 32102、x86_64 34102 这样）。`pubspec.yaml` 的
-`version: 0.0.0+1` 只用于开发构建；「设置 → 关于」显示的是构建时的版本（`appBuildName`）。
+`version: 0.0.0+1` 只用于开发构建；「设置 → 关于」显示的是构建时的版本（`appBuildName`），并支持检查更新、下载匹配本机 ABI 的 APK（校验 `SHA256SUMS.txt` 后经 `FileProvider` 调起系统安装器升级，使用 `REQUEST_INSTALL_PACKAGES` 权限；开发构建跳过启动自动检查，手动点「检查更新」仍可测试）。
 
 Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认 `ndkVersion`，SDK 路径不要带空格）、Rust 的
 `x86_64/aarch64/armv7-linux-android(eabi)` 目标、`flutter_rust_bridge_codegen 2.13.0`（与 pubspec 里的版本一致）。

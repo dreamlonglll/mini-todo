@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'app.dart';
 import 'data/rust_repository.dart';
 import 'logic/todo_logic.dart';
+import 'services/app_updater.dart';
 import 'services/background_sync.dart';
 import 'services/notification_platform.dart';
 import 'services/platform_services.dart';
@@ -36,6 +37,7 @@ Future<void> main() async {
         store: PrefsReminderStore(),
       ),
       background: WorkmanagerBackgroundSync(),
+      updater: AppUpdateController(),
     ),
   );
 }

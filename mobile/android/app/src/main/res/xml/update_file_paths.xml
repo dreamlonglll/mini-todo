@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 应用内升级用的 FileProvider 路径白名单：只暴露 cacheDir/updates/ 下的已校验 APK，不暴露应用数据目录 -->
+<paths>
+    <cache-path
+        name="updates"
+        path="updates/" />
+</paths>

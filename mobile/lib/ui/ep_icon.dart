@@ -21,6 +21,7 @@ abstract final class Ep {
   static const connection = 'connection';
   static const delete = 'delete';
   static const document = 'document';
+  static const download = 'download';
   static const edit = 'edit';
   static const editPen = 'edit-pen';
   static const expand = 'expand';

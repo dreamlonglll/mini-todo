@@ -54,6 +54,8 @@ dependencies:
   shared_preferences: ^2.5.6
   # 后台周期同步（Android WorkManager）。精确钉版本：后台任务的引擎 / 握手细节随版本变过，升级时要在真机上重测
   workmanager: 0.10.10
+  # 应用内更新：流式下载 APK 时校验 SHA-256（已在 pubspec.lock 中）
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:

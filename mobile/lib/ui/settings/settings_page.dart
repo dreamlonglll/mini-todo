@@ -22,6 +22,7 @@ import '../home/sync_action.dart';
 import '../motion.dart';
 import '../theme.dart';
 import 'reminder_settings.dart';
+import 'update_settings.dart';
 
 /// 版本号：构建时的 `--build-name`（发版由 mobile/scripts/build_release.py 按 pc-gpui 的版本号传入，与 PC 同一个版本号），
 /// 没传时是 pubspec.yaml 的 version（开发构建）
@@ -290,14 +291,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     vertical: 4,
                   ),
                   children: [
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('版本'),
-                      trailing: Text(
-                        appVersion,
-                        style: TextStyle(color: colors.textSecondary),
-                      ),
-                    ),
+                    UpdateAboutRows(fallbackVersion: appVersion),
                     if ((_settings?.deviceId ?? '').isNotEmpty) ...[
                       Divider(height: 1, color: colors.dividerSubtle),
                       ListTile(

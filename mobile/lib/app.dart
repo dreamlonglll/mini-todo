@@ -11,6 +11,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'data/repository.dart';
+import 'services/app_updater.dart';
 import 'services/auto_sync.dart';
 import 'services/isolate_bridge.dart';
 import 'services/platform_services.dart';
@@ -27,6 +28,7 @@ class MiniTodoApp extends StatefulWidget {
     required this.services,
     this.reminders,
     this.background,
+    this.updater,
     this.polling = true,
   });
 
@@ -38,6 +40,9 @@ class MiniTodoApp extends StatefulWidget {
 
   /// 后台周期同步（WorkManager；测试里不给：只有前台的自动同步，也不与后台任务协调）
   final BackgroundSyncScheduler? background;
+
+  /// 应用内更新检查与 APK 下载安装（测试里按需注入；不给时启动不联网）
+  final AppUpdateController? updater;
 
   /// 是否轮询变更（测试里关掉）
   final bool polling;
@@ -87,12 +92,15 @@ class _MiniTodoAppState extends State<MiniTodoApp> {
       _state.addListener(_onStateChanged);
     }
     unawaited(_autoSync.start());
+    final updater = widget.updater;
+    if (updater != null) unawaited(updater.checkOnStartup());
     _lifecycle = AppLifecycleListener(
       onShow: () {
         _foreground = true;
         _autoSync.setForeground(true);
       },
       onResume: () {
+        if (updater != null) unawaited(updater.onAppResumed());
         if (reminders == null) return;
         if (_remindersReady) unawaited(reminders.refresh());
         reminders.setForeground(true);
@@ -151,6 +159,7 @@ class _MiniTodoAppState extends State<MiniTodoApp> {
       Provider<PlatformServices>.value(value: widget.services),
       Provider<ReminderScheduler?>.value(value: widget.reminders),
       Provider<AutoSyncController?>.value(value: _autoSync),
+      ChangeNotifierProvider<AppUpdateController?>.value(value: widget.updater),
     ],
     child: MaterialApp(
       navigatorKey: _navigator,
