@@ -688,7 +688,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 6),
                 _hint(
-                  '开启后同步文档在本地加密再上传（ChaCha20-Poly1305）；所有 PC 与云端服务必须使用相同口令，遗忘口令将无法解密云端数据',
+                  '开启后同步文档在本地加密再上传（ChaCha20-Poly1305，不含图片附件）；所有设备与云端服务必须使用相同口令，遗忘口令将无法解密云端数据',
                   colors,
                 ),
                 const SizedBox(height: 8),

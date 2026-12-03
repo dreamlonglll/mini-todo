@@ -5,17 +5,12 @@
 //! debug 构建可用 `MINI_TODO_DEBUG_LATEST_VERSION=v2.6.0` 跳过网络、直接当作最新版本（截图 / 冒烟用；release 忽略）。
 
 use std::cmp::Ordering;
-use std::sync::OnceLock;
-use std::time::Duration;
 
 use gpui_kit::{App, Task};
 use serde::Deserialize;
 
 use crate::state::{APP_VERSION, AppState, GITHUB_OWNER, GITHUB_REPO};
 use crate::util::version::compare_versions;
-
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Deserialize)]
 struct Release {
@@ -54,21 +49,6 @@ fn debug_override() -> Option<String> {
     }
 }
 
-fn shared_http_client() -> Result<&'static reqwest::blocking::Client, String> {
-    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .connect_timeout(CONNECT_TIMEOUT)
-                .user_agent(format!("mini-todo/{APP_VERSION}"))
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(Clone::clone)
-}
-
 fn fetch_latest() -> Result<Release, String> {
     if let Some(tag) = debug_override() {
         return Ok(Release {
@@ -76,16 +56,17 @@ fn fetch_latest() -> Result<Release, String> {
             html_url: None,
         });
     }
-    let client = shared_http_client()?;
-    let response = client
-        .get(latest_release_url())
-        .header("Accept", "application/vnd.github.v3+json")
-        .send()
-        .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub 返回 {}", response.status()));
-    }
-    response.json::<Release>().map_err(|e| e.to_string())
+    mini_todo_core::services::http::get_json(
+        &latest_release_url(),
+        Some("application/vnd.github.v3+json"),
+    )
+    .map_err(|e| {
+        if let Some(status) = e.strip_prefix("HTTP ") {
+            format!("GitHub 返回 {status}")
+        } else {
+            e
+        }
+    })
 }
 
 /// 后台检查一次；有新版本时写进 `AppState`（返回值同时给设置页「检查更新」用）

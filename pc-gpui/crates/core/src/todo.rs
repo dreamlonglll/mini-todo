@@ -750,12 +750,16 @@ pub fn cleanup_unused_images_in(
 // ============================================================================
 
 /// 可导入的文本扩展名
+#[cfg(feature = "export")]
 const IMPORT_EXTENSIONS: [&str; 2] = ["md", "txt"];
 /// 文件夹递归深度上限（所选文件夹本身为第 0 层）
+#[cfg(feature = "export")]
 const MAX_IMPORT_DEPTH: usize = 5;
 /// 一次最多导入的文件数：误选了用户主目录这类大目录时及早报错，而不是建出成千上万条子任务
+#[cfg(feature = "export")]
 const MAX_IMPORT_FILES: usize = 1000;
 /// 单个文件上限：子任务内容要进编辑器渲染，超大文本会卡死界面
+#[cfg(feature = "export")]
 const MAX_IMPORT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// 从 .md / .txt 文件（或文件夹，递归）导入子任务。
@@ -763,6 +767,7 @@ const MAX_IMPORT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// 读文件在数据库锁之外进行；任一文件读不出来（权限、编码不是 UTF-8 / 带 BOM 的 UTF-16 / GBK、
 /// 过大）就整体报错并列出文件名，一条都不导入——以前会静默建出内容为空的子任务。
 /// 全部读取成功后在一个事务里插入（`import_subtasks_from_paths`）。父待办不存在时报"待办不存在"。
+#[cfg(feature = "export")]
 pub fn import_subtasks_from_paths(
     db: &Database,
     parent_id: i64,
@@ -780,6 +785,7 @@ pub fn import_subtasks_from_paths(
     })
 }
 
+#[cfg(feature = "export")]
 fn has_import_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -788,6 +794,7 @@ fn has_import_extension(path: &Path) -> bool {
 
 /// 展开用户选择的路径：文件直接收（符号链接跟随——是用户亲手选的），
 /// 文件夹递归收集，递归时跳过符号链接（防环）且不超过 [`MAX_IMPORT_DEPTH`] 层。
+#[cfg(feature = "export")]
 fn collect_import_files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for p in paths {
@@ -809,6 +816,7 @@ fn collect_import_files(paths: &[String]) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+#[cfg(feature = "export")]
 fn too_many_files() -> String {
     format!(
         "文件过多（超过 {} 个），请选择更小的文件夹",
@@ -816,6 +824,7 @@ fn too_many_files() -> String {
     )
 }
 
+#[cfg(feature = "export")]
 fn collect_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -848,6 +857,7 @@ fn collect_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), S
 }
 
 /// 按 UTF-8 → 带 BOM 的 UTF-8 / UTF-16LE / UTF-16BE → GBK 的顺序解码，都不合法返回 `None`
+#[cfg(feature = "export")]
 fn decode_text(bytes: &[u8]) -> Option<String> {
     if let Some((encoding, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         return encoding
@@ -863,6 +873,7 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
 }
 
 /// 读取全部文件为 (标题, 内容)；有读不出来的文件时返回列出文件名的错误
+#[cfg(feature = "export")]
 fn read_import_files(files: &[PathBuf]) -> Result<Vec<(String, String)>, String> {
     let mut items = Vec::with_capacity(files.len());
     let mut failures: Vec<String> = Vec::new();
@@ -916,6 +927,7 @@ fn read_import_files(files: &[PathBuf]) -> Result<Vec<(String, String)>, String>
 
 /// 在调用方的事务里把 `items` 依次插到 `parent_id` 的子任务最后；id 取自 `next_id`（正式路径是
 /// [`ids::batch_id_generator`]），撞上已有记录换 id 重试
+#[cfg(feature = "export")]
 fn insert_imported_subtasks(
     conn: &Connection,
     parent_id: i64,
@@ -1082,6 +1094,7 @@ mod tests {
 
     /// 批量导入在一个事务里连续建很多条：id 互不相同、严格递增、都在时间型号段里；
     /// 时钟停住、后缀总是相同（最坏的同一毫秒）时这一批也不互撞，撞上的已有子任务原样保留
+    #[cfg(feature = "export")]
     #[test]
     fn imported_subtasks_get_distinct_ids_within_one_transaction() {
         let db = db();
@@ -1633,6 +1646,7 @@ mod tests {
 
     // ---- 导入子任务 ----
 
+    #[cfg(feature = "export")]
     #[test]
     fn decode_text_falls_back_through_encodings() {
         assert_eq!(
@@ -1658,6 +1672,7 @@ mod tests {
         assert_eq!(decode_text(b"").as_deref(), Some(""));
     }
 
+    #[cfg(feature = "export")]
     #[test]
     fn import_reads_nested_files_in_one_transaction() {
         let db = db();
@@ -1700,6 +1715,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "export")]
     #[test]
     fn unreadable_files_abort_the_whole_import_with_their_names() {
         let db = db();
@@ -1727,7 +1743,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&empty);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "export"))]
     #[test]
     fn symlinked_folders_are_not_followed_during_recursion() {
         let dir = temp_dir("import-link");

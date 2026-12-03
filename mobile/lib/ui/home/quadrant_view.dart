@@ -26,7 +26,8 @@ class QuadrantView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
+    context.select<AppState, int>((s) => s.dataRev);
+    final state = context.read<AppState>();
     final groups = state.quadrantsIn(listId);
     Widget cell(int index) => Expanded(
       child: _QuadrantCell(

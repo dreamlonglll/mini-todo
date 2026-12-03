@@ -104,6 +104,14 @@ pub fn decrypt(ciphertext: &[u8], passphrase: &str) -> Result<Vec<u8>, String> {
     Ok(plain.to_vec())
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` 是有效可写指针，volatile 写入防止编译器死存储消除
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn derive_key(
     passphrase: &[u8],
     salt: &[u8],
@@ -111,8 +119,9 @@ fn derive_key(
 ) -> Result<LessSafeKey, String> {
     let mut raw = [0u8; KEY_LEN];
     pbkdf2::derive(PBKDF2_HMAC_SHA256, iterations, salt, passphrase, &mut raw);
-    let unbound =
-        UnboundKey::new(&CHACHA20_POLY1305, &raw).map_err(|_| "初始化加密密钥失败".to_string())?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &raw);
+    zeroize_bytes(&mut raw);
+    let unbound = unbound.map_err(|_| "初始化加密密钥失败".to_string())?;
     Ok(LessSafeKey::new(unbound))
 }
 

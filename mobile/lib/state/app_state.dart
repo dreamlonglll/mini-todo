@@ -1,11 +1,12 @@
 // 整个 App 共享的状态（PC `crates/app/src/state.rs` 的手机版）：清单与待办的本地副本、当前清单、每个清单的视图、
 // 同步状态、日历筛选。写操作经这里转给 [TodoRepository]：能乐观更新的先改本地副本，失败回滚并把错误原样抛给调用方
-// （调用方按场景加前缀提示）；成功后用返回值替换本地项，再补一次 [reload] 拿到 core 算好的归属。
+// （调用方按场景加前缀提示）；成功后用返回值替换本地项，再校验 `changeSeq`（仅在发现外部并发改动时才整库重读）。
 //
 // 刷新：与 PC 一样轮询 `changeSeq`（5 秒），变了才 [reload]；App 回到前台也检查一次。[reload] 是单飞的：在途时新的调用
 // 只记"补拉"；拉取期间发生本地写操作则丢弃结果并补拉（避免旧快照盖掉刚做的修改）。
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -36,6 +37,7 @@ class AppState extends ChangeNotifier {
   List<int>? _calendarFilter;
 
   int _mutationSeq = 0;
+  int _pendingSeqBudget = 0;
   bool _fetchInFlight = false;
   bool _fetchQueued = false;
   Completer<bool>? _fetch;
@@ -44,9 +46,54 @@ class AppState extends ChangeNotifier {
   bool _disposed = false;
   final StreamController<String> _errors = StreamController.broadcast();
 
+  // 派生视图缓存：避免每次 build 重复扫描 / 排序全部待办
+  int _dataRev = 0;
+  int _calendarRev = 0;
+  Map<int, TodoList>? _listByIdCache;
+  Map<int, TodoEntry>? _entryByIdCache;
+  final Map<int, List<Todo>> _pendingCache = {};
+  final Map<int, List<Todo>> _completedCache = {};
+  final Map<int, List<List<Todo>>> _quadrantsCache = {};
+  List<int>? _effectiveCalendarFilterCache;
+  bool _hasEffectiveCalendarFilterCache = false;
+  List<Todo>? _calendarTodosCache;
+
+  void _invalidateData() {
+    _dataRev++;
+    _listByIdCache = null;
+    _entryByIdCache = null;
+    _pendingCache.clear();
+    _completedCache.clear();
+    _quadrantsCache.clear();
+    _invalidateCalendar();
+  }
+
+  void _invalidateCalendar() {
+    _calendarRev++;
+    _effectiveCalendarFilterCache = null;
+    _hasEffectiveCalendarFilterCache = false;
+    _calendarTodosCache = null;
+  }
+
+  void _setEntries(List<TodoEntry> entries) {
+    _entries = List.unmodifiable(entries);
+    _invalidateData();
+  }
+
+  void _setCalendarFilterValue(List<int>? filter) {
+    _calendarFilter = filter;
+    _invalidateCalendar();
+  }
+
   // ------------------------------------------------------------------
   // 读
   // ------------------------------------------------------------------
+
+  /// 待办 / 清单数据修订号（用于精细 `context.select`，不受同步转圈等无关字段影响）
+  int get dataRev => _dataRev;
+
+  /// 日历相关数据修订号（待办、清单或日历筛选变化时递增）
+  int get calendarRev => _calendarRev;
 
   /// 第一次加载完成（成功或失败）
   bool get loaded => _loaded;
@@ -72,10 +119,8 @@ class AppState extends ChangeNotifier {
   int get currentListId => _currentListId;
 
   TodoList? listById(int id) {
-    for (final l in _lists) {
-      if (l.id == id) return l;
-    }
-    return null;
+    final map = _listByIdCache ??= {for (final l in _lists) l.id: l};
+    return map[id];
   }
 
   bool listExists(int id) => listById(id) != null;
@@ -85,10 +130,8 @@ class AppState extends ChangeNotifier {
       listById(id)?.name ?? (id == defaultListId ? kDefaultListName : '');
 
   TodoEntry? entryOf(int todoId) {
-    for (final e in _entries) {
-      if (e.todo.id == todoId) return e;
-    }
-    return null;
+    final map = _entryByIdCache ??= {for (final e in _entries) e.todo.id: e};
+    return map[todoId];
   }
 
   Todo? todo(int id) => entryOf(id)?.todo;
@@ -97,30 +140,41 @@ class AppState extends ChangeNotifier {
   int effectiveListIdOf(int todoId) =>
       entryOf(todoId)?.effectiveListId ?? defaultListId;
 
-  /// 清单里的未完成待办，按 `sortOrder`（同序保持 core 的顺序）
-  List<Todo> pendingIn(int listId) => stableSortBy([
-    for (final e in _entries)
-      if (e.effectiveListId == listId && !e.todo.completed) e.todo,
-  ], (t) => t.sortOrder);
+  /// 清单里的未完成待办，按 `sortOrder`（同序保持 core 的顺序）；按修订号缓存
+  List<Todo> pendingIn(int listId) => _pendingCache.putIfAbsent(
+    listId,
+    () => List.unmodifiable(
+      stableSortBy([
+        for (final e in _entries)
+          if (e.effectiveListId == listId && !e.todo.completed) e.todo,
+      ], (t) => t.sortOrder),
+    ),
+  );
 
-  /// 清单里的已完成待办（core 的顺序）
-  List<Todo> completedIn(int listId) => [
-    for (final e in _entries)
-      if (e.effectiveListId == listId && e.todo.completed) e.todo,
-  ];
+  /// 清单里的已完成待办（core 的顺序）；按修订号缓存
+  List<Todo> completedIn(int listId) => _completedCache.putIfAbsent(
+    listId,
+    () => List.unmodifiable([
+      for (final e in _entries)
+        if (e.effectiveListId == listId && e.todo.completed) e.todo,
+    ]),
+  );
 
-  /// 清单的四象限分组（仅未完成；下标 0..3 对应象限 1..4，非法象限归 1）
-  List<List<Todo>> quadrantsIn(int listId) {
-    final groups = List.generate(4, (_) => <Todo>[]);
-    for (final t in pendingIn(listId)) {
-      groups[quadrantIndex(t.quadrant)].add(t);
-    }
-    return groups;
-  }
+  /// 清单的四象限分组（仅未完成；下标 0..3 对应象限 1..4，非法象限归 1）；按修订号缓存
+  List<List<Todo>> quadrantsIn(int listId) => _quadrantsCache.putIfAbsent(
+    listId,
+    () {
+      final groups = List.generate(4, (_) => <Todo>[]);
+      for (final t in pendingIn(listId)) {
+        groups[quadrantIndex(t.quadrant)].add(t);
+      }
+      return List.unmodifiable([
+        for (final g in groups) List<Todo>.unmodifiable(g),
+      ]);
+    },
+  );
 
-  int pendingCountIn(int listId) => _entries
-      .where((e) => e.effectiveListId == listId && !e.todo.completed)
-      .length;
+  int pendingCountIn(int listId) => pendingIn(listId).length;
 
   /// 清单的视图（`list` / `quadrant`；没读到时按列表）
   String viewModeOf(int listId) => _viewModes[listId] ?? kViewList;
@@ -132,17 +186,31 @@ class AppState extends ChangeNotifier {
   String? get lastSyncError => _lastSyncError;
 
   /// 日历的清单筛选（`null` = 全部）：只算现有清单，空了按全部
-  List<int>? get calendarFilter =>
-      effectiveCalendarFilter(_calendarFilter, [for (final l in _lists) l.id]);
+  List<int>? get calendarFilter {
+    if (!_hasEffectiveCalendarFilterCache) {
+      final resolved = effectiveCalendarFilter(_calendarFilter, [
+        for (final l in _lists) l.id,
+      ]);
+      _effectiveCalendarFilterCache = resolved == null
+          ? null
+          : List.unmodifiable(resolved);
+      _hasEffectiveCalendarFilterCache = true;
+    }
+    return _effectiveCalendarFilterCache;
+  }
 
-  /// 日历显示的待办：所有清单（含已完成），按清单筛选
-  List<Todo> calendarTodos() {
+  /// 日历显示的待办：所有清单（含已完成），按清单筛选；按修订号缓存
+  List<Todo> calendarTodos() => _calendarTodosCache ??= List.unmodifiable(() {
     final filter = calendarFilter;
+    if (filter == null) {
+      return [for (final e in _entries) e.todo];
+    }
+    final allowed = filter.toSet();
     return [
       for (final e in _entries)
-        if (filter == null || filter.contains(e.effectiveListId)) e.todo,
+        if (allowed.contains(e.effectiveListId)) e.todo,
     ];
-  }
+  }());
 
   // ------------------------------------------------------------------
   // 加载与刷新
@@ -158,7 +226,7 @@ class AppState extends ChangeNotifier {
     await reload();
     await _ensureViewMode(_currentListId);
     try {
-      _calendarFilter = await repo.calendarFilter();
+      _setCalendarFilterValue(await repo.calendarFilter());
       _notify();
     } catch (e) {
       _emitError(errorText('读取日历筛选失败', e));
@@ -235,6 +303,7 @@ class AppState extends ChangeNotifier {
 
   void _applySnapshot(Snapshot snapshot) {
     _loadedSeq = snapshot.changeSeq;
+    _pendingSeqBudget = 0;
     _entries = List.unmodifiable(snapshot.todos);
     _setLists(snapshot.lists);
   }
@@ -249,6 +318,7 @@ class AppState extends ChangeNotifier {
         return c != 0 ? c : a.id.compareTo(b.id);
       });
     _lists = List.unmodifiable(sorted);
+    _invalidateData();
     if (!listExists(_currentListId)) {
       // 当前清单被删除（本机或同步）：回到默认清单
       _currentListId = defaultId;
@@ -317,16 +387,51 @@ class AppState extends ChangeNotifier {
         ),
       );
     }
-    _entries = List.unmodifiable(list);
+    _setEntries(list);
   }
 
   /// 参与同步的数据写成功之后（待办、子任务、清单；不含视图、日历筛选这类设备本地数据）：自动同步据此去抖推送
   void Function()? onLocalWrite;
 
-  void _afterWrite() {
+  /// 写成功后通知界面并同步 `changeSeq`：单条写操作已在内存更新为权威返回值，仅需轻查一次 `changeSeq`；
+  /// 若发现增量超出本机写预算（例如同时发生了提醒结算或后台写入）或显式要求 `fullReload`，再整库重读。
+  void _afterWrite({int maxSeqDelta = 1, bool fullReload = false}) {
     _notify();
-    unawaited(reload());
     onLocalWrite?.call();
+    if (fullReload || _loadedSeq == null) {
+      unawaited(reload());
+    } else {
+      _pendingSeqBudget += math.max(1, maxSeqDelta);
+      unawaited(_syncChangeSeq());
+    }
+  }
+
+  Future<void> _syncChangeSeq() async {
+    if (_fetchInFlight) return;
+    final startMutation = _mutationSeq;
+    final int seq;
+    try {
+      seq = await repo.changeSeq();
+    } catch (_) {
+      if (!_disposed) unawaited(reload());
+      return;
+    }
+    if (_disposed || _fetchInFlight) return;
+    if (_mutationSeq != startMutation) {
+      // 期间又有新的本地写操作：交由后一次 `_syncChangeSeq` 统一对齐
+      return;
+    }
+    final base = _loadedSeq;
+    final budget = _pendingSeqBudget;
+    _pendingSeqBudget = 0;
+    if (base != null && seq >= base && seq <= base + budget) {
+      if (seq != base) {
+        _loadedSeq = seq;
+        _notify();
+      }
+    } else {
+      await reload();
+    }
   }
 
   /// 新建待办（建到 `form.listId`）
@@ -337,19 +442,22 @@ class AppState extends ChangeNotifier {
       created.todo,
       effectiveListId: listExists(form.listId) ? form.listId : defaultListId,
     );
-    _afterWrite();
+    _afterWrite(maxSeqDelta: form.repeatEnabled ? 2 : 1);
     return created;
   }
 
   /// 保存对已有待办的编辑
   Future<Todo> saveTodo(int id, TodoForm form, TodoOriginal original) async {
+    final existed = entryOf(id) != null;
     _mutationSeq++;
     final saved = await repo.saveTodo(id, form, original);
     _upsert(
       saved,
-      effectiveListId: form.listId != original.listId ? form.listId : null,
+      effectiveListId: form.listId != original.listId
+          ? (listExists(form.listId) ? form.listId : defaultListId)
+          : null,
     );
-    _afterWrite();
+    _afterWrite(maxSeqDelta: 1, fullReload: !existed);
     return saved;
   }
 
@@ -364,7 +472,7 @@ class AppState extends ChangeNotifier {
     try {
       final updated = await repo.setTodoCompleted(id, completed);
       _upsert(updated);
-      _afterWrite();
+      _afterWrite(maxSeqDelta: 1, fullReload: before == null);
       return updated;
     } catch (_) {
       if (before != null) _upsert(before.todo);
@@ -387,7 +495,7 @@ class AppState extends ChangeNotifier {
     try {
       final updated = await repo.setTodoQuadrant(id, quadrant, color);
       _upsert(updated);
-      _afterWrite();
+      _afterWrite(maxSeqDelta: 1, fullReload: before == null);
       return updated;
     } catch (_) {
       if (before != null) _upsert(before.todo);
@@ -399,18 +507,19 @@ class AppState extends ChangeNotifier {
   /// 移到别的清单（本地立即生效：从当前清单消失；失败改回去）
   Future<Todo> moveToList(int id, int listId) async {
     final before = entryOf(id);
+    final effective = listExists(listId) ? listId : defaultListId;
     _mutationSeq++;
     if (before != null) {
       _upsert(
         before.todo.copyWith(listId: Nullable(listId)),
-        effectiveListId: listId,
+        effectiveListId: effective,
       );
       _notify();
     }
     try {
       final moved = await repo.moveTodoToList(id, listId);
-      _upsert(moved, effectiveListId: listId);
-      _afterWrite();
+      _upsert(moved, effectiveListId: effective);
+      _afterWrite(maxSeqDelta: 1, fullReload: before == null);
       return moved;
     } catch (_) {
       if (before != null) {
@@ -427,17 +536,20 @@ class AppState extends ChangeNotifier {
     final before = index >= 0 ? _entries[index] : null;
     _mutationSeq++;
     if (before != null) {
-      _entries = List.unmodifiable(List.of(_entries)..removeAt(index));
+      _setEntries(List.of(_entries)..removeAt(index));
       _notify();
     }
     try {
       await repo.deleteTodo(id);
-      _afterWrite();
+      _afterWrite(
+        maxSeqDelta: 1 + (before?.todo.subtasks.length ?? 0),
+        fullReload: before == null,
+      );
     } catch (_) {
       if (before != null && entryOf(id) == null) {
         final list = List.of(_entries);
         list.insert(index.clamp(0, list.length), before);
-        _entries = List.unmodifiable(list);
+        _setEntries(list);
       }
       _notify();
       rethrow;
@@ -448,7 +560,7 @@ class AppState extends ChangeNotifier {
   Future<void> reorderTodos(List<int> ids) async {
     _mutationSeq++;
     final order = {for (var i = 0; i < ids.length; i++) ids[i]: i};
-    _entries = List.unmodifiable([
+    _setEntries([
       for (final e in _entries)
         order.containsKey(e.todo.id)
             ? TodoEntry(
@@ -460,7 +572,7 @@ class AppState extends ChangeNotifier {
     _notify();
     try {
       await repo.reorderTodos(ids);
-      _afterWrite();
+      _afterWrite(maxSeqDelta: math.max(1, ids.length));
     } catch (_) {
       unawaited(reload());
       rethrow;
@@ -537,7 +649,7 @@ class AppState extends ChangeNotifier {
   Future<void> deleteSubtask(int id) async {
     _mutationSeq++;
     await repo.deleteSubtask(id);
-    _entries = List.unmodifiable([
+    _setEntries([
       for (final e in _entries)
         e.todo.subtasks.any((s) => s.id == id)
             ? TodoEntry(
@@ -551,14 +663,14 @@ class AppState extends ChangeNotifier {
               )
             : e,
     ]);
-    _afterWrite();
+    _afterWrite(maxSeqDelta: 1);
   }
 
   /// 子任务排序（下标即 `sortOrder`）；本地立即生效，失败重新读取
   Future<void> reorderSubtasks(List<int> ids) async {
     _mutationSeq++;
     final order = {for (var i = 0; i < ids.length; i++) ids[i]: i};
-    _entries = List.unmodifiable([
+    _setEntries([
       for (final e in _entries)
         e.todo.subtasks.any((s) => order.containsKey(s.id))
             ? TodoEntry(
@@ -577,7 +689,7 @@ class AppState extends ChangeNotifier {
     _notify();
     try {
       await repo.reorderSubtasks(ids);
-      _afterWrite();
+      _afterWrite(maxSeqDelta: math.max(1, ids.length));
     } catch (_) {
       unawaited(reload());
       rethrow;
@@ -614,13 +726,13 @@ class AppState extends ChangeNotifier {
         if (l.id != id) l,
     ]);
     _viewModes.remove(id);
-    _entries = List.unmodifiable([
+    _setEntries([
       for (final e in _entries)
         e.effectiveListId == id
             ? TodoEntry(todo: e.todo, effectiveListId: defaultListId)
             : e,
     ]);
-    _afterWrite();
+    _afterWrite(fullReload: true);
     return moved;
   }
 
@@ -632,15 +744,15 @@ class AppState extends ChangeNotifier {
   int _calendarFilterSaveSeq = 0;
 
   void toggleCalendarFilter(int listId) {
-    _calendarFilter = nextCalendarFilter(calendarFilter, [
-      for (final l in _lists) l.id,
-    ], listId);
+    _setCalendarFilterValue(
+      nextCalendarFilter(calendarFilter, [for (final l in _lists) l.id], listId),
+    );
     _notify();
     unawaited(_saveCalendarFilter());
   }
 
   void showAllListsInCalendar() {
-    _calendarFilter = null;
+    _setCalendarFilterValue(null);
     _notify();
     unawaited(_saveCalendarFilter());
   }
@@ -651,7 +763,7 @@ class AppState extends ChangeNotifier {
     try {
       final saved = await repo.setCalendarFilter(_calendarFilter);
       if (seq == _calendarFilterSaveSeq) {
-        _calendarFilter = saved;
+        _setCalendarFilterValue(saved);
         _notify();
       }
     } catch (e) {

@@ -40,7 +40,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p mini-todo-core --no-default-features --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
@@ -88,7 +90,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p mini-todo-core --no-default-features --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast
@@ -119,7 +123,9 @@ jobs:
           workspaces: './pc-gpui -> target'
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p mini-todo-core --no-default-features --all-targets --locked -- -D warnings
 
       - name: Tests
         run: cargo test --workspace --locked --no-fail-fast

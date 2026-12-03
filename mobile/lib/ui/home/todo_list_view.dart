@@ -90,7 +90,8 @@ class _TodoListViewState extends State<TodoListView> {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
+    context.select<AppState, int>((s) => s.dataRev);
+    final state = context.read<AppState>();
     final colors = AppColors.of(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
     final pending = state.pendingIn(widget.listId);

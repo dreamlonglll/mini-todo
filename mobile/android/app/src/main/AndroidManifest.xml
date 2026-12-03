@@ -12,10 +12,12 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>
     <!-- 应用内更新：下载 GitHub Release 的正式签名 APK 并校验 SHA-256 后调起系统安装器升级 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 显式关闭系统 Auto Backup / adb backup：避免私有目录中的本地数据库（含 WebDAV 密码与加密口令）被导出 -->
     <application
         android:label="Mini Todo"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"

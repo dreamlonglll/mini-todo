@@ -61,3 +61,10 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 # 临时 data_dir / images_dir，测试自清理
 tempfile = "3"
+
+[profile.release]
+# 与 pc-gpui 保持一致：瘦身服务端发行二进制并保留性能
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

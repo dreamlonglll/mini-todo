@@ -77,19 +77,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
+    final (loaded, loadError, isEmpty, listId, listTitle, quadrant) = context
+        .select<AppState, (bool, String?, bool, int, String, bool)>((s) {
+          final id = s.currentListId;
+          return (
+            s.loaded,
+            s.loadError,
+            s.entries.isEmpty,
+            id,
+            s.listName(id),
+            s.viewModeOf(id) == kViewQuadrant,
+          );
+        });
+    final state = context.read<AppState>();
     final colors = AppColors.of(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
-    final listId = state.currentListId;
-    final listTitle = state.listName(listId);
-    final quadrant = state.viewModeOf(listId) == kViewQuadrant;
     final Widget body;
-    if (!state.loaded) {
+    if (!loaded) {
       body = const Center(
         key: ValueKey('home-loading'),
         child: CircularProgressIndicator(),
       );
-    } else if (state.loadError != null && state.entries.isEmpty) {
+    } else if (loadError != null && isEmpty) {
       body = Center(
         key: const ValueKey('home-error'),
         child: Padding(
@@ -98,7 +107,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                state.loadError!,
+                loadError,
                 textAlign: TextAlign.center,
                 style: TextStyle(color: colors.textSecondary),
               ),

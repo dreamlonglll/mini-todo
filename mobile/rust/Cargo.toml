@@ -6,7 +6,8 @@ publish = false
 description = "Mini Todo 手机版的 Rust 桥接层：把 mini-todo-core 经 flutter_rust_bridge 暴露给 Flutter"
 
 [lib]
-crate-type = ["cdylib", "staticlib"]
+# 当前仅支持 Android（加载动态库 .so）；移除 staticlib 减少构建耗时与中间产物体积（未来支持 iOS 时再加回）
+crate-type = ["cdylib"]
 
 # 独立的 Cargo 工程（同 cloud/），不进 pc-gpui 的 workspace：PC 的 CI 不必编 flutter_rust_bridge
 [workspace]
@@ -14,8 +15,9 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 # 版本必须与 pubspec.yaml 的 flutter_rust_bridge 以及 flutter_rust_bridge_codegen 完全一致
 flutter_rust_bridge = "=2.13.0"
-# 业务逻辑全部在 core（数据库、迁移、同步合并、农历、提醒推算……），这里只做类型转换与调用
-mini-todo-core = { path = "../../pc-gpui/crates/core" }
+# 业务逻辑全部在 core（数据库、迁移、同步合并、农历、提醒推算……），这里只做类型转换与调用；
+# 禁用默认特性以裁掉桌面收纳箱（notify / png）与桌面导入导出（zip / encoding_rs），减小 .so 体积与编译耗时
+mini-todo-core = { path = "../../pc-gpui/crates/core", default-features = false }
 log = "0.4"
 chrono = "0.4"
 
@@ -24,12 +26,13 @@ chrono = "0.4"
 android_logger = "0.15"
 
 [dev-dependencies]
-mini-todo-core = { path = "../../pc-gpui/crates/core", features = ["test-util"] }
+mini-todo-core = { path = "../../pc-gpui/crates/core", default-features = false, features = ["test-util"] }
 # examples/peer.rs（同步互通测试里的宿主机"另一台设备"）构造部分字段的更新请求；与 core 同一个版本，锁文件里已有
 serde_json = "1"
 
 [profile.release]
-opt-level = 3
+# 移动端优先压缩 .so 体积（保留默认 unwind，确保 flutter_rust_bridge 仍能把意外 panic 转为 Dart 异常而非直接闪退）
+opt-level = "z"
 lto = "thin"
 codegen-units = 1
 strip = true

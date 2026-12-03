@@ -43,20 +43,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev pkg-config
 
+      # ⚠️ 与 release-mobile.yml 的 build-android 保持同一组 Android targets 与 rust-cache 配置，以便发版只读复用 main 上预热的缓存
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
+      # 缓存 cargo registry 与 cargokit 的目标目录（含三个 Android ABI 产物，以及下面通过 CARGO_TARGET_DIR 共用的宿主机检查产物）
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: './mobile/rust -> target'
+          shared-key: mobile-android
+          workspaces: './mobile/rust -> ../build/mini_todo_mobile/build'
+
+      - name: Flutter SDK cache
+        id: flutter-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/flutter
+          key: flutter-${{ runner.os }}-${{ env.FLUTTER_VERSION }}
 
       - name: Install Flutter
         run: |
-          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          if [ ! -x "$RUNNER_TEMP/flutter/bin/flutter" ]; then
+            git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          fi
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
       # Gradle 依赖缓存（~/.gradle）：按 gradle/actions 的默认规则只在 main 上写，其它分支与 release-mobile.yml 的 build-android 只读。
@@ -94,6 +106,9 @@ jobs:
 
       - name: Rust bridge (fmt / clippy / test)
         working-directory: mobile/rust
+        env:
+          # 与 cargokit 指向同一 target-dir（step 级 env 不进入 rust-cache 键，保证与 release-mobile.yml 的键一致）
+          CARGO_TARGET_DIR: ${{ github.workspace }}/mobile/build/mini_todo_mobile/build
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings

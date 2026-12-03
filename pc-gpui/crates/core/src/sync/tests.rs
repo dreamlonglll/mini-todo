@@ -1,10 +1,16 @@
 //! 同步引擎测试：内存库 + 进程内 tiny_http mock WebDAV（Apache / nginx 实测语义）。
 
+use super::doc::{merge_list_values, merge_todo_values};
+use super::settings::{read_sync_settings, save_sync_settings_inner, stored_password};
 use super::*;
-use crate::db::sync_store::insert_todo_row;
+use crate::db::models::{ListTombstone, DEFAULT_LIST_ID};
+use crate::db::sync_store::{insert_todo_row, EntityKind, ListTombstoneIndex, TombstoneIndex};
 use crate::db::Todo;
 use crate::services::webdav::opaque_etag;
-use serde_json::json;
+use flate2::Compression;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::io::Write as _;
 
 // ------------------------------------------------------------------
 // 进程内 mock WebDAV（tiny_http）
@@ -1178,7 +1184,12 @@ fn images_upload_before_sync_data_and_missing_ones_download() {
     )]);
     remote["images"] = json!(["b.png", "../evil.png"]);
     fx.set_remote(&remote);
-    add_local_todo(&fx.db, 1, "本地", "2026-09-01 10:00:00");
+    add_local_todo_with_description(
+        &fx.db,
+        1,
+        "2026-09-01 10:00:00",
+        "![a](minitodo-image://a.png)",
+    );
 
     let report = fx.engine().sync(false).unwrap();
     assert_eq!(report.images_uploaded, 1);
@@ -1313,7 +1324,8 @@ fn only_referenced_remote_images_are_downloaded() {
     assert!(fx.dir.join("orphan.png").exists());
 }
 
-/// 「清理未引用图片」删掉的本地图片，之后的同步不会按远端清单重新下载回来
+/// 「清理未引用图片」删掉的本地图片，之后的同步不会按远端清单重新下载回来；
+/// 且未被引用的本地孤儿图片也不会被上传污染远端清单
 #[test]
 fn cleaned_up_images_are_not_downloaded_again() {
     let fx = Fixture::new("images-cleanup");
@@ -1321,19 +1333,51 @@ fn cleaned_up_images_are_not_downloaded_again() {
         &fx.db,
         1,
         "2026-09-01 10:00:00",
-        "![k](minitodo-image://kept.png)",
+        "![k](minitodo-image://kept.png) ![o](minitodo-image://old.png)",
     );
     std::fs::write(fx.dir.join("kept.png"), b"kept").unwrap();
     std::fs::write(fx.dir.join("old.png"), b"old-image").unwrap();
+    std::fs::write(fx.dir.join("never-used.png"), b"orphan").unwrap();
     fx.server().dirs.insert(REMOTE_IMAGES_DIR.to_string());
 
-    // 第一次同步：两张都传上去，远端清单里有 old.png
-    fx.engine().sync(false).unwrap();
+    // 第一次同步：被引用的 kept.png 与 old.png 传上去，未被引用的 never-used.png 不上传
+    let first = fx.engine().sync(false).unwrap();
+    assert_eq!(first.images_uploaded, 2);
     assert_eq!(fx.remote()["images"], json!(["kept.png", "old.png"]));
+    assert_eq!(fx.count("PUT /mini-todo/images/never-used.png"), 0);
 
+    // 移除对 old.png 的引用后清理本地未引用图片
+    crate::todo::update(
+        &fx.db,
+        1,
+        &crate::db::UpdateTodoRequest {
+            title: None,
+            description: Some("![k](minitodo-image://kept.png)".to_string()),
+            color: None,
+            quadrant: None,
+            notify_at: None,
+            clear_notify_at: false,
+            notify_before: None,
+            completed: None,
+            sort_order: None,
+            start_time: None,
+            clear_start_time: false,
+            end_time: None,
+            clear_end_time: false,
+            repeat_enabled: None,
+            repeat_type: None,
+            repeat_interval: None,
+            repeat_weekdays: None,
+            repeat_month_day: None,
+            clear_repeat: false,
+            list_id: None,
+        },
+    )
+    .unwrap();
     let cleaned = crate::todo::cleanup_unused_images_in(&fx.db, &fx.dir, 0).unwrap();
-    assert_eq!(cleaned.removed_count, 1);
+    assert_eq!(cleaned.removed_count, 2);
     assert!(!fx.dir.join("old.png").exists());
+    assert!(!fx.dir.join("never-used.png").exists());
 
     fx.clear_log();
     let report = fx.engine().sync(true).unwrap();

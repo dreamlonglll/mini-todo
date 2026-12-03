@@ -28,7 +28,9 @@ use chrono::Local;
 use rusqlite::params;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "export")]
 use std::io::{Read as _, Write as _};
+#[cfg(feature = "export")]
 use std::path::Path;
 
 /// 导出 / 同步文档的格式版本（4.1：多待办清单）
@@ -433,29 +435,82 @@ fn import_lists(
     Ok(())
 }
 
-/// 导出为 ZIP（内含 `data.json`，Deflated）（`export_data_to_file`）
+/// ZIP 中单张导出/导入图片的大小上限（64 MiB）
+#[cfg(feature = "export")]
+const MAX_IMPORT_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// 一次导入 ZIP 最多解压的图片累计字节数（512 MiB）
+#[cfg(feature = "export")]
+const MAX_IMPORT_IMAGES_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// 整个手动导入文件（含图片的 ZIP）的大小上限（640 MiB）
+#[cfg(feature = "export")]
+const MAX_IMPORT_ARCHIVE_BYTES: u64 = 640 * 1024 * 1024;
+
+/// 导出为 ZIP（内含 `data.json` 及所有被引用的 `images/<name>` 图片）（`export_data_to_file`）
+#[cfg(feature = "export")]
 pub fn export_to_file(db: &Database, file_path: &Path) -> Result<(), String> {
+    export_to_file_with_images_dir(db, file_path, &crate::db::paths::images_dir())
+}
+
+/// 导出为 ZIP，并从 `images_dir` 打包所有被待办 / 子任务引用的本地图片
+#[cfg(feature = "export")]
+pub(crate) fn export_to_file_with_images_dir(
+    db: &Database,
+    file_path: &Path,
+    images_dir: &Path,
+) -> Result<(), String> {
     let json_data = export_json(db)?;
+    let mut referenced: Vec<String> = match crate::todo::referenced_image_names(db) {
+        Ok(set) => set.into_iter().collect(),
+        Err(e) => {
+            log::warn!("[export] 扫描引用图片失败，本次仅导出 data.json: {}", e);
+            Vec::new()
+        }
+    };
+    referenced.sort();
 
     let file = std::fs::File::create(file_path).map_err(|e| format!("创建文件失败: {}", e))?;
     let mut zip = zip::ZipWriter::new(file);
 
-    let options = zip::write::SimpleFileOptions::default()
+    let json_options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
-    zip.start_file("data.json", options)
+    zip.start_file("data.json", json_options)
         .map_err(|e| format!("写入 ZIP 失败: {}", e))?;
     zip.write_all(json_data.as_bytes())
         .map_err(|e| format!("写入数据失败: {}", e))?;
+
+    // 图片本身已压缩，Stored 更快且避免二次压缩开销
+    let image_options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for name in referenced {
+        if !crate::db::paths::is_safe_image_name(&name) {
+            continue;
+        }
+        let local = images_dir.join(&name);
+        let Ok(meta) = std::fs::metadata(&local) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_IMPORT_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&local) else {
+            continue;
+        };
+        zip.start_file(format!("images/{}", name), image_options)
+            .map_err(|e| format!("写入图片 {} 到 ZIP 失败: {}", name, e))?;
+        zip.write_all(&bytes)
+            .map_err(|e| format!("写入图片 {} 数据失败: {}", name, e))?;
+    }
 
     zip.finish().map_err(|e| format!("完成 ZIP 失败: {}", e))?;
     Ok(())
 }
 
-/// 手动导入文件（ZIP 解压后或原始 JSON）的大小上限（128 MiB），防止恶意 / 损坏压缩包撑爆内存
+/// 手动导入文件（ZIP 解压后的 `data.json` 或原始 JSON）的大小上限（128 MiB），防止恶意 / 损坏压缩包撑爆内存
 pub const MAX_IMPORT_BYTES: u64 = 128 * 1024 * 1024;
 
 /// 限长读取文本（最多 `max_bytes` 字节），超出时返回面向用户的中文错误
+#[cfg(feature = "export")]
 fn read_limited_string<R: std::io::Read>(reader: R, max_bytes: u64) -> Result<String, String> {
     let mut buf = Vec::new();
     reader
@@ -471,13 +526,86 @@ fn read_limited_string<R: std::io::Read>(reader: R, max_bytes: u64) -> Result<St
     String::from_utf8(buf).map_err(|e| format!("文件编码错误: {}", e))
 }
 
-/// 从文件导入：按 `PK` 魔数区分 ZIP（取 `data.json`）与 JSON，再走 [`import_json`]（`import_data_from_file`）
+/// 把 ZIP 中 `images/<安全文件名>` 的图片还原到 `images_dir`（已存在则保留，原子写入，超限/非法名跳过）
+#[cfg(feature = "export")]
+fn restore_zip_images(archive: &mut zip::ZipArchive<std::fs::File>, images_dir: &Path) {
+    let mut total_written: u64 = 0;
+    let mut created_dir = false;
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let entry_name = entry.name().replace('\\', "/");
+        let Some(name) = entry_name.strip_prefix("images/") else {
+            continue;
+        };
+        if !crate::db::paths::is_safe_image_name(name) {
+            log::warn!("[import] 跳过 ZIP 中不安全的图片路径: {:?}", entry_name);
+            continue;
+        }
+        let target = images_dir.join(name);
+        if target.exists() {
+            continue;
+        }
+        let remaining = MAX_IMPORT_IMAGES_TOTAL_BYTES.saturating_sub(total_written);
+        let limit = MAX_IMPORT_IMAGE_BYTES.min(remaining);
+        if limit == 0 {
+            log::warn!("[import] 导入图片累计大小达到上限，跳过剩余图片");
+            break;
+        }
+        let mut buf = Vec::new();
+        if entry
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            log::warn!("[import] 读取 ZIP 中的图片 {} 失败，已跳过", name);
+            continue;
+        }
+        if buf.len() as u64 > limit {
+            log::warn!("[import] ZIP 中的图片 {} 超过大小上限，已跳过", name);
+            continue;
+        }
+        if !created_dir {
+            if let Err(e) = std::fs::create_dir_all(images_dir) {
+                log::warn!("[import] 创建图片目录失败，跳过图片恢复: {}", e);
+                return;
+            }
+            created_dir = true;
+        }
+        let temp = images_dir.join(format!(".{}.part", name));
+        if std::fs::write(&temp, &buf).is_ok() {
+            if std::fs::rename(&temp, &target).is_ok() {
+                total_written = total_written.saturating_add(buf.len() as u64);
+            } else {
+                let _ = std::fs::remove_file(&temp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+}
+
+/// 从文件导入：按 `PK` 魔数区分 ZIP（取 `data.json`，可选还原 `images/`）与 JSON，再走 [`import_json`]（`import_data_from_file`）
+#[cfg(feature = "export")]
 pub fn import_from_file(db: &Database, file_path: &Path) -> Result<(), String> {
+    import_from_file_with_images_dir(db, file_path, &crate::db::paths::images_dir())
+}
+
+#[cfg(feature = "export")]
+pub(crate) fn import_from_file_with_images_dir(
+    db: &Database,
+    file_path: &Path,
+    images_dir: &Path,
+) -> Result<(), String> {
     let meta = std::fs::metadata(file_path).map_err(|e| format!("读取文件失败: {}", e))?;
-    if meta.len() > MAX_IMPORT_BYTES {
+    if meta.len() > MAX_IMPORT_ARCHIVE_BYTES {
         return Err(format!(
             "导入文件过大（超过 {} MB），已拒绝导入",
-            MAX_IMPORT_BYTES / (1024 * 1024)
+            MAX_IMPORT_ARCHIVE_BYTES / (1024 * 1024)
         ));
     }
 
@@ -496,12 +624,17 @@ pub fn import_from_file(db: &Database, file_path: &Path) -> Result<(), String> {
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {}", e))?;
 
-        let data_file = archive
-            .by_name("data.json")
-            .map_err(|e| format!("ZIP 中未找到 data.json: {}", e))?;
-        let json_data = read_limited_string(data_file, MAX_IMPORT_BYTES)?;
+        let json_data = {
+            let data_file = archive
+                .by_name("data.json")
+                .map_err(|e| format!("ZIP 中未找到 data.json: {}", e))?;
+            read_limited_string(data_file, MAX_IMPORT_BYTES)?
+        };
 
-        import_json(db, &json_data)
+        import_json(db, &json_data)?;
+        // 数据库导入成功后再恢复图片，避免导入失败污染本地图片目录
+        restore_zip_images(&mut archive, images_dir);
+        Ok(())
     } else {
         let json_data = read_limited_string(file, MAX_IMPORT_BYTES)?;
         import_json(db, &json_data)
@@ -979,6 +1112,7 @@ mod tests {
     }
 
     /// 导出到 ZIP 再从文件导入（ZIP 与纯 JSON 两种文件都认）
+    #[cfg(feature = "export")]
     #[test]
     fn file_export_and_import_round_trip_through_zip_and_json() {
         let nanos = std::time::SystemTime::now()
@@ -1301,11 +1435,84 @@ mod tests {
         assert_eq!(old.todos.len(), 1);
     }
 
+    #[cfg(feature = "export")]
     #[test]
     fn read_limited_string_rejects_oversized_input() {
         let ok = read_limited_string(std::io::Cursor::new(b"hello"), 5).unwrap();
         assert_eq!(ok, "hello");
         let err = read_limited_string(std::io::Cursor::new(b"hello!"), 5).unwrap_err();
         assert!(err.contains("过大"), "{err}");
+    }
+
+    #[cfg(feature = "export")]
+    #[test]
+    fn zip_export_and_import_round_trip_referenced_images_and_reject_unsafe_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mini-todo-export-img-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let src_images = root.join("src-images");
+        let dst_images = root.join("dst-images");
+        std::fs::create_dir_all(&src_images).unwrap();
+        std::fs::write(src_images.join("used.png"), b"PNG-USED").unwrap();
+        std::fs::write(src_images.join("orphan.png"), b"PNG-ORPHAN").unwrap();
+
+        let src_db = test_db();
+        let mut t = make_todo(10, "带图待办");
+        t.description = Some("图：![u](minitodo-image://used.png)".to_string());
+        src_db
+            .with_transaction(|tx| insert_todo_row(tx, &t))
+            .unwrap();
+
+        let zip_path = root.join("backup.zip");
+        export_to_file_with_images_dir(&src_db, &zip_path, &src_images).unwrap();
+
+        // 确认 ZIP 只打包了被引用的图片，未打包孤儿图
+        {
+            let file = std::fs::File::open(&zip_path).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            assert!(archive.by_name("data.json").is_ok());
+            assert!(archive.by_name("images/used.png").is_ok());
+            assert!(archive.by_name("images/orphan.png").is_err());
+        }
+
+        // 往新库导入：恢复数据与图片
+        let dst_db = test_db();
+        import_from_file_with_images_dir(&dst_db, &zip_path, &dst_images).unwrap();
+        assert_eq!(
+            std::fs::read(dst_images.join("used.png")).unwrap(),
+            b"PNG-USED"
+        );
+        assert!(!dst_images.join("orphan.png").exists());
+
+        // 构造含非法穿越路径的 ZIP：只恢复合法图片，拦截 ../evil.png
+        let evil_zip = root.join("evil.zip");
+        {
+            let json = export_json(&src_db).unwrap();
+            let file = std::fs::File::create(&evil_zip).unwrap();
+            let mut w = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("data.json", opts).unwrap();
+            w.write_all(json.as_bytes()).unwrap();
+            w.start_file("images/../evil.png", opts).unwrap();
+            w.write_all(b"BAD").unwrap();
+            w.start_file("images/good.png", opts).unwrap();
+            w.write_all(b"GOOD").unwrap();
+            w.finish().unwrap();
+        }
+        let dst_images2 = root.join("dst-images-2");
+        import_from_file_with_images_dir(&dst_db, &evil_zip, &dst_images2).unwrap();
+        assert_eq!(
+            std::fs::read(dst_images2.join("good.png")).unwrap(),
+            b"GOOD"
+        );
+        assert!(!root.join("evil.png").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

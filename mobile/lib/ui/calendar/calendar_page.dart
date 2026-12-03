@@ -51,6 +51,38 @@ class _CalendarPageState extends State<CalendarPage> {
   final Map<int, Map<String, HolidayInfo>> _holidays = {};
   final Set<int> _holidayLoading = {};
 
+  /// 月网格与跨天条布局缓存：点选同月不同日期时不重算 42 格与泳道排布
+  (int, int, DateTime, int)? _monthLayoutKey;
+  List<CalendarCell> _cachedCells = const [];
+  List<List<TodoBar>> _cachedRowBars = const [];
+  List<List<int>> _cachedRowHidden = const [];
+  Map<int, Todo> _cachedById = const {};
+
+  void _ensureMonthLayout(AppState state, DateTime today, int calendarRev) {
+    final key = (_year, _month, today, calendarRev);
+    if (_monthLayoutKey == key) return;
+    _monthLayoutKey = key;
+    final cells = monthCells(_year, _month, today);
+    final todos = state.calendarTodos();
+    final bars = calendarBars(cells, todos);
+    final rowBars = List.generate(6, (_) => <TodoBar>[]);
+    final rowHidden = List.generate(6, (_) => List<int>.filled(7, 0));
+    for (final bar in bars) {
+      if (bar.row < 0 || bar.row >= 6) continue;
+      rowBars[bar.row].add(bar);
+      if (bar.lane >= _visibleLanes && bar.endCol >= bar.startCol) {
+        final hidden = rowHidden[bar.row];
+        for (var c = bar.startCol; c <= bar.endCol; c++) {
+          hidden[c]++;
+        }
+      }
+    }
+    _cachedCells = cells;
+    _cachedRowBars = rowBars;
+    _cachedRowHidden = rowHidden;
+    _cachedById = {for (final t in todos) t.id: t};
+  }
+
   @override
   void initState() {
     super.initState();
@@ -198,14 +230,15 @@ class _CalendarPageState extends State<CalendarPage> {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
+    final calendarRev = context.select<AppState, int>((s) => s.calendarRev);
+    final state = context.read<AppState>();
     final colors = AppColors.of(context);
     final reduce = MediaQuery.disableAnimationsOf(context);
     final today = dateOnly(DateTime.now());
-    final cells = monthCells(_year, _month, today);
+    _ensureMonthLayout(state, today, calendarRev);
+    final cells = _cachedCells;
+    final byId = _cachedById;
     final todos = state.calendarTodos();
-    final bars = calendarBars(cells, todos);
-    final byId = {for (final t in todos) t.id: t};
     final dayTodos = todos.where((t) => todoCoversDay(t, _selected)).toList()
       ..sort(compareByStart);
     final filtered = state.calendarFilter != null;
@@ -265,7 +298,8 @@ class _CalendarPageState extends State<CalendarPage> {
                             _buildRow(
                               row,
                               cells,
-                              bars.where((b) => b.row == row).toList(),
+                              _cachedRowBars[row],
+                              _cachedRowHidden[row],
                               byId,
                               cellWidth,
                               colors,
@@ -434,18 +468,11 @@ class _CalendarPageState extends State<CalendarPage> {
     int row,
     List<CalendarCell> cells,
     List<TodoBar> bars,
+    List<int> hidden,
     Map<int, Todo> byId,
     double cellWidth,
     AppColors colors,
   ) {
-    // 每格藏起来的条数（泳道超过可见数的）
-    final hidden = List<int>.filled(7, 0);
-    for (final bar in bars) {
-      if (bar.lane < _visibleLanes || bar.endCol < bar.startCol) continue;
-      for (var c = bar.startCol; c <= bar.endCol; c++) {
-        hidden[c]++;
-      }
-    }
     return SizedBox(
       height: _rowHeight,
       child: Stack(

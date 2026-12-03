@@ -31,8 +31,6 @@ url = "2"
 regex = "1"
 # 开机自启：与旧版 tauri-plugin-autostart 2.5（底层 auto-launch 0.5）同一库、同名同键
 auto-launch = "0.5"
-# 版本检查（GitHub latest release）：与 core 相同版本与特性，不多编一份
-reqwest = { version = "0.12", features = ["json", "blocking"] }
 # Markdown 解析（与 gpui-base 同一版本，只在块级排版用；行内交给 gpui-base TextView）
 markdown = "1"
 # 读图片尺寸（Markdown 图片按原始宽高比缩放）与图片预览旋转；gpui 已启用这些格式，不会多编一份

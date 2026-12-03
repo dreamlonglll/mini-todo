@@ -221,4 +221,63 @@ void main() {
     await state.deleteSubtask(11);
     expect(state.todo(1)!.subtasks.any((s) => s.id == 11), isFalse);
   });
+
+  test('派生视图按修订号缓存，数据或筛选变化后自动失效', () async {
+    final state = await loadedState(repo);
+    final rev0 = state.dataRev;
+    final calRev0 = state.calendarRev;
+
+    final pendingA = state.pendingIn(7);
+    final pendingB = state.pendingIn(7);
+    expect(identical(pendingA, pendingB), isTrue);
+
+    final quadsA = state.quadrantsIn(7);
+    final quadsB = state.quadrantsIn(7);
+    expect(identical(quadsA, quadsB), isTrue);
+
+    final calA = state.calendarTodos();
+    final calB = state.calendarTodos();
+    expect(identical(calA, calB), isTrue);
+
+    // 切换日历筛选只失效日历缓存，不递增 dataRev
+    state.toggleCalendarFilter(7);
+    expect(state.dataRev, rev0);
+    expect(state.calendarRev, greaterThan(calRev0));
+    expect(identical(state.pendingIn(7), pendingA), isTrue);
+    expect(identical(state.calendarTodos(), calA), isFalse);
+
+    // 修改待办同时推进 dataRev 与 calendarRev
+    await state.setCompleted(2, true);
+    expect(state.dataRev, greaterThan(rev0));
+    expect(identical(state.pendingIn(7), pendingA), isFalse);
+    expect([for (final t in state.pendingIn(7)) t.id], [1]);
+  });
+
+  test('单条写操作走 changeSeq 轻校验不重复拉整库，发现并发外部写入时自动回退整库重读', () async {
+    final state = await loadedState(repo);
+    final snapshotsBefore = repo.calls
+        .where((c) => c == 'loadSnapshot')
+        .length;
+
+    await state.setCompleted(1, true);
+    await pumpEventQueue();
+    expect(
+      repo.calls.where((c) => c == 'loadSnapshot').length,
+      snapshotsBefore,
+      reason: '单条写操作只推进一次 seq，不应再触发整库 loadSnapshot',
+    );
+    expect(state.loadedChangeSeq, repo.seq);
+
+    // 模拟外部（例如提醒结算）同时推进了额外的 seq
+    repo.todos.add(makeTodo(88, '并发外部新增'));
+    repo.seq += 5;
+    await state.setCompleted(1, false);
+    await pumpEventQueue();
+    expect(
+      repo.calls.where((c) => c == 'loadSnapshot').length,
+      snapshotsBefore + 1,
+      reason: 'seq 超出本机写预算时自动回退整库重读',
+    );
+    expect(state.todo(88), isNotNull);
+  });
 }

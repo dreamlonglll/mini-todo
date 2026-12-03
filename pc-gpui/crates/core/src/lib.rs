@@ -24,6 +24,7 @@
 
 pub mod data;
 pub mod db;
+#[cfg(feature = "desktop-fences")]
 pub mod fence;
 pub mod holiday;
 pub mod ids;

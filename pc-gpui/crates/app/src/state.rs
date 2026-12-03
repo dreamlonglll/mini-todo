@@ -121,6 +121,8 @@ pub struct AppState {
     settings_revision: u64,
     /// 同步 / 更新状态版本号（syncing、last_sync_report、has_update 等）
     sync_revision: u64,
+    /// 可同步数据（待办 / 子任务 / 清单 / 手动导入）成功写入本地库后的版本号（供 `services::auto_sync` 去抖推送）
+    local_write_revision: u64,
     /// 各窗口属性（深色、视图模式、展开全部、隐藏、日历筛选）的独立版本号
     window_prefs_revisions: BTreeMap<BlockKey, u64>,
     /// 清单 / 日历窗口的设备本地属性（core `window_prefs` 的内存副本；没有记录的窗口按 `WindowPrefs::new` 的默认值）
@@ -259,6 +261,7 @@ impl AppState {
             todos_revision: 0,
             settings_revision: 0,
             sync_revision: 0,
+            local_write_revision: 0,
             window_prefs_revisions: BTreeMap::new(),
             window_prefs: BTreeMap::new(),
             current_screen_config_id: String::new(),
@@ -311,6 +314,17 @@ impl AppState {
     /// 同步 / 更新检查状态版本号
     pub fn sync_revision(&self) -> u64 {
         self.sync_revision
+    }
+
+    /// 可同步数据本地写库成功版本号（`services::auto_sync` 观察它触发去抖推送）
+    pub fn local_write_revision(&self) -> u64 {
+        self.local_write_revision
+    }
+
+    /// 标记一次可同步数据的本地写库已完成并通知观察者（用于外部写库如导入数据 / 批量导入子任务）
+    pub fn notify_local_write(&mut self, cx: &mut Context<Self>) {
+        self.local_write_revision += 1;
+        cx.notify();
     }
 
     /// 单个窗口属性（深色、视图模式、展开全部、隐藏、日历筛选）的独立版本号
@@ -722,6 +736,7 @@ impl AppState {
             let created = task.await?;
             let _ = this.update(cx, |this, cx| {
                 this.upsert_local(created.clone());
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(created)
@@ -741,6 +756,7 @@ impl AppState {
             let updated = task.await?;
             let _ = this.update(cx, |this, cx| {
                 this.upsert_local(updated.clone());
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(updated)
@@ -800,6 +816,7 @@ impl AppState {
             Ok(moved) => {
                 let _ = this.update(cx, |this, cx| {
                     this.upsert_local(moved.clone());
+                    this.local_write_revision += 1;
                     cx.notify();
                 });
                 Ok(moved)
@@ -834,6 +851,7 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 this.todos.retain(|t| t.id != id);
                 this.todos_revision += 1;
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(())
@@ -856,7 +874,14 @@ impl AppState {
         self.todos_revision += 1;
         cx.notify();
         let task = spawn_db(cx, move |db| todo::reorder(db, &ids));
-        cx.spawn(async move |_, _| task.await)
+        cx.spawn(async move |this, cx| {
+            task.await?;
+            let _ = this.update(cx, |this, cx| {
+                this.local_write_revision += 1;
+                cx.notify();
+            });
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------------
@@ -874,6 +899,7 @@ impl AppState {
             let created = task.await?;
             let _ = this.update(cx, |this, cx| {
                 this.upsert_local_subtask(created.clone());
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(created)
@@ -892,6 +918,7 @@ impl AppState {
             let updated = task.await?;
             let _ = this.update(cx, |this, cx| {
                 this.upsert_local_subtask(updated.clone());
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(updated)
@@ -908,6 +935,7 @@ impl AppState {
                     todo.subtasks.retain(|s| s.id != id);
                 }
                 this.todos_revision += 1;
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(())
@@ -936,7 +964,14 @@ impl AppState {
         self.todos_revision += 1;
         cx.notify();
         let task = spawn_db(cx, move |db| todo::reorder_subtasks(db, &ids));
-        cx.spawn(async move |_, _| task.await)
+        cx.spawn(async move |this, cx| {
+            task.await?;
+            let _ = this.update(cx, |this, cx| {
+                this.local_write_revision += 1;
+                cx.notify();
+            });
+            Ok(())
+        })
     }
 
     /// 只刷新一条待办（编辑窗口的子任务操作后、子任务窗口关闭后；旧 `loadTodo(false)`）
@@ -1011,6 +1046,7 @@ impl AppState {
                     this.bump_window_prefs_revision(key);
                 }
                 this.lists_revision += 1;
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(created)
@@ -1031,6 +1067,7 @@ impl AppState {
             let _ = this.update(cx, |this, cx| {
                 this.upsert_local_list(renamed.clone());
                 this.lists_revision += 1;
+                this.local_write_revision += 1;
                 cx.notify();
             });
             Ok(renamed)
@@ -1056,6 +1093,7 @@ impl AppState {
                 }
                 this.bump_window_prefs_revision(BlockKey::Calendar);
                 this.lists_revision += 1;
+                this.local_write_revision += 1;
                 this.reload_todos(cx);
                 cx.notify();
             });

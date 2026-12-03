@@ -12,6 +12,8 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use anyhow::Context as _;
 use tracing::{debug, info, warn};
@@ -179,7 +181,10 @@ pub struct MirrorReport {
     pub failed: usize,
 }
 
-/// 把远端有、本地没有的图片下载到 `images_dir`。**不持同步锁**：只新建本地缺失的
+/// 单次图片镜像的最大并发下载线程数（与 PC 端保持一致）
+const IMAGE_MIRROR_CONCURRENCY: usize = 4;
+
+/// 把远端有、本地没有的图片下载到 `images_dir`（最多 4 路有限并发）。**不持同步锁**：只新建本地缺失的
 /// 文件（先写临时文件再 rename），与 push 上传、API 上传互不干扰。
 pub fn mirror_once(ctx: &SyncCtx) -> anyhow::Result<MirrorReport> {
     let images_dir = &ctx.cfg.images_dir;
@@ -210,27 +215,46 @@ pub fn mirror_once(ctx: &SyncCtx) -> anyhow::Result<MirrorReport> {
     };
     report.remote_count = names.len();
 
-    for name in names {
-        let local_path = images_dir.join(&name);
-        if local_path.exists() {
-            continue;
-        }
-        let remote_path = format!("{}/{}", REMOTE_IMAGES_DIR, name);
-        match dav.download_to(&remote_path, &local_path) {
-            Ok(Some(n)) => {
-                info!(target: "minitodo_cloud::images", "downloaded {} ({} bytes)", name, n);
-                report.downloaded += 1;
-            }
-            Ok(None) => {
-                debug!(target: "minitodo_cloud::images", "remote image {} vanished (404)", name);
-                report.missing += 1;
-            }
-            Err(e) => {
-                warn!(target: "minitodo_cloud::images", "download {} failed: {:#}", name, e);
-                report.failed += 1;
-            }
-        }
+    let pending: Vec<String> = names
+        .into_iter()
+        .filter(|name| !images_dir.join(name).exists())
+        .collect();
+    if pending.is_empty() {
+        return Ok(report);
     }
+
+    let workers = pending.len().min(IMAGE_MIRROR_CONCURRENCY);
+    let queue = Mutex::new(pending.into_iter());
+    let downloaded = AtomicUsize::new(0);
+    let missing = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some(name) = next else { break };
+                let local_path = images_dir.join(&name);
+                let remote_path = format!("{}/{}", REMOTE_IMAGES_DIR, name);
+                match dav.download_to(&remote_path, &local_path) {
+                    Ok(Some(n)) => {
+                        info!(target: "minitodo_cloud::images", "downloaded {} ({} bytes)", name, n);
+                        downloaded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(None) => {
+                        debug!(target: "minitodo_cloud::images", "remote image {} vanished (404)", name);
+                        missing.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        warn!(target: "minitodo_cloud::images", "download {} failed: {:#}", name, e);
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    report.downloaded = downloaded.load(Ordering::Relaxed);
+    report.missing = missing.load(Ordering::Relaxed);
+    report.failed = failed.load(Ordering::Relaxed);
     Ok(report)
 }
 

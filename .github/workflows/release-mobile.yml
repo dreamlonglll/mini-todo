@@ -114,7 +114,7 @@ jobs:
           case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$RELEASE_TAG" "${flags[@]}"
 
-  # 手机版构建：不碰任何 Secrets，产出 debug 签名的包交给 sign-android。不用 Rust 缓存（没有对应的预热作业）
+  # 手机版构建：不碰任何 Secrets，产出 debug 签名的包交给 sign-android；只读复用 mobile-ci.yml 在 main 上预热的 Rust 与 Gradle 缓存
   build-android:
     name: Android build (mobile)
     needs: [create-release]
@@ -140,6 +140,14 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      # 只读复用 mobile-ci.yml 在 main 上存的 Rust 缓存（含三个 Android ABI 产物与 cargo registry）
+      - name: Rust cache (read-only)
+        uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: mobile-android
+          save-if: false
+          workspaces: './mobile/rust -> ../build/mini_todo_mobile/build'
 
       # 直接从 Flutter 官方仓库取固定版本的 stable（不经第三方 action）
       - name: Install Flutter

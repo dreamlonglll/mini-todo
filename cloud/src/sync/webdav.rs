@@ -143,9 +143,11 @@ impl WebDavClient {
         password: &str,
         extra_roots: &[Certificate],
     ) -> anyhow::Result<Self> {
+        // 不跟随重定向：PUT 遇 301/302 会被 reqwest 改写成 GET 并被误判为上传成功（与 PC 端保持一致）
         let mut builder = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(DEFAULT_TIMEOUT);
+            .timeout(DEFAULT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none());
         for cert in extra_roots {
             builder = builder.add_root_certificate(cert.clone());
         }
@@ -533,5 +535,36 @@ mod tests {
         assert_eq!(transfer_timeout(0), Duration::from_secs(60));
         assert_eq!(transfer_timeout(64 * 1024 * 10), Duration::from_secs(70));
         assert_eq!(transfer_timeout(u64::MAX), Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn put_does_not_follow_redirect() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                addr
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let client = WebDavClient::new(&format!("http://{}", addr), "u", "p", &[]).unwrap();
+        let err = client
+            .put(
+                "/mini-todo/sync-data.json.gz",
+                b"payload",
+                "application/gzip",
+                Precondition::Unconditional,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("302"), "got: {err}");
+        let _ = handle.join();
     }
 }

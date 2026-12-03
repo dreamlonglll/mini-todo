@@ -396,6 +396,7 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
+          prefix-key: v1-rust
           shared-key: release-cloud
           save-if: false
           workspaces: cloud -> target

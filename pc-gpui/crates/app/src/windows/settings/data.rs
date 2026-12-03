@@ -445,6 +445,7 @@ impl SettingsWindow {
                         AppState::global(cx).update(cx, |state, cx| {
                             state.reload_app_settings(cx).detach();
                             state.reload_todos(cx);
+                            state.notify_local_write(cx);
                         });
                         services::notice::show_from(
                             cx,
@@ -874,7 +875,7 @@ impl SettingsWindow {
             .child(data_actions)
             .child(card_hint(
                 EpIcon::InfoFilled,
-                "导出为 ZIP 压缩包，可用于备份或迁移到其他设备；清理图片只删除超过 1 小时未被引用的本地图片",
+                "导出为包含数据与引用图片的 ZIP 压缩包，可用于备份或迁移到其他设备；清理图片只删除超过 1 小时未被引用的本地图片",
                 false,
                 cx,
             ))
@@ -885,7 +886,7 @@ impl SettingsWindow {
             .child(settings_row(
                 EpIcon::Timer,
                 "自动同步",
-                Some("定时自动与云端合并同步"),
+                Some("启动与修改后自动推送，并定时与云端合并"),
                 auto_sync_switch,
                 false,
                 cx,
@@ -964,7 +965,7 @@ impl SettingsWindow {
                                 )
                                 .child(card_hint(
                                     EpIcon::InfoFilled,
-                                    "开启后同步文档在本地加密再上传（ChaCha20-Poly1305）；所有 PC 与云端服务必须使用相同口令，遗忘口令将无法解密云端数据",
+                                    "开启后同步文档在本地加密再上传（ChaCha20-Poly1305，不含图片附件）；所有设备与云端服务必须使用相同口令，遗忘口令将无法解密云端数据",
                                     false,
                                     cx,
                                 )),
