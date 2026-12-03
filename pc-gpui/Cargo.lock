@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "mini-todo"
-version = "3.2.1"
+version = "3.2.2"
 dependencies = [
  "async-channel",
  "auto-launch",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "mini-todo-core"
-version = "3.2.1"
+version = "3.2.2"
 dependencies = [
  "base64",
  "block2 0.6.2",
