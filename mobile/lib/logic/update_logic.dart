@@ -1,15 +1,24 @@
-// 应用更新的纯逻辑（无 Flutter）：版本比较（与 PC `util/version.rs` 一致）、GitHub Release 解析、
-// 按设备 ABI 选择 Android APK、SHA256SUMS.txt 校验和解析、URL 安全白名单与字节大小格式化。
+// 应用更新的纯逻辑（无 Flutter）：版本比较（与 PC `util/version.rs` 一致）、GitHub Release 列表解析与
+// 手机版 Release 挑选、按设备 ABI 选择 Android APK、SHA256SUMS.txt 校验和解析、URL 安全白名单与字节大小格式化。
+//
+// 手机版与 PC 分开发布：手机版 tag 是 `mobile-v<版本>`（只有 APK，发布时不标 Latest），PC 是 `v<版本>`（GitHub 的 Latest
+// 留给 PC，PC 的更新检查只看 `/releases/latest`）。所以手机版不能用 `/releases/latest`，而是列出最近的 Release，
+// 在带 APK 的正式版里取版本号最大的（3.2.1 及以前是 PC 与手机同一个 `v*` tag，这些 Release 也带 APK，一并参与比较）。
 
 import 'dart:convert';
 
 /// 版本检查与发版仓库（与 PC `state.rs` 一致）
 const String kGithubOwner = 'dreamlonglll';
 const String kGithubRepo = 'mini-todo';
-const String kLatestReleaseApiUrl =
-    'https://api.github.com/repos/$kGithubOwner/$kGithubRepo/releases/latest';
+
+/// 最近的 Release 列表（按创建时间从新到旧；一页 30 个足够覆盖两次手机版发布之间的 PC 版本）
+const String kReleasesApiUrl =
+    'https://api.github.com/repos/$kGithubOwner/$kGithubRepo/releases?per_page=30';
 const String kReleasesPageUrl =
     'https://github.com/$kGithubOwner/$kGithubRepo/releases';
+
+/// 手机版 Release 的 tag 前缀（`mobile-v3.2.2`，见 `.github/workflows/release-mobile.yml`）
+const String kMobileTagPrefix = 'mobile-';
 
 /// 发版脚本已知的 Android ABI 列表（`mobile/scripts/build_release.py`）
 const Set<String> kKnownAndroidAbis = {
@@ -168,6 +177,18 @@ class ReleaseInfo {
   final String body;
   final List<ReleaseAsset> assets;
   final String? publishedAt;
+
+  /// 版本号（去掉手机版 tag 前缀：`mobile-v3.2.2` → `v3.2.2`；`v3.2.1` 原样）。比较与显示都用它
+  String get version => releaseVersionOfTag(tagName);
+}
+
+/// tag → 版本号：去掉手机版前缀 `mobile-`（不区分大小写），其余原样
+String releaseVersionOfTag(String tag) {
+  final t = tag.trim();
+  if (t.toLowerCase().startsWith(kMobileTagPrefix)) {
+    return t.substring(kMobileTagPrefix.length);
+  }
+  return t;
 }
 
 /// 匹配到的 Android APK 资产
@@ -180,37 +201,75 @@ class MatchedApkAsset {
   final String? matchedAbi;
 }
 
-/// 解析 GitHub `/releases/latest` 返回的 JSON
-ReleaseInfo parseLatestReleaseJson(String jsonText) {
+/// 解析 GitHub `/releases` 返回的 JSON 数组：跳过草稿与预发布（与旧的 `/releases/latest` 口径一致：
+/// 已装正式版的用户不会被提示升级到预发布版），格式不对的单个条目跳过；整体不是数组时报错
+List<ReleaseInfo> parseReleaseListJson(String jsonText) {
   final Object? decoded;
   try {
     decoded = jsonDecode(jsonText);
   } on FormatException catch (e) {
     throw FormatException('发布信息 JSON 格式无效：${e.message}');
   }
-  if (decoded is! Map<String, dynamic>) {
+  if (decoded is! List) {
     throw const FormatException('发布信息格式无效');
   }
-  final tagName = (decoded['tag_name'] as String?)?.trim() ?? '';
-  if (tagName.isEmpty) {
-    throw const FormatException('发布信息缺少 tag_name');
+  final releases = <ReleaseInfo>[];
+  for (final item in decoded) {
+    if (item is! Map<String, dynamic>) continue;
+    if (item['draft'] == true || item['prerelease'] == true) continue;
+    final release = _parseRelease(item);
+    if (release != null) releases.add(release);
   }
-  final rawHtmlUrl = (decoded['html_url'] as String?)?.trim();
+  return releases;
+}
+
+/// 在 Release 列表里挑手机版要升级到的那个：带至少一个可信 APK 资产的 Release 中版本号最大的
+/// （PC 专用的 `v*` Release 没有 APK，不参与）；一个都没有时返回 `null`
+ReleaseInfo? selectLatestMobileRelease(
+  List<ReleaseInfo> releases, {
+  bool allowInsecureLocalhost = false,
+}) {
+  ReleaseInfo? best;
+  for (final release in releases) {
+    final hasApk = release.assets.any((asset) {
+      if (!isSafeApkFileName(asset.name)) return false;
+      final uri = Uri.tryParse(asset.downloadUrl);
+      return uri != null &&
+          isTrustedGithubUri(
+            uri,
+            allowInsecureLocalhost: allowInsecureLocalhost,
+          );
+    });
+    if (!hasApk) continue;
+    if (best == null || compareVersions(release.version, best.version) > 0) {
+      best = release;
+    }
+  }
+  return best;
+}
+
+/// JSON 字段取字符串（类型不对按缺失处理，不抛异常：列表里一条坏数据不影响其它 Release）
+String? _str(Object? value) => value is String ? value.trim() : null;
+
+ReleaseInfo? _parseRelease(Map<String, dynamic> decoded) {
+  final tagName = _str(decoded['tag_name']) ?? '';
+  if (tagName.isEmpty) return null;
+  final rawHtmlUrl = _str(decoded['html_url']);
   final htmlUrl = (rawHtmlUrl != null && rawHtmlUrl.isNotEmpty)
       ? rawHtmlUrl
       : kReleasesPageUrl;
-  final body = (decoded['body'] as String?)?.trim() ?? '';
-  final publishedAt = (decoded['published_at'] as String?)?.trim();
+  final body = _str(decoded['body']) ?? '';
+  final publishedAt = _str(decoded['published_at']);
   final rawAssets = decoded['assets'];
   final assets = <ReleaseAsset>[];
   if (rawAssets is List) {
     for (final item in rawAssets) {
       if (item is! Map<String, dynamic>) continue;
-      final name = (item['name'] as String?)?.trim() ?? '';
-      final url = (item['browser_download_url'] as String?)?.trim() ?? '';
+      final name = _str(item['name']) ?? '';
+      final url = _str(item['browser_download_url']) ?? '';
       final sizeRaw = item['size'];
       final size = sizeRaw is int ? sizeRaw : 0;
-      final digest = (item['digest'] as String?)?.trim();
+      final digest = _str(item['digest']);
       if (name.isNotEmpty && url.isNotEmpty) {
         assets.add(
           ReleaseAsset(

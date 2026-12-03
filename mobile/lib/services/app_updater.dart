@@ -1,6 +1,7 @@
 // 应用内检查更新、流式下载 APK、SHA-256 校验与调起系统安装器的编排控制器（经 Provider 全局共享）：
 //
-// - 启动静默检查（[checkOnStartup]）：清理过期临时文件；开发版跳过；联网检查 GitHub `/releases/latest` 并匹配本机 ABI，
+// - 启动静默检查（[checkOnStartup]）：清理过期临时文件；开发版跳过；联网列出 GitHub 最近的 Release，取带 APK 的正式版里
+//   版本号最大的（手机版 tag `mobile-v*` 与 PC 分开发布，Latest 留给 PC，见 `logic/update_logic.dart` 文件头）并匹配本机 ABI，
 //   失败静默只记日志。首页设置图标仅在发现适配本机的可安装新版本时亮红点。
 // - 手动检查（[checkNow]）：设置页「检查更新」调用，开发版也可触发以便真机/模拟器验证全流程。
 // - 下载与安装（[downloadAndInstall]）：
@@ -320,12 +321,12 @@ class AppUpdateController extends ChangeNotifier {
     UpdateInstaller? installer,
     UpdateTransport? transport,
     String? Function()? currentVersionProvider,
-    Uri? latestReleaseUri,
+    Uri? releasesUri,
     bool allowInsecureLocalhost = false,
   }) : _installer = installer ?? AndroidUpdateInstaller(),
        _currentVersionProvider =
            currentVersionProvider ?? (() => appBuildName),
-       _latestReleaseUri = latestReleaseUri ?? Uri.parse(kLatestReleaseApiUrl),
+       _releasesUri = releasesUri ?? Uri.parse(kReleasesApiUrl),
        _allowInsecureLocalhost = allowInsecureLocalhost {
     _transport =
         transport ??
@@ -338,7 +339,7 @@ class AppUpdateController extends ChangeNotifier {
   final UpdateInstaller _installer;
   late final UpdateTransport _transport;
   final String? Function() _currentVersionProvider;
-  final Uri _latestReleaseUri;
+  final Uri _releasesUri;
   final bool _allowInsecureLocalhost;
 
   UpdatePhase _phase = UpdatePhase.idle;
@@ -453,7 +454,8 @@ class AppUpdateController extends ChangeNotifier {
         return const UpdateCheckOutcome(UpdateCheckStatus.upToDate);
       }
       final localVersion = currentVersion ?? '0.0.0';
-      if (compareVersions(release.tagName, localVersion) <= 0) {
+      if (release == null ||
+          compareVersions(release.version, localVersion) <= 0) {
         _availableUpdate = null;
         _downloadedApkPath = null;
         _downloadedApkTag = null;
@@ -519,7 +521,8 @@ class AppUpdateController extends ChangeNotifier {
     }
   }
 
-  Future<ReleaseInfo> _fetchLatestRelease() async {
+  /// 手机版最新的 Release（带 APK 的正式版里版本号最大的）；一个都没有时 `null`（视为已是最新）
+  Future<ReleaseInfo?> _fetchLatestRelease() async {
     if (kDebugMode && _kDebugLatestVersionDefine.trim().isNotEmpty) {
       final tag = _kDebugLatestVersionDefine.trim();
       return ReleaseInfo(
@@ -530,10 +533,13 @@ class AppUpdateController extends ChangeNotifier {
       );
     }
     final text = await _transport.getText(
-      _latestReleaseUri,
+      _releasesUri,
       headers: const {'Accept': 'application/vnd.github.v3+json'},
     );
-    return parseLatestReleaseJson(text);
+    return selectLatestMobileRelease(
+      parseReleaseListJson(text),
+      allowInsecureLocalhost: _allowInsecureLocalhost,
+    );
   }
 
   /// 下载对应 ABI 的 APK、核对 SHA-256 并调起系统安装器
@@ -786,7 +792,9 @@ class AppUpdateController extends ChangeNotifier {
     String? fromSums;
     final sumsAsset = update.checksumsAsset;
     if (sumsAsset != null) {
-      final content = await _transport.getText(Uri.parse(sumsAsset.downloadUrl));
+      final content = await _transport.getText(
+        Uri.parse(sumsAsset.downloadUrl),
+      );
       fromSums = parseSha256ForFile(content, apk.name);
       if (fromSums == null) {
         throw StateError('SHA256SUMS.txt 中未找到 ${apk.name} 的校验记录，请前往发布页手动核对下载');

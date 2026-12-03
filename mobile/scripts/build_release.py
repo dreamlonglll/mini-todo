@@ -1,9 +1,10 @@
-"""手机版发版构建（本机与 CI 的 release.yml 共用）。
+"""手机版发版构建（本机与 CI 的 release-mobile.yml / mobile-ci.yml 共用）。
 
-- 版本号取自 pc-gpui/Cargo.toml 的 [workspace.package] version（手机版与 PC 同一个版本号、同一个 tag，版本号只有这一处）：
+- 版本号取自 mobile/VERSION（手机版自己的版本号，唯一来源；与 PC 分开发布，tag 是 `mobile-v<版本>`）：
   versionName = 版本号，versionCode = 主 × 10000 + 次 × 100 + 修订（次、修订都要 < 100；预发布 `3.2.0-pre` 与 `3.2.0` 同一个
   versionCode，正式版可以覆盖安装预发布版）。按 ABI 分包时 Flutter 再加 ABI 号 × 1000（armeabi-v7a 1、arm64-v8a 2、x86_64 4），
-  同一个 ABI 的包随版本单调递增
+  同一个 ABI 的包随版本单调递增。⚠️ 版本号只能往上走：3.2.1 及以前与 PC 同号发布过，已装用户的 versionCode 是 30201 + ABI 号 × 1000，
+  改小了新包装不上去
 - 按 ABI 分包：输出 <out>/mini-todo_<版本>_android-<abi>.apk
 - 签名（两种，最后都用 apksigner 核对每个包的证书 SHA-256 是不是正式证书，防止误用别的密钥签出没法升级的包）：
   - 本机：gradle 读 mobile/android/key.properties（不提交）直接签；`--require-release-key` 时没有它就失败
@@ -33,7 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MOBILE = ROOT / "mobile"
-CARGO_TOML = ROOT / "pc-gpui" / "Cargo.toml"
+VERSION_FILE = MOBILE / "VERSION"
 KEY_PROPERTIES = MOBILE / "android" / "key.properties"
 APK_DIR = MOBILE / "build" / "app" / "outputs" / "flutter-apk"
 
@@ -49,18 +50,14 @@ ABIS = {
 }
 
 
-def workspace_version() -> str:
-    section = None
-    for line in CARGO_TOML.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line.startswith("["):
-            section = line
-            continue
-        if section == "[workspace.package]":
-            m = re.match(r'version\s*=\s*"([^"]+)"', line)
-            if m:
-                return m.group(1)
-    sys.exit(f"{CARGO_TOML} 里没有 [workspace.package] version")
+def mobile_version() -> str:
+    """mobile/VERSION 的版本号（一行，如 `3.2.2` / `3.3.0-pre`）"""
+    if not VERSION_FILE.is_file():
+        sys.exit(f"没有 {VERSION_FILE}")
+    version = VERSION_FILE.read_text(encoding="utf-8").strip()
+    if not version:
+        sys.exit(f"{VERSION_FILE} 是空的")
+    return version
 
 
 def version_code(version: str) -> int:
@@ -177,7 +174,7 @@ def resign(apksigner: str, keystore: Path, apk: Path) -> None:
 def sign_only(out_dir: Path, keystore: Path) -> None:
     if not keystore.is_file():
         sys.exit(f"密钥库不存在：{keystore}")
-    version = workspace_version()
+    version = mobile_version()
     apks = sorted(out_dir.glob(f"mini-todo_{version}_android-*.apk"))
     if not apks:
         sys.exit(f"{out_dir} 下没有 mini-todo_{version}_android-*.apk")
@@ -214,7 +211,7 @@ def main() -> None:
     if unknown or not abis:
         sys.exit(f"未知 ABI：{unknown}（可选 {', '.join(ABIS)}）")
 
-    version = workspace_version()
+    version = mobile_version()
     code = version_code(version)
     print(f"版本 {version}，versionCode {code}（分包后再加 ABI 号 × 1000），ABI：{', '.join(abis)}")
     if args.require_release_key:

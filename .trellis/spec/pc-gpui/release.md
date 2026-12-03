@@ -6,7 +6,8 @@
 > `pc-gpui/scripts/macos/{bundle.sh,make-dmg.sh}`。
 > 3.0 起只发 GPUI 版：旧 Tauri 版（`pc/`）连同 `build.yml` / `pc-ci.yml` 已删除，`cloud-release.yml` 并入 `release.yml`。
 > macOS 包（universal dmg，§6）由任务 `10-16-macos-package` 恢复，首个版本 v3.0.2-pre；mac 是**预览平台**，构建失败不挡发布（§3）。
-> Android 手机版（`mobile/`，§7）由任务 `11-29-mobile-flutter` 加入：与 PC 同一个版本号、同一个 tag；构建失败同样不挡发布。
+> Android 手机版（`mobile/`，§7）由任务 `11-29-mobile-flutter` 加入，3.2.0 / 3.2.1 与 PC 同一个版本号、同一个 tag；
+> 2026-12-03 起**分开发布**：自己的版本号 `mobile/VERSION`、自己的 tag `mobile-v*`、自己的流水线 `release-mobile.yml`（§7.1），`release.yml` 不再出 APK。
 
 ---
 
@@ -18,8 +19,8 @@
 - exe 内的版本信息由 `crates/app/build.rs` 从 `CARGO_PKG_VERSION` 生成：数字四段取 `-` / `+` 之前的部分，字符串版本原样
 - mac 的 `Info.plist` 由 `pc-gpui/scripts/macos/bundle.sh` 从同一个 `[workspace.package] version` 读（awk），`CFBundleShortVersionString` /
   `CFBundleVersion` 取 `-` / `+` 之前的部分（`3.0.2-pre` → `3.0.2`，§6.2）；完整版本号由应用内关于页显示
-- 手机版（§7）也用这个版本号：`mobile/scripts/build_release.py` 读同一个 `[workspace.package] version`，传给 Flutter 的
-  `--build-name`（versionName）与 `--build-number`（versionCode = 主 × 10000 + 次 × 100 + 修订，所以次版本与修订号必须 < 100）
+- 手机版（§7）**不用**这个版本号：它的唯一来源是 `mobile/VERSION`（3.2.1 及以前与 PC 同号）。但 `mobile/rust/Cargo.lock` 里记着
+  core 的版本（core 继承工作区版本），改 PC 版本号后仍要在 `mobile/rust` 下 `cargo update -p mini-todo-core`（CI `--locked`）
 - cloud 有自己的版本（`cloud/Cargo.toml`），与 tag 无关，只进 cloud 资产名
 - **应用内更新日志** `pc-gpui/crates/app/assets/changelog.md`（编进程序，升级后第一次运行时弹出、设置 → 关于随时查看）必须有当前版本的段落：
   改版本号时把 `## 未发布` 改成 `## <version>（YYYY-MM-DD）`（没有「未发布」段落就新写一段，放在最上面），写法见文件头。
@@ -31,6 +32,8 @@
 - tag 含 `-`（如 `v3.0.0-pre`）→ GitHub pre-release；不含 → 正式版
 - 应用内更新检查走 `/releases/latest`（`crates/app/src/services/update_check.rs`），**它不返回 pre-release**：
   发预发布版不会提示已装正式版的用户升级
+- **Latest 只属于 PC 的正式版**：`release.yml` 的 publish 对正式版显式 `--latest`，`release-mobile.yml` 建 / 转正都 `--latest=false`。
+  手机版 release 若成了 Latest，已装的 PC（`mobile-v3.2.2` 在 `compare_versions` 里按 0 处理，不会误报）在下一个 PC 正式版前看不到任何更新提示
 - `compare_versions`（`crates/app/src/util/version.rs`，版本检查与更新日志共用）按 semver 认预发布：`3.0.0-pre < 3.0.0`、
   `2.5.0 < 3.0.0-pre`；装了预发布版的用户在正式版发布后能看到更新红点。改这个函数必须保留 `versions_compare_prerelease` 单测
 
@@ -41,18 +44,16 @@ push v* tag
   ├─ create-release   校验 tag = v<pc-gpui 版本> → 发布说明 → gh release create --draft [--prerelease]
   │                   发布说明：tag 的代码里有 `.github/release-notes/<tag>.md` 就用它，否则按上一个 v* tag 以来的提交生成占位
   │                   （release 已存在则原样沿用：不重建、不改 draft、不覆盖 notes）
-  ├─ plan             push = windows + macos + android + cloud-x86_64 + cloud-aarch64；dispatch = inputs.platforms 点名的
+  ├─ plan             push = windows + macos + cloud-x86_64 + cloud-aarch64；dispatch = inputs.platforms 点名的（android 报错，指向 release-mobile.yml）
   ├─ build-windows    cargo build --release -p mini-todo --locked → 便携 zip + NSIS 安装包 → gh release upload --clobber
   ├─ build-macos      macos-15（arm64）：cargo build --release -p mini-todo --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
   │                   → 再比一次 tag 与 Cargo.toml 版本 → bundle.sh（lipo + .app + ad-hoc 签名）→ make-dmg.sh → gh release upload --clobber
   ├─ build-cloud ×2   cloud cargo build --release --locked → tar.gz + .sha256 → gh release upload --clobber
-  ├─ build-android    ubuntu-24.04：Flutter（git clone 固定 tag）+ NDK + Rust Android 目标 → 再比一次 tag 与版本 →
-  │                   build_release.py（3 个 ABI，debug 签名，不碰 Secrets）→ 上传为作业产物
-  ├─ sign-android     另一台 runner，只稀疏检出签名脚本：Secrets 还原密钥库 → build_release.py --sign-only（apksigner 重新签名 +
-  │                   核对证书指纹）→ gh release upload --clobber
-  └─ publish          构建结束后（Windows / cloud 没有失败或取消；mac / Android 失败只出 warning）：下载全部资产 → SHA256SUMS.txt 上传 →
-                      （仅 push）gh release edit --draft=false --prerelease=<含 ->
+  └─ publish          构建结束后（Windows / cloud 没有失败或取消；mac 失败只出 warning）：下载全部资产 → SHA256SUMS.txt 上传 →
+                      （仅 push）gh release edit --draft=false --prerelease=<含 ->（正式版另加 --latest，§2）
 ```
+
+APK 不在这里出（§7.1 `release-mobile.yml`）；3.2.1 及以前的 `v*` release 里带着 APK。
 
 资产（`<ver>` 不带 `v`）：
 
@@ -62,7 +63,6 @@ push v* tag
 | `mini-todo_<ver>_x64-portable.zip` | 只有 `mini-todo.exe`（图标 / 字体 / SVG 都嵌在 exe 里） |
 | `mini-todo_<ver>_universal.dmg` | macOS 拖放安装镜像：`mini-todo.app`（arm64 + x86_64，ad-hoc 签名）+ `/Applications` 软链（§6）。名字格式同 2.5.0 的 `mini-todo_2.5.0_universal.dmg`；不再出 2.5.0 那个 `mini-todo_universal.app.tar.gz`（tauri-action 的副产物，没有 updater 用它） |
 | `minitodo-cloud-<cloud 版本>-linux-{x86_64,aarch64}.tar.gz` + `.sha256` | 云端 API + config 示例 + deploy + Skill |
-| `mini-todo_<ver>_android-{arm64-v8a,armeabi-v7a,x86_64}.apk` | 手机版，按 ABI 分包、正式密钥签名（§7）。真机下 arm64-v8a，老设备 armeabi-v7a，x86_64 给模拟器 |
 | `SHA256SUMS.txt` | release 全部资产的 SHA256（publish 生成，补建后重算，补上的 dmg 也在里面） |
 
 约定（违反就出错）：
@@ -76,8 +76,6 @@ push v* tag
   （**包括打包脚本**），`--clobber` 覆盖同名资产，publish 只重算 SHA256SUMS，不改 draft / prerelease。所以补建只能救偶发失败
   （runner / 网络 / hdiutil）；代码或打包脚本本身的问题要修好后发新版本
 - Windows 或 cloud 失败（或被取消）时 release 停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
-- **Android 失败也不挡发布**（新平台）：规则同下面的 macOS——publish 的 `if` 不看 `build-android` / `sign-android`，第一步对
-  "选了 android 但 `sign-android` 不是 success"出 warning；"至少一个平台成功"里算 `sign-android` 的 success。补建 `platforms=android`
 - **macOS 失败不挡发布**（PRD：mac 是预览平台）：`build-macos` 照常标红，publish 的 `if` 只排除 `build-windows` / `build-cloud` 的
   `failure` / `cancelled`，不看 `build-macos`；publish 第一步对"选了 macos 但 `build-macos` 不是 success"出一条 warning（并写进
   Job Summary），其余照常转正，release 里暂时没有 dmg。之后在该次运行上 Re-run failed jobs，或 `workflow_dispatch`
@@ -226,24 +224,47 @@ mini-todo.app/Contents/
 
 ## 7. Android 打包（`mobile/scripts/build_release.py`）
 
+### 7.1 单独发布（`release-mobile.yml`，2026-12-03 起）
+
+```
+push mobile-v* tag
+  ├─ create-release   校验 tag = mobile-v<mobile/VERSION> → 发布说明（.github/release-notes/<tag>.md，否则按上一个 mobile-v* tag
+  │                   ——第一次退回 v* tag——以来 mobile/、core、shared 的提交生成占位）→ gh release create --draft --latest=false
+  │                   [--prerelease：看版本号本身含不含 -，tag 前缀 mobile- 自带一个 -]
+  ├─ build-android    同下文：Flutter + NDK + Rust Android 目标 → 再比一次 tag 与 mobile/VERSION → build_release.py（debug 签名）→ 作业产物
+  ├─ sign-android     环境 android-release：稀疏检出 mobile/scripts + mobile/VERSION → --sign-only → gh release upload --clobber
+  └─ publish          sign-android 成功才跑：SHA256SUMS.txt → （仅 push）gh release edit --draft=false --prerelease=<> --latest=false
+```
+
+- 只有一个平台，失败就停在 draft（不像 PC 那样"mac 失败照常转正"）；`workflow_dispatch`（只有 `tag`）给已有的手机版 release 补建，
+  publish 只重算 SUMS、不碰 draft / prerelease / latest
+- **版本号只能往上走**：3.2.0 / 3.2.1 与 PC 同号发布过，已装用户的 versionCode 是 30201 + ABI 号 × 1000；`mobile/VERSION` 改小了新包装不上去
+- **不标 Latest**（§2）。手机版的应用内更新因此不用 `/releases/latest`，而是列 `/releases?per_page=30`，跳过草稿 / 预发布，在带可信 APK 资产的
+  release 里按版本号（`mobile-` 前缀去掉）取最大的（`mobile/lib/logic/update_logic.dart` 的 `selectLatestMobileRelease`）——PC 专用的 `v*` release
+  没有 APK、不参与，旧的同发 `v*` release 带 APK、照常参与。3.2.1 的手机版还在查 `/releases/latest`，看不到 `mobile-v*` 的发布（只能手动装一次）
+- 环境 `android-release` 必须放行 tag `mobile-v*`（下文「密钥放在环境」）
+- 发布说明写 `.github/release-notes/mobile-v<ver>.md`；release 标题「Mini-Todo 手机版 v<ver>」
+
+### 7.2 构建与签名
+
 - 构建：`flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm,android-x64 --build-name <ver>
   --build-number <code>`，产物改名为 `mini-todo_<ver>_android-<abi>.apk`。按 ABI 分包时 Flutter 给 versionCode 再加 ABI 号 × 1000
   （armeabi-v7a 1、arm64-v8a 2、x86_64 4），同一 ABI 的包随版本单调递增；预发布与正式版同号（正式版能覆盖安装预发布版）
-- 工具链版本（`release.yml` 与 `mobile-ci.yml` 两处一致）：Flutter 3.50.1（从官方仓库 git clone 对应 tag，不用第三方 action）、
+- 工具链版本（`release-mobile.yml` 与 `mobile-ci.yml` 两处一致）：Flutter 3.50.1（从官方仓库 git clone 对应 tag，不用第三方 action）、
   NDK 28.2.13676358（= Flutter 默认的 `ndkVersion`）、JDK 21（runner 的 `JAVA_HOME_21_X64`）、platform / build-tools 36。
   没有 Rust 缓存（没有对应的 cache-warm 作业），一次构建三个 ABI
 - **Maven Central 限流**：GitHub runner 的共享 IP 下载 Gradle 依赖时常收到 HTTP 429（v3.2.0 前第一次跑 mobile-ci 就遇到）。两道防线：
   `gradle/actions/setup-gradle` 缓存 `~/.gradle`（只在 main 上的 mobile-ci 写，`build-android` 只读）；`build_release.py` 发现构建输出里有
-  下载失败 / 429 时等 90 秒重试，最多 3 次（编译错误不重试）。都没救回来时就是 Android 构建失败（不挡发布），稍后 `platforms=android` 补建
+  下载失败 / 429 时等 90 秒重试，最多 3 次（编译错误不重试）。都没救回来时 release 停在 draft，稍后 Re-run failed jobs 或 workflow_dispatch 补建
 - **Flutter 引擎包只从 Flutter 仓库取**：`io.flutter:*`（各 ABI 的引擎、embedding）只在 `download.flutter.io`，但 Gradle 默认先问 Maven Central，
   一次 429 就整个失败（v3.2.0 第一次发版 armeabi-v7a / x86_64 的引擎包就这样缺了 APK，补建修好）。两个工作流都在构建前写一个 Gradle 初始化脚本
   `~/.gradle/init.d/flutter-artifacts.gradle`，用 `exclusiveContent` 把 `io.flutter` 限定到 Flutter 仓库（尊重 `FLUTTER_STORAGE_BASE_URL`）。
   写在工作流里而不是仓库文件里：补建时工作流取自 main、代码取自 tag，旧 tag 也用得上；两处逐字一致。mobile-ci 打三个 ABI，缓存里也有全部引擎包
 - **密钥放在环境 `android-release`**（`sign-android` 的 `environment:`）：环境只放行分支 `main`（workflow_dispatch 补建时 ref 是分支）与
-  tag `v*`，别的分支上的工作流（含改了工作流的 PR 分支）拿不到 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD`。
+  tag `mobile-v*`（`v*` 是与 PC 同发时期的规则），别的分支上的工作流（含改了工作流的 PR 分支）拿不到 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD`。
   Secrets 必须建成这个环境的 Environment secret（建成别的环境的读不到；仓库级 Secret 也读得到，但没有分支限制）
 - **签名与构建分开**：构建作业执行几百个 Rust / Gradle 依赖的构建脚本，不能让它们读到密钥库或口令 → `build-android` 没有任何 Secrets，
-  gradle 找不到 `key.properties` 时退回 debug 签名；`sign-android` 只稀疏检出 `mobile/scripts` 与 `pc-gpui/Cargo.toml`、不执行第三方代码，
+  gradle 找不到 `key.properties` 时退回 debug 签名；`sign-android` 只稀疏检出 `mobile/scripts` 与 `mobile/VERSION`、不执行第三方代码，
   `ANDROID_KEYSTORE_BASE64` 解码到 `$RUNNER_TEMP`（trap 删除），口令经环境变量 `ANDROID_KEYSTORE_PASSWORD` 交给 apksigner
   （`--ks-pass env:…`，不进命令行），`--v4-signing-enabled false`（minSdk 24 只要 v2 / v3，不留 `.idsig`）
 - **核对证书指纹**：脚本里写着正式证书的 SHA-256（`RELEASE_CERT_SHA256`，同 `mobile/README.md`），签完逐个 `apksigner verify --print-certs`
@@ -253,13 +274,15 @@ mini-todo.app/Contents/
 
 ## 8. 发版步骤
 
-1. 改 `pc-gpui/Cargo.toml` 版本 → `cargo update --workspace` → 写好 `.github/release-notes/v<ver>.md`（中文，版式照上一版）→
+PC 版（手机版的步骤见 §7.1 与 `mobile/README.md`「版本号与发布」）：
+
+1. 改 `pc-gpui/Cargo.toml` 版本 → `cargo update --workspace` → `mobile/rust` 下 `cargo update -p mini-todo-core`（§1）→
+   写好 `.github/release-notes/v<ver>.md`（中文，版式照上一版）→
    把 `pc-gpui/crates/app/assets/changelog.md` 的 `## 未发布` 改成 `## <ver>（发版日期）`（核对要点与发布说明一致，§1）→ `cargo test --workspace --locked` → 提交
 2. 推 main，等 `PC (GPUI) CI` 绿（含 macOS 作业）；`Cache warm` 会因 `Cargo.lock` 变化触发，等它跑完发版能命中缓存
 3. `git tag v<ver> && git push origin v<ver>` → `Release` 运行：`gh run list --workflow Release --limit 3`
    （同一 tag 出现多份运行时它们会排队，必要时 `gh run cancel` 多余的）
-4. 跑完后核对资产（setup.exe、portable.zip、universal.dmg、android ×3、cloud ×2 + .sha256、SHA256SUMS.txt）与 pre-release 标记。
-   Android 失败时同 mac：多半是 Secrets 没配 / 配错（`sign-android` 的日志写着），修好后 `gh workflow run Release -f tag=v<ver> -f platforms=android`
+4. 跑完后核对资产（setup.exe、portable.zip、universal.dmg、cloud ×2 + .sha256、SHA256SUMS.txt）、pre-release 标记，正式版是 Latest。
    mac 失败时 release 已经转正但没有 dmg：publish 的 warning / Job Summary 写着原因；偶发失败就 Re-run failed jobs 或
    `gh workflow run Release -f tag=v<ver> -f platforms=macos`，代码问题修好后发新版本，并在 release notes 里写明本版暂无 mac 包
 5. `gh release edit v<ver> --notes-file -` 改写中文 release notes（自动生成的只是 commit 列表占位；mac 段落按 §6.5）

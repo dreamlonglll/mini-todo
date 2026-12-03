@@ -11,7 +11,10 @@ import 'package:mini_todo/services/app_updater.dart';
 import 'package:mini_todo/services/update_installer.dart';
 
 class FakeInstaller implements UpdateInstaller {
-  FakeInstaller(this.cacheDir, {this.abis = const ['arm64-v8a', 'armeabi-v7a']});
+  FakeInstaller(
+    this.cacheDir, {
+    this.abis = const ['arm64-v8a', 'armeabi-v7a'],
+  });
 
   final Directory cacheDir;
   List<String> abis;
@@ -94,20 +97,23 @@ class FakeTransport implements UpdateTransport {
   void close() {}
 }
 
-String _releaseJson({
+/// GitHub `/releases` 里的一条 Release（手机版：带 arm64 APK 与 SHA256SUMS.txt）
+Map<String, Object?> _release({
   required String tag,
   required String baseUrl,
   required int apkSize,
   String? apkDigest,
   bool includeSums = true,
   bool includeArm64 = true,
+  bool prerelease = false,
 }) {
+  final version = releaseVersionOfTag(tag).replaceFirst('v', '');
   final assets = <Map<String, Object?>>[
     if (includeArm64)
       {
-        'name': 'mini-todo_${tag.replaceFirst('v', '')}_android-arm64-v8a.apk',
+        'name': 'mini-todo_${version}_android-arm64-v8a.apk',
         'browser_download_url':
-            '$baseUrl/mini-todo_${tag.replaceFirst('v', '')}_android-arm64-v8a.apk',
+            '$baseUrl/mini-todo_${version}_android-arm64-v8a.apk',
         'size': apkSize,
         'digest': ?apkDigest,
       },
@@ -118,13 +124,34 @@ String _releaseJson({
         'size': 128,
       },
   ];
-  return jsonEncode({
+  return {
     'tag_name': tag,
     'html_url': '$baseUrl/releases/tag/$tag',
     'body': '## 更新内容\n- 应用内更新',
+    'draft': false,
+    'prerelease': prerelease,
     'assets': assets,
-  });
+  };
 }
+
+/// 只有一条 Release 的 `/releases` 响应
+String _releaseJson({
+  required String tag,
+  required String baseUrl,
+  required int apkSize,
+  String? apkDigest,
+  bool includeSums = true,
+  bool includeArm64 = true,
+}) => jsonEncode([
+  _release(
+    tag: tag,
+    baseUrl: baseUrl,
+    apkSize: apkSize,
+    apkDigest: apkDigest,
+    includeSums: includeSums,
+    includeArm64: includeArm64,
+  ),
+]);
 
 void main() {
   late Directory tempDir;
@@ -153,8 +180,9 @@ void main() {
     expect(devUpdater.hasUpdate, isFalse);
     devUpdater.dispose();
 
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
-    transport.texts[kLatestReleaseApiUrl] = _releaseJson(
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    transport.texts[kReleasesApiUrl] = _releaseJson(
       tag: 'v3.3.0',
       baseUrl: base,
       apkSize: 1024,
@@ -182,18 +210,85 @@ void main() {
     offlineUpdater.dispose();
   });
 
+  test('手机版与 PC 分开发布：只看带 APK 的正式版，PC 专用版本与预发布不提示', () async {
+    const gh = 'https://github.com/dreamlonglll/mini-todo/releases/download';
+    final releases = jsonEncode([
+      // 最新的是 PC 专用版本（只有 exe）：手机版忽略
+      {
+        'tag_name': 'v3.3.0',
+        'html_url':
+            'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
+        'body': 'PC',
+        'draft': false,
+        'prerelease': false,
+        'assets': [
+          {
+            'name': 'mini-todo_3.3.0_x64-setup.exe',
+            'browser_download_url': '$gh/v3.3.0/mini-todo_3.3.0_x64-setup.exe',
+            'size': 10000000,
+          },
+        ],
+      },
+      _release(
+        tag: 'mobile-v3.4.0-pre',
+        baseUrl: '$gh/mobile-v3.4.0-pre',
+        apkSize: 1024,
+        prerelease: true,
+      ),
+      _release(
+        tag: 'mobile-v3.2.2',
+        baseUrl: '$gh/mobile-v3.2.2',
+        apkSize: 1024,
+      ),
+      // 3.2.1 及以前 PC 与手机同一个 tag
+      _release(tag: 'v3.2.1', baseUrl: '$gh/v3.2.1', apkSize: 1024),
+    ]);
+    final transport = FakeTransport()..texts[kReleasesApiUrl] = releases;
+    final installer = FakeInstaller(tempDir);
+
+    final oldClient = AppUpdateController(
+      installer: installer,
+      transport: transport,
+      currentVersionProvider: () => '3.2.1',
+    );
+    addTearDown(oldClient.dispose);
+    final outcome = await oldClient.checkNow();
+    expect(outcome.status, UpdateCheckStatus.updateAvailable);
+    expect(oldClient.availableUpdate?.release.tagName, 'mobile-v3.2.2');
+    expect(oldClient.availableUpdate?.release.version, 'v3.2.2');
+    expect(
+      oldClient.availableUpdate?.apkAsset?.name,
+      'mini-todo_3.2.2_android-arm64-v8a.apk',
+    );
+
+    final current = AppUpdateController(
+      installer: installer,
+      transport: transport,
+      currentVersionProvider: () => '3.2.2',
+    );
+    addTearDown(current.dispose);
+    expect(
+      (await current.checkNow()).status,
+      UpdateCheckStatus.upToDate,
+      reason: 'PC 的 v3.3.0 没有 APK、mobile-v3.4.0-pre 是预发布，都不算手机版新版本',
+    );
+  });
+
   test('下载校验、清理旧包、权限不足后授权恢复自动复用缓存安装', () async {
     final apkBytes = List<int>.generate(2048, (i) => i % 251);
     final apkHash = sha256.convert(apkBytes).toString().toLowerCase();
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     const apkName = 'mini-todo_3.3.0_android-arm64-v8a.apk';
 
     // 预置一个旧版缓存包，验证下载新包后会清理
-    final oldApk = File('${tempDir.path}${Platform.pathSeparator}mini-todo_3.1.0_android-arm64-v8a.apk');
+    final oldApk = File(
+      '${tempDir.path}${Platform.pathSeparator}mini-todo_3.1.0_android-arm64-v8a.apk',
+    );
     await oldApk.writeAsString('old');
 
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = _releaseJson(
+      ..texts[kReleasesApiUrl] = _releaseJson(
         tag: 'v3.3.0',
         baseUrl: base,
         apkSize: apkBytes.length,
@@ -230,11 +325,12 @@ void main() {
 
   test('SHA-256 不一致或缺少校验信息时拒绝安装并删除临时文件', () async {
     final apkBytes = utf8.encode('fake-apk-payload');
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     const apkName = 'mini-todo_3.3.0_android-arm64-v8a.apk';
 
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = _releaseJson(
+      ..texts[kReleasesApiUrl] = _releaseJson(
         tag: 'v3.3.0',
         baseUrl: base,
         apkSize: apkBytes.length,
@@ -261,12 +357,13 @@ void main() {
   test('取消下载回到 available 状态', () async {
     final apkBytes = utf8.encode('cancel-me');
     final apkHash = sha256.convert(apkBytes).toString().toLowerCase();
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     const apkName = 'mini-todo_3.3.0_android-arm64-v8a.apk';
 
     final transport = FakeTransport()
       ..pauseDownload = Completer<void>()
-      ..texts[kLatestReleaseApiUrl] = _releaseJson(
+      ..texts[kReleasesApiUrl] = _releaseJson(
         tag: 'v3.3.0',
         baseUrl: base,
         apkSize: apkBytes.length,
@@ -305,7 +402,7 @@ void main() {
     final base = 'http://127.0.0.1:${server.port}';
 
     server.listen((req) async {
-      if (req.uri.path == '/releases/latest') {
+      if (req.uri.path == '/releases') {
         req.response
           ..headers.contentType = ContentType.json
           ..write(
@@ -340,7 +437,7 @@ void main() {
     final updater = AppUpdateController(
       installer: installer,
       currentVersionProvider: () => '3.2.0',
-      latestReleaseUri: Uri.parse('$base/releases/latest'),
+      releasesUri: Uri.parse('$base/releases?per_page=30'),
       allowInsecureLocalhost: true,
     );
     addTearDown(updater.dispose);

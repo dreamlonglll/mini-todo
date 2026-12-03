@@ -1,0 +1,315 @@
+name: Release (mobile)
+
+# 手机版（mobile/，Flutter + mini-todo-core）的发布流水线，与 PC 的 release.yml 分开：推 `mobile-v*` tag 触发，只出 APK，
+# PC（Windows / macOS）与 cloud 不重新构建、不升级。
+# - 版本号唯一来源 `mobile/VERSION`（一行，如 `3.2.2`）；tag 必须等于 `mobile-v<版本>`，否则直接失败。
+#   ⚠️ 手机版的版本号只能往上走：3.2.1 及以前与 PC 同一个 `v*` tag 发布过，已装用户的 versionCode 是 30201（+ ABI 号 × 1000），
+#   改小了新包装不上去（versionCode 规则见 mobile/scripts/build_release.py）
+# - create-release：发布说明用 tag 代码里的 `.github/release-notes/<tag>.md`（没有就按提交生成占位）→ 建成 draft
+#   （版本号含 `-` 标 pre-release）。**一律 `--latest=false`**：GitHub 的 Latest 留给 PC —— 已装的 PC 各版本只看
+#   `/releases/latest`，手机版 Release 成了 Latest 时 PC 用户在下一个 PC 版本发布前看不到更新提示（`mobile-v…` 这种 tag 在 PC 的
+#   版本比较里是 0，不会误报，但会挡住真正的 PC 新版本）。手机版自己列 `/releases` 找带 APK 的最新正式版（mobile/lib/logic/update_logic.dart）
+# - build-android → sign-android：构建作业不碰任何 Secrets（构建期会执行几百个 Rust / Gradle 依赖的构建脚本），打出 debug 签名的包；
+#   签名作业在另一台 runner 上只跑本仓库的签名脚本与 SDK 自带的 apksigner：Secrets 还原正式密钥库、重新签名、核对证书指纹，再上传
+# - publish：对 release 的全部资产算 SHA256SUMS.txt 上传，再把 draft 转正（仍然 `--latest=false`）。Android 是这里唯一的平台，
+#   构建或签名失败时 release 停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
+# - 资产名同以前随 PC 发布时：`mini-todo_<版本>_android-<abi>.apk`（arm64-v8a / armeabi-v7a / x86_64）+ `SHA256SUMS.txt`
+#
+# 手动触发（workflow_dispatch）= 给**已存在**的手机版 release 补建 APK：不新建 release、不生成 changelog，从 inputs.tag 的代码构建，
+# `--clobber` 覆盖同名资产，publish 只重算 SHA256SUMS.txt，不碰 draft / prerelease / latest。工作流取自触发时选的分支，代码取自 tag。
+#
+# 安全口径与 release.yml 相同：顶层只给 contents: read，写 release 的作业各自提权；checkout 不把 token 落进 .git/config；
+# 所有 action 钉 commit SHA（行尾注释是原 tag）。签名作业的环境 `android-release` 必须放行 tag `mobile-v*`
+# （Settings → Environments → android-release → Deployment branches and tags），否则签名作业拿不到密钥、直接被拒。
+
+on:
+  push:
+    tags:
+      - 'mobile-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已存在的手机版 release tag（如 mobile-v3.2.2），APK 从该 tag 的代码重新构建'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# 同一个 tag 只跑一份（GitHub 偶尔把同一次 tag push 重复投递成多次运行），后到的排队
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  # push 事件是被推的 tag；手动补建是 inputs.tag（手动触发时 github.ref_name 是分支名）
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  create-release:
+    # 手动补建时 release 已经在了，跳过；下游作业的 if 把 skipped 视同成功
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag matches mobile/VERSION
+        shell: bash
+        run: |
+          VERSION=$(tr -d '[:space:]' < mobile/VERSION)
+          echo "mobile version: $VERSION, tag: $RELEASE_TAG"
+          if [ -z "$VERSION" ] || [ "mobile-v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 mobile/VERSION 的版本 mobile-v$VERSION 不一致：先改 mobile/VERSION 再打 tag"
+            exit 1
+          fi
+
+      - name: Generate changelog
+        shell: bash
+        run: |
+          # 仓库里有写好的发布说明（.github/release-notes/<tag>.md，随 tag 的代码一起）就直接用，否则按提交生成占位
+          NOTES_FILE=".github/release-notes/${RELEASE_TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            echo "release notes: $NOTES_FILE"
+            cp "$NOTES_FILE" "$RUNNER_TEMP/release-notes.md"
+            exit 0
+          fi
+          # 基线 = 本 tag 父提交上最近的手机版 tag；还没有（第一次单独发布）时退回最近的 v* tag
+          # （3.2.1 及以前手机版随 PC 的 v* tag 发布）。只列跟手机版有关的目录的提交
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'mobile-v*' "${RELEASE_TAG}^" 2>/dev/null \
+            || git describe --tags --abbrev=0 --match 'v*' "${RELEASE_TAG}^" 2>/dev/null || true)
+          if [ -z "$PREV_TAG" ]; then
+            RANGE="$RELEASE_TAG"
+          else
+            RANGE="${PREV_TAG}..${RELEASE_TAG}"
+          fi
+          echo "changelog range: $RANGE"
+          LOGS=$(git log "$RANGE" --pretty=format:"- %s" --no-merges -- mobile pc-gpui/crates/core shared)
+          {
+            echo "## 更新内容"
+            echo ""
+            echo "$LOGS"
+            echo ""
+          } > "$RUNNER_TEMP/release-notes.md"
+
+      # 在同一次运行上 Re-run all jobs 时 release 已经在了：原样沿用（不重建、不改 draft、不覆盖 notes）
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::notice::release $RELEASE_TAG 已存在，沿用"
+            exit 0
+          fi
+          VERSION="${RELEASE_TAG#mobile-v}"
+          flags=(--draft --verify-tag --latest=false --title "Mini-Todo 手机版 v$VERSION"
+                 --notes-file "$RUNNER_TEMP/release-notes.md")
+          # 预发布看版本号本身（tag 前缀 mobile- 自带一个 -）
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$RELEASE_TAG" "${flags[@]}"
+
+  # 手机版构建：不碰任何 Secrets，产出 debug 签名的包交给 sign-android。不用 Rust 缓存（没有对应的预热作业）
+  build-android:
+    name: Android build (mobile)
+    needs: [create-release]
+    # 手动补建时 create-release 是 skipped：显式写状态函数（!cancelled()）才能覆盖默认的 success()，再自己放行 skipped
+    if: >-
+      !cancelled() &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # 与 mobile/README.md、mobile-ci.yml 一致：Flutter stable 版本与它默认的 ndkVersion（升级 Flutter 时一起改）
+      FLUTTER_VERSION: '3.50.1'
+      NDK_VERSION: '28.2.13676358'
+    steps:
+      # 按 tag 检出而不是触发 sha：手动补建时触发 sha 是分支 HEAD，产物必须出自该版本的代码
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install Rust stable (Android targets)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      # 直接从 Flutter 官方仓库取固定版本的 stable（不经第三方 action）
+      - name: Install Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      # Gradle 依赖缓存：只读 mobile-ci.yml 在 main 上存的那份（runner 的共享 IP 常被 Maven Central 限流 429；
+      # 没命中时照常联网，build_release.py 遇到下载失败会等一会儿重试）
+      - name: Gradle cache (read-only)
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+        with:
+          cache-read-only: true
+
+      # Flutter 引擎包（io.flutter:*）只在 Flutter 自己的仓库里，但 Gradle 默认会先去 Maven Central 查：那边常对 runner 限流（429），
+      # 一次 429 就让整个构建失败（v3.2.0 第一次发版就因此缺了 APK）。用初始化脚本把 io.flutter 限定到 Flutter 仓库。
+      # ⚠️ 与 mobile-ci.yml 同名步骤逐字一致；写在工作流里而不是仓库文件里：手动补建时工作流取自 main、代码取自 tag，旧 tag 也能用上
+      - name: Gradle init script (io.flutter only from Flutter storage)
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/flutter-artifacts.gradle <<'EOF'
+          def flutterStorage = (System.getenv('FLUTTER_STORAGE_BASE_URL') ?: 'https://storage.googleapis.com') + '/download.flutter.io'
+          allprojects {
+              // 只管应用自己的构建（android/）：flutter_tools 的插件构建（includeBuild）用 FAIL_ON_PROJECT_REPOS，加项目仓库会报错
+              if (gradle.parent != null || rootProject.name != 'android') return
+              repositories {
+                  exclusiveContent {
+                      forRepository { maven { url = uri(flutterStorage) } }
+                      filter { includeGroup 'io.flutter' }
+                  }
+              }
+          }
+          EOF
+
+      - name: Android SDK / NDK / JDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+
+      - name: Build APKs (debug-signed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 手动补建时 create-release 被跳过、tag 与版本号的校验没跑：这里再比一次
+          VERSION=$(tr -d '[:space:]' < mobile/VERSION)
+          if [ "mobile-v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 mobile/VERSION 的版本 $VERSION 不一致"
+            exit 1
+          fi
+          flutter --version
+          python3 mobile/scripts/build_release.py --out dist
+          ls -la dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-apks-debug-signed
+          path: dist/mini-todo_*_android-*.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  # 手机版签名与上传：只检出签名脚本，不执行任何第三方构建代码；密钥库只在这一步的临时目录里存在
+  sign-android:
+    name: Android sign & upload (mobile)
+    needs: [build-android]
+    if: ${{ !cancelled() && needs.build-android.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # 密钥库的 Secrets 放在这个环境里，环境只放行分支 main（手动补建）与 tag v* / mobile-v*，
+    # 别的分支上的工作流（含改了工作流的分支）拿不到正式密钥
+    environment: android-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+          sparse-checkout: |
+            mobile/scripts
+            mobile/VERSION
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-apks-debug-signed
+          path: dist
+
+      # Secrets（环境 android-release）：ANDROID_KEYSTORE_BASE64（密钥库文件的 base64）、ANDROID_KEYSTORE_PASSWORD
+      # （密钥库口令 = 密钥口令），配置方法见 mobile/README.md「release 签名」。脚本核对证书指纹，用错密钥直接失败
+      - name: Sign with the release key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::没有配置 Secrets ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD（见 mobile/README.md「release 签名」）"
+            exit 1
+          fi
+          ks="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$ks"
+          python3 mobile/scripts/build_release.py --sign-only --keystore "$ks" --out dist
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/mini-todo_*_android-*.apk)
+          if [ "${#files[@]}" -ne 3 ]; then
+            echo "::error::dist/ 下应有 3 个 APK（arm64-v8a / armeabi-v7a / x86_64），实际：${files[*]:-<none>}"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  # 签名上传成功后：对 release 的全部资产算 SHA256 → SHA256SUMS.txt 覆盖上传（手机版应用内更新靠它校验 APK）；
+  # push 路径再把 draft 转正，仍然不标 Latest。手动补建只重算校验和
+  publish:
+    needs: [create-release, sign-android]
+    if: >-
+      !cancelled() && needs.sign-android.result == 'success' &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Generate & upload SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          export LC_ALL=C
+          dir="$RUNNER_TEMP/assets"
+          mkdir -p "$dir"
+          gh release download "$RELEASE_TAG" --dir "$dir"
+          # 上一轮的校验和文件不算在内（手动补建时它已经在 release 里了）
+          rm -f "$dir/SHA256SUMS.txt"
+          cd "$dir"
+          shopt -s nullglob
+          files=(*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::release $RELEASE_TAG 没有任何资产"
+            exit 1
+          fi
+          sha256sum -- "${files[@]}" > "$RUNNER_TEMP/SHA256SUMS.txt"
+          cat "$RUNNER_TEMP/SHA256SUMS.txt"
+          gh release upload "$RELEASE_TAG" "$RUNNER_TEMP/SHA256SUMS.txt" --clobber
+
+      - name: Publish release (not Latest)
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION="${RELEASE_TAG#mobile-v}"
+          case "$VERSION" in
+            *-*) pre=true ;;
+            *) pre=false ;;
+          esac
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$pre" --latest=false

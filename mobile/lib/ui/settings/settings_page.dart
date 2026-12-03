@@ -24,7 +24,7 @@ import '../theme.dart';
 import 'reminder_settings.dart';
 import 'update_settings.dart';
 
-/// 版本号：构建时的 `--build-name`（发版由 mobile/scripts/build_release.py 按 pc-gpui 的版本号传入，与 PC 同一个版本号），
+/// 版本号：构建时的 `--build-name`（发版由 mobile/scripts/build_release.py 按 mobile/VERSION 传入，手机版自己的版本号），
 /// 没传时是 pubspec.yaml 的 version（开发构建）
 String get appVersion => appBuildName ?? '开发版';
 

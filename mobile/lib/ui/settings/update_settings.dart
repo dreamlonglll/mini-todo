@@ -74,7 +74,7 @@ class UpdateAboutRows extends StatelessWidget {
                     borderRadius: BorderRadius.circular(Radii.pill),
                   ),
                   child: Text(
-                    '新版本 ${formatVersionTag(update.release.tagName)}',
+                    '新版本 ${formatVersionTag(update.release.version)}',
                     style: const TextStyle(
                       fontSize: FontSizes.small,
                       fontWeight: FontWeight.w600,
@@ -180,7 +180,7 @@ class _UpdateActionTile extends StatelessWidget {
     }
 
     if (update != null) {
-      final tag = formatVersionTag(update.release.tagName);
+      final tag = formatVersionTag(update.release.version);
       final (String subtitle, Color dotColor, String action) =
           updater.hasDownloadedApk
           ? updater.needsInstallPermission
@@ -323,7 +323,7 @@ class _UpdateBottomSheet extends StatelessWidget {
           );
         }
 
-        final tag = formatVersionTag(update.release.tagName);
+        final tag = formatVersionTag(update.release.version);
         final apk = update.apkAsset;
         final metaParts = <String>[
           '当前 ${updater.currentVersionLabel}',

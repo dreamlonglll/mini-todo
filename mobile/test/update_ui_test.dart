@@ -43,20 +43,25 @@ void main() {
   });
 
   testWidgets('首页：启动检测到适配本机的新版本时设置图标提示有新版本', (tester) async {
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = jsonEncode({
-        'tag_name': 'v3.3.0',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
-        'body': '- 修复同步体验',
-        'assets': [
-          {
-            'name': 'mini-todo_3.3.0_android-arm64-v8a.apk',
-            'browser_download_url': '$base/mini-todo_3.3.0_android-arm64-v8a.apk',
-            'size': 27400000,
-          },
-        ],
-      });
+      ..texts[kReleasesApiUrl] = jsonEncode([
+        {
+          'tag_name': 'v3.3.0',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
+          'body': '- 修复同步体验',
+          'assets': [
+            {
+              'name': 'mini-todo_3.3.0_android-arm64-v8a.apk',
+              'browser_download_url':
+                  '$base/mini-todo_3.3.0_android-arm64-v8a.apk',
+              'size': 27400000,
+            },
+          ],
+        },
+      ]);
     final updater = AppUpdateController(
       installer: FakeInstaller(tempDir),
       transport: transport,
@@ -71,16 +76,20 @@ void main() {
   testWidgets('设置页：已是最新时提示；有新版本时弹窗下载校验并调起安装', (tester) async {
     final apkBytes = utf8.encode('valid-apk-data');
     final apkHash = sha256.convert(apkBytes).toString().toLowerCase();
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     const apkName = 'mini-todo_3.3.0_android-arm64-v8a.apk';
 
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = jsonEncode({
-        'tag_name': 'v3.2.0',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.2.0',
-        'body': '',
-        'assets': const [],
-      });
+      ..texts[kReleasesApiUrl] = jsonEncode([
+        {
+          'tag_name': 'v3.2.0',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.2.0',
+          'body': '',
+          'assets': const [],
+        },
+      ]);
     final installer = FakeInstaller(tempDir);
     final updater = AppUpdateController(
       installer: installer,
@@ -105,23 +114,26 @@ void main() {
 
     // 远端发布新版本后再次点击检查更新
     transport
-      ..texts[kLatestReleaseApiUrl] = jsonEncode({
-        'tag_name': 'v3.3.0',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
-        'body': '- 新增应用内升级',
-        'assets': [
-          {
-            'name': apkName,
-            'browser_download_url': '$base/$apkName',
-            'size': apkBytes.length,
-          },
-          {
-            'name': 'SHA256SUMS.txt',
-            'browser_download_url': '$base/SHA256SUMS.txt',
-            'size': 128,
-          },
-        ],
-      })
+      ..texts[kReleasesApiUrl] = jsonEncode([
+        {
+          'tag_name': 'v3.3.0',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
+          'body': '- 新增应用内升级',
+          'assets': [
+            {
+              'name': apkName,
+              'browser_download_url': '$base/$apkName',
+              'size': apkBytes.length,
+            },
+            {
+              'name': 'SHA256SUMS.txt',
+              'browser_download_url': '$base/SHA256SUMS.txt',
+              'size': 128,
+            },
+          ],
+        },
+      ])
       ..texts['$base/SHA256SUMS.txt'] = '$apkHash  $apkName\n'
       ..files['$base/$apkName'] = apkBytes;
 
@@ -143,27 +155,31 @@ void main() {
   testWidgets('设置页：缺少安装权限时引导前往系统设置并支持跳转发布页', (tester) async {
     final apkBytes = utf8.encode('perm-test-apk');
     final apkHash = sha256.convert(apkBytes).toString().toLowerCase();
-    const base = 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
+    const base =
+        'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0';
     const apkName = 'mini-todo_3.3.0_android-arm64-v8a.apk';
 
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = jsonEncode({
-        'tag_name': 'v3.3.0',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
-        'body': '- 权限测试',
-        'assets': [
-          {
-            'name': apkName,
-            'browser_download_url': '$base/$apkName',
-            'size': apkBytes.length,
-          },
-          {
-            'name': 'SHA256SUMS.txt',
-            'browser_download_url': '$base/SHA256SUMS.txt',
-            'size': 128,
-          },
-        ],
-      })
+      ..texts[kReleasesApiUrl] = jsonEncode([
+        {
+          'tag_name': 'v3.3.0',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
+          'body': '- 权限测试',
+          'assets': [
+            {
+              'name': apkName,
+              'browser_download_url': '$base/$apkName',
+              'size': apkBytes.length,
+            },
+            {
+              'name': 'SHA256SUMS.txt',
+              'browser_download_url': '$base/SHA256SUMS.txt',
+              'size': 128,
+            },
+          ],
+        },
+      ])
       ..texts['$base/SHA256SUMS.txt'] = '$apkHash  $apkName\n'
       ..files['$base/$apkName'] = apkBytes;
     final installer = FakeInstaller(tempDir)..installGranted = false;
@@ -210,21 +226,24 @@ void main() {
     );
   });
 
-  testWidgets('设置页：该版本无适配 APK 时明确提示并可前往发布页', (tester) async {
+  testWidgets('设置页：该版本无适配本机 ABI 的 APK 时明确提示并可前往发布页', (tester) async {
+    // 只有模拟器用的 x86_64 包，设备是 arm64 / armeabi-v7a
     final transport = FakeTransport()
-      ..texts[kLatestReleaseApiUrl] = jsonEncode({
-        'tag_name': 'v3.3.0',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
-        'body': '- 仅桌面端先发布',
-        'assets': [
-          {
-            'name': 'mini-todo_3.3.0_x64-setup.exe',
-            'browser_download_url':
-                'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0/mini-todo_3.3.0_x64-setup.exe',
-            'size': 10000000,
-          },
-        ],
-      });
+      ..texts[kReleasesApiUrl] = jsonEncode([
+        {
+          'tag_name': 'v3.3.0',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.3.0',
+          'body': '- 只有模拟器包',
+          'assets': [
+            {
+              'name': 'mini-todo_3.3.0_android-x86_64.apk',
+              'browser_download_url': 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.3.0/mini-todo_3.3.0_android-x86_64.apk',
+              'size': 29300000,
+            },
+          ],
+        },
+      ]);
     final services = FakeServices();
     final updater = AppUpdateController(
       installer: FakeInstaller(tempDir),

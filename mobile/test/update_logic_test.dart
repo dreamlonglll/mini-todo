@@ -53,7 +53,10 @@ void main() {
 
   group('安全校验', () {
     test('APK 文件名与 GitHub URL 白名单', () {
-      expect(isSafeApkFileName('mini-todo_3.2.1_android-arm64-v8a.apk'), isTrue);
+      expect(
+        isSafeApkFileName('mini-todo_3.2.1_android-arm64-v8a.apk'),
+        isTrue,
+      );
       expect(isSafeApkFileName('../evil.apk'), isFalse);
       expect(isSafeApkFileName('sub/a.apk'), isFalse);
       expect(isSafeApkFileName('a..b.apk'), isFalse);
@@ -61,13 +64,17 @@ void main() {
 
       expect(
         isTrustedGithubUri(
-          Uri.parse('https://api.github.com/repos/dreamlonglll/mini-todo/releases/latest'),
+          Uri.parse(
+            'https://api.github.com/repos/dreamlonglll/mini-todo/releases?per_page=30',
+          ),
         ),
         isTrue,
       );
       expect(
         isTrustedGithubUri(
-          Uri.parse('https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/a.apk'),
+          Uri.parse(
+            'https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/a.apk',
+          ),
         ),
         isTrue,
       );
@@ -77,10 +84,7 @@ void main() {
         ),
         isTrue,
       );
-      expect(
-        isTrustedGithubUri(Uri.parse('http://github.com/a.apk')),
-        isFalse,
-      );
+      expect(isTrustedGithubUri(Uri.parse('http://github.com/a.apk')), isFalse);
       expect(
         isTrustedGithubUri(Uri.parse('https://evil.example.com/a.apk')),
         isFalse,
@@ -164,28 +168,38 @@ void main() {
       expect(matched?.matchedAbi, isNull);
     });
 
-    test('解析最新 Release JSON 与 SHA256SUMS.txt', () {
-      final json = jsonEncode({
-        'tag_name': 'v3.2.1',
-        'html_url': 'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.2.1',
-        'body': '## 更新内容\n- 支持应用内升级',
-        'assets': [
-          {
-            'name': 'mini-todo_3.2.1_android-arm64-v8a.apk',
-            'browser_download_url':
-                'https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/mini-todo_3.2.1_android-arm64-v8a.apk',
-            'size': 27400000,
-            'digest': 'sha256:${'A' * 64}',
-          },
-          {
-            'name': 'SHA256SUMS.txt',
-            'browser_download_url':
-                'https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/SHA256SUMS.txt',
-            'size': 200,
-          },
-        ],
-      });
-      final release = parseLatestReleaseJson(json);
+    test('解析 Release 列表 JSON 与 SHA256SUMS.txt', () {
+      final json = jsonEncode([
+        {
+          'tag_name': 'v3.2.1',
+          'html_url':
+              'https://github.com/dreamlonglll/mini-todo/releases/tag/v3.2.1',
+          'body': '## 更新内容\n- 支持应用内升级',
+          'draft': false,
+          'prerelease': false,
+          'assets': [
+            {
+              'name': 'mini-todo_3.2.1_android-arm64-v8a.apk',
+              'browser_download_url': 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/mini-todo_3.2.1_android-arm64-v8a.apk',
+              'size': 27400000,
+              'digest': 'sha256:${'A' * 64}',
+            },
+            {
+              'name': 'SHA256SUMS.txt',
+              'browser_download_url': 'https://github.com/dreamlonglll/mini-todo/releases/download/v3.2.1/SHA256SUMS.txt',
+              'size': 200,
+            },
+          ],
+        },
+        // 预发布、草稿、坏数据都跳过
+        {'tag_name': 'v3.3.0-pre', 'prerelease': true, 'assets': const []},
+        {'tag_name': 'v3.3.0', 'draft': true, 'assets': const []},
+        {'tag_name': 42, 'assets': const []},
+        'not-a-release',
+      ]);
+      final releases = parseReleaseListJson(json);
+      expect(releases, hasLength(1));
+      final release = releases.single;
       expect(release.tagName, 'v3.2.1');
       expect(release.body, contains('支持应用内升级'));
       expect(parseAssetDigestSha256(release.assets.first.digest), 'a' * 64);
@@ -200,6 +214,88 @@ void main() {
         'a' * 64,
       );
       expect(parseSha256ForFile(sums, 'not-found.apk'), isNull);
+    });
+
+    test('Release 列表整体不是数组时报错', () {
+      expect(
+        () => parseReleaseListJson('{"tag_name":"v3.2.1"}'),
+        throwsFormatException,
+      );
+      expect(() => parseReleaseListJson('<html>'), throwsFormatException);
+    });
+  });
+
+  group('手机版 Release 挑选（与 PC 分开发布）', () {
+    ReleaseInfo release(String tag, List<String> assetNames) => ReleaseInfo(
+      tagName: tag,
+      htmlUrl: 'https://github.com/dreamlonglll/mini-todo/releases/tag/$tag',
+      body: '',
+      assets: [
+        for (final name in assetNames)
+          ReleaseAsset(
+            name: name,
+            downloadUrl:
+                'https://github.com/dreamlonglll/mini-todo/releases/download/$tag/$name',
+            size: 1,
+          ),
+      ],
+    );
+
+    test('tag 去掉 mobile- 前缀得到版本号', () {
+      expect(releaseVersionOfTag('mobile-v3.2.2'), 'v3.2.2');
+      expect(releaseVersionOfTag('Mobile-v3.2.2-pre'), 'v3.2.2-pre');
+      expect(releaseVersionOfTag('v3.2.1'), 'v3.2.1');
+      expect(release('mobile-v3.10.0', const []).version, 'v3.10.0');
+      expect(
+        formatVersionTag(release('mobile-v3.2.2', const []).version),
+        'v3.2.2',
+      );
+    });
+
+    test('只在带 APK 的 Release 里按版本号取最大的', () {
+      final releases = [
+        release('v3.4.0', ['mini-todo_3.4.0_x64-setup.exe', 'SHA256SUMS.txt']),
+        release('mobile-v3.2.10', ['mini-todo_3.2.10_android-arm64-v8a.apk']),
+        release('mobile-v3.2.9', ['mini-todo_3.2.9_android-arm64-v8a.apk']),
+        release('v3.2.1', [
+          'mini-todo_3.2.1_android-arm64-v8a.apk',
+          'mini-todo_3.2.1_x64-setup.exe',
+        ]),
+      ];
+      expect(selectLatestMobileRelease(releases)?.tagName, 'mobile-v3.2.10');
+      // 列表顺序不影响结果（按版本号，不按发布时间）
+      expect(
+        selectLatestMobileRelease(releases.reversed.toList())?.tagName,
+        'mobile-v3.2.10',
+      );
+      // 只有旧的同 tag 发布带 APK 时取它
+      expect(
+        selectLatestMobileRelease([releases.first, releases.last])?.tagName,
+        'v3.2.1',
+      );
+    });
+
+    test('没有带可信 APK 的 Release 时返回 null', () {
+      expect(selectLatestMobileRelease(const []), isNull);
+      expect(
+        selectLatestMobileRelease([
+          release('v3.4.0', ['mini-todo_3.4.0_x64-setup.exe']),
+        ]),
+        isNull,
+      );
+      const untrusted = ReleaseInfo(
+        tagName: 'mobile-v9.0.0',
+        htmlUrl: 'https://github.com/dreamlonglll/mini-todo/releases',
+        body: '',
+        assets: [
+          ReleaseAsset(
+            name: 'mini-todo_9.0.0_android-arm64-v8a.apk',
+            downloadUrl: 'https://evil.example.com/a.apk',
+            size: 1,
+          ),
+        ],
+      );
+      expect(selectLatestMobileRelease([untrusted]), isNull);
     });
   });
 }

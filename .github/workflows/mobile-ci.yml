@@ -1,9 +1,10 @@
 name: Mobile CI
 
 # 手机版（mobile/，Flutter + flutter_rust_bridge + mini-todo-core）的编译门：桥接 crate 的 fmt / clippy / test、
-# flutter analyze / test，再按发版的方式打三个 ABI 的 release 包（release.yml 的 build-android 同一个脚本、
+# flutter analyze / test，再按发版的方式打三个 ABI 的 release 包（release-mobile.yml 的 build-android 同一个脚本、
 # 同一套工具链版本，发版前就能发现 Gradle / cargokit / NDK 的问题；这里没有密钥，包是 debug 签名的）。
-# core 改了也要跑：手机版直接 path 依赖 pc-gpui/crates/core。
+# core 改了也要跑：手机版直接 path 依赖 pc-gpui/crates/core（core 的版本与依赖继承 pc-gpui/Cargo.toml 的工作区设置）。
+# 手机版的版本号在 mobile/VERSION（与 PC 分开发布）。
 
 on:
   push:
@@ -30,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      # 与 release.yml 的 build-android 一致
+      # 与 release-mobile.yml 的 build-android 一致
       FLUTTER_VERSION: '3.50.1'
       NDK_VERSION: '28.2.13676358'
     steps:
@@ -58,12 +59,12 @@ jobs:
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
-      # Gradle 依赖缓存（~/.gradle）：按 gradle/actions 的默认规则只在 main 上写，其它分支与 release.yml 的 build-android 只读。
+      # Gradle 依赖缓存（~/.gradle）：按 gradle/actions 的默认规则只在 main 上写，其它分支与 release-mobile.yml 的 build-android 只读。
       # runner 的共享 IP 常被 Maven Central 限流（HTTP 429），缓存命中就不用再下载
       - name: Gradle cache
         uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
 
-      # ⚠️ 与 release.yml 的 build-android 同名步骤逐字一致（说明见那边）
+      # ⚠️ 与 release-mobile.yml 的 build-android 同名步骤逐字一致（说明见那边）
       - name: Gradle init script (io.flutter only from Flutter storage)
         shell: bash
         run: |

@@ -115,7 +115,7 @@ When removing a feature whose data is persisted and synchronized:
 - [ ] **Cargo.toml**: prune deps that the deleted code was the sole consumer of (e.g. `cron`, `async-trait` if only AgentRunner used it)
 - [ ] **CLAUDE.md / docs**: remove "主要数据表" rows, function lists, architecture diagrams, and window / state names referring to the deleted feature
 - [ ] **Spec files** (`.trellis/spec/`): grep the spec dir for state names, window names, type names you deleted — purge stale references the same commit
-- [ ] **Version bump**: app version has a single source, `pc-gpui/Cargo.toml` `[workspace.package] version` + `Cargo.lock` (see [pc-gpui/release.md](../pc-gpui/release.md)); export version is `EXPORT_VERSION` in `pc-gpui/crates/core/src/data.rs`
+- [ ] **Version bump**: PC app version has a single source, `pc-gpui/Cargo.toml` `[workspace.package] version` + `Cargo.lock` (Android app: `mobile/VERSION`, released separately as `mobile-v*`) (see [pc-gpui/release.md](../pc-gpui/release.md)); export version is `EXPORT_VERSION` in `pc-gpui/crates/core/src/data.rs`
 
 ### Backward-compatible deserialization for export/sync DTOs
 
