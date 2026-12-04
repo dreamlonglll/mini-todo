@@ -18,9 +18,10 @@ git 历史取（删除前的最后一个提交是 `749405a`，例如 `git show 7
 `cloud/` 是云端 HTTP API（mini-todo 在远程 VPS 上的复刻，通过同一个 WebDAV 通道与 PC 同步数据，供 AI / Claude Code Skill 通过 REST 读写），
 详见下文「cloud/ 子项目」与 `cloud/README.md`。
 
-`mobile/` 是 Android 手机版（Flutter + flutter_rust_bridge，业务逻辑直接复用 `pc-gpui/crates/core`），是同步网络里的又一台设备：
+`mobile/` 是手机版（Android；iOS 是预览，Flutter + flutter_rust_bridge，业务逻辑直接复用 `pc-gpui/crates/core`），是同步网络里的又一台设备：
 同一个 WebDAV 同步文档、同一套合并规则、同一份数据库结构；与 PC **分开发布**（自己的版本号 `mobile/VERSION`、自己的 tag `mobile-v*`，
-3.2.1 及以前与 PC 同号同 tag）。iOS 暂不做。
+3.2.1 及以前与 PC 同号同 tag）。iOS 只有**不签名的 IPA**（预览：同一套 Flutter 工程，CI 的 macOS runner 构建并在模拟器上冒烟，
+用户自己签名安装；维护者没有 iPhone，未经真机验收）。
 详见下文「mobile/ 子项目」与 `mobile/README.md`。
 
 ## 技术栈
@@ -881,6 +882,12 @@ Flutter 3.50.1 + flutter_rust_bridge 2.13.0。设计、范围、进度与实测�
   `package:material_ui/material_ui.dart`（`package:flutter/material.dart` 已废弃）
 - 测试设备是 MuMu 模拟器（Android 15，x86_64，adb `127.0.0.1:16416`）；同步互通测试只连本机临时 WebDAV（`mobile/integration_test/run_sync_interop.py`
   + 宿主机上的另一台"设备" `mobile/rust/examples/peer.rs`），**绝不连用户真实的 WebDAV / 数据目录**
+- **iOS（预览，不签名的 IPA）**：`build_release.py --platform ios`（只能在 macOS 上）→ `mini-todo_<版本>_ios-unsigned.ipa`，用户用 AltStore / Sideloadly
+  等自己签名安装（免费 Apple ID 签的 7 天过期）。桥接 crate 是 `cdylib` + `staticlib`：iOS 上 cargokit 把 `.a` 经 CocoaPods（`mobile/ios/Podfile`，
+  其它插件走 SwiftPM）`-force_load` 进 `mini_todo_mobile.framework`，frb 按这个 framework 打开；最低 iOS 15。与 Android 的差异：通知是系统日历触发器
+  （没有精确闹钟，设置页不显示那一项）、后台同步是 `BGAppRefreshTask`（`AppDelegate.swift` 登记 `mini_todo.sync`，何时执行全由 iOS 决定）、
+  没有应用内更新（`main.dart` 不建 `AppUpdateController`）。维护者没有 Mac / iPhone：改了 iOS 相关的推 `claude/**` 分支看 `mobile-ci.yml` 的 ios 作业
+  （打 IPA 并核对 Rust 入口符号 + 模拟器上跑 `integration_test/app_smoke_test.dart`）；真机上的通知、后台刷新、相册都没验证过
 
 ## 开发命令
 
@@ -957,7 +964,8 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
   → `build-android`（不碰密钥，出 debug 签名的包）→ `sign-android`（环境 `android-release`，另一台 runner 上只跑签名脚本：Secrets 还原密钥库、
   apksigner 重新签名、核对证书指纹）出 `mini-todo_<版本>_android-{arm64-v8a,armeabi-v7a,x86_64}.apk` → publish 上传 `SHA256SUMS.txt` 并转正。
   **一律 `--latest=false`**：Latest 留给 PC（已装的 PC 只看 `/releases/latest`），手机版的应用内更新自己列 `/releases` 找带 APK 的最新正式版。
-  Android 失败时 release 停在 draft。`workflow_dispatch`（tag）给已有的手机版 release 补建 APK。发布说明 `.github/release-notes/mobile-v<版本>.md`
+  Android 失败时 release 停在 draft。`build-ios`（macOS runner，不签名的 `mini-todo_<版本>_ios-unsigned.ipa`，构建与上传同一个作业）**失败不挡发布**。
+  `workflow_dispatch`（tag）给已有的手机版 release 补建 APK 与 IPA。发布说明 `.github/release-notes/mobile-v<版本>.md`
 - `cache-warm.yml`：在 main 上预热 release 用的 Rust 缓存（`release.yml` 只读缓存；`gpui-windows` / `gpui-macos` / `cloud` 三个作业与 release 逐字对齐）
 - `pc-gpui-ci.yml`：Windows fmt / clippy / test + release 构建（上传 `mini-todo-gpui-windows-x64` 产物），Linux clippy / test，
   macOS clippy / test + universal release 构建并组装 `.app`（上传 `mini-todo-gpui-macos-universal` 产物）
@@ -965,8 +973,9 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
 - `pc-gpui-e2e-macos.yml`：macOS 编译门 + e2e（`checks` clippy / test、`smoke` debug `.app` 的 M 组与收纳箱 MF 组、`release-smoke` release `.app` 不隔离的 P 组）；
   触发条件同 Windows e2e。mac 代码没有别的编译门，改了就推分支看它
 - `cloud-ci.yml`：fmt / clippy / test + Skill 单测
-- `mobile-ci.yml`：`mobile/**`、core 或 `shared/**` 改动时：桥接 crate fmt / clippy / test、`flutter analyze` / `flutter test`、按发版方式打一个
-  三个 ABI 的 release 包（debug 签名，上传为产物；同时在 main 上存 Gradle 依赖缓存给发版用）
+- `mobile-ci.yml`：`mobile/**`、core 或 `shared/**` 改动时（main、PR，以及推 `claude/**` 分支）：桥接 crate fmt / clippy / test、`flutter analyze` / `flutter test`、按发版方式打一个
+  三个 ABI 的 release 包（debug 签名，上传为产物；同时在 main 上存 Gradle 依赖缓存给发版用）；`ios` 作业（macOS runner）打不签名的 IPA（上传
+  `mini-todo-ios-unsigned-ipa` 产物）并在 iOS 模拟器上跑 `integration_test/app_smoke_test.dart`
 - **PC 版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `pc-gpui/Cargo.lock` 与 `mobile/rust/Cargo.lock` 同步，后者在 `mobile/rust` 下 `cargo update -p mini-todo-core`，
   因为手机版 path 依赖 core、core 的版本继承工作区），当前 `3.2.2`。**手机版的版本号在 `mobile/VERSION`**（当前 `3.2.3`），与 PC 各自升级、各自发布；只能往上走（versionCode）。
   cloud 版本在 `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`

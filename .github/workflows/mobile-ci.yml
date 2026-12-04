@@ -138,8 +138,9 @@ jobs:
 
   ios:
     name: iOS unsigned IPA / simulator smoke (mobile)
-    # ⚠️ 与 release-mobile.yml 的 build-ios 同一个标签（Xcode / iOS SDK 随 runner 镜像）
-    runs-on: macos-15
+    # ⚠️ 与 release-mobile.yml 的 build-ios 同一个标签（Xcode / iOS SDK 随 runner 镜像）。必须是 macos-26（Xcode 26）：
+    # workmanager_apple 0.9.11 用到 iOS 26 SDK 的 BGContinuedProcessingTask，macos-15 默认的 Xcode 16.4 编不过
+    runs-on: macos-26
     timeout-minutes: 90
     env:
       FLUTTER_VERSION: '3.50.1'

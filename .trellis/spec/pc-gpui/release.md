@@ -233,11 +233,15 @@ push mobile-v* tag
   │                   [--prerelease：看版本号本身含不含 -，tag 前缀 mobile- 自带一个 -]
   ├─ build-android    同下文：Flutter + NDK + Rust Android 目标 → 再比一次 tag 与 mobile/VERSION → build_release.py（debug 签名）→ 作业产物
   ├─ sign-android     环境 android-release：稀疏检出 mobile/scripts + mobile/VERSION → --sign-only → gh release upload --clobber
-  └─ publish          sign-android 成功才跑：SHA256SUMS.txt → （仅 push）gh release edit --draft=false --prerelease=<> --latest=false
+  ├─ build-ios        macos-26（Xcode 26：workmanager_apple 要 iOS 26 SDK）：Flutter + Rust aarch64-apple-ios → build_release.py --platform ios（不签名的 IPA，核对版本号与 Rust 入口符号）
+  │                   → gh release upload --clobber（没有密钥，构建与上传同一个作业，同 release.yml 的 build-macos）
+  └─ publish          sign-android 成功才跑（等 build-ios 结束，成败不论）：SHA256SUMS.txt → （仅 push）gh release edit --draft=false --prerelease=<> --latest=false
 ```
 
-- 只有一个平台，失败就停在 draft（不像 PC 那样"mac 失败照常转正"）；`workflow_dispatch`（只有 `tag`）给已有的手机版 release 补建，
-  publish 只重算 SUMS、不碰 draft / prerelease / latest
+- 发布只看 Android：Android 失败就停在 draft；iOS 是预览，失败不挡发布（同 PC 的 mac），之后 Re-run failed jobs 或 workflow_dispatch 补建
+  （补建后 publish 重算 SUMS）。`workflow_dispatch`（只有 `tag`）给已有的手机版 release 补建 APK 与 IPA，
+  publish 只重算 SUMS、不碰 draft / prerelease / latest。比 iOS 支持早的 tag 补建时 build-ios 必然失败（那时的代码编不出 IPA），忽略即可
+- IPA 资产名 `mini-todo_<版本>_ios-unsigned.ipa`；应用内更新只认 `*_android-<abi>.apk`，不受它影响。iOS 的细节见 `mobile/README.md`「iOS」
 - **版本号只能往上走**：3.2.0 / 3.2.1 与 PC 同号发布过，已装用户的 versionCode 是 30201 + ABI 号 × 1000；`mobile/VERSION` 改小了新包装不上去
 - **不标 Latest**（§2）。手机版的应用内更新因此不用 `/releases/latest`，而是列 `/releases?per_page=30`，跳过草稿 / 预发布，在带可信 APK 资产的
   release 里按版本号（`mobile-` 前缀去掉）取最大的（`mobile/lib/logic/update_logic.dart` 的 `selectLatestMobileRelease`）——PC 专用的 `v*` release

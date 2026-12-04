@@ -41,6 +41,8 @@ A new Flutter FFI plugin project.
     'DEFINES_MODULE' => 'YES',
     # Flutter.framework does not contain a i386 slice.
     'EXCLUDED_ARCHS[sdk=iphonesimulator*]' => 'i386',
-    'OTHER_LDFLAGS' => '-force_load ${BUILT_PRODUCTS_DIR}/libmini_todo_mobile.a',
+    # staticlib 不带 Rust 依赖要链的系统框架（rustc 的 native-static-libs）：chrono → iana-time-zone → core-foundation-sys
+    # 要 CoreFoundation；getrandom 在 iOS 上用 libSystem 的 CCRandomGenerateBytes，不需要 Security
+    'OTHER_LDFLAGS' => '-force_load ${BUILT_PRODUCTS_DIR}/libmini_todo_mobile.a -framework CoreFoundation',
   }
 end

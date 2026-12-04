@@ -284,8 +284,8 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
-    # ⚠️ 与 mobile-ci.yml 的 ios 作业同一个标签
-    runs-on: macos-15
+    # ⚠️ 与 mobile-ci.yml 的 ios 作业同一个标签（macos-26 = Xcode 26，workmanager_apple 要 iOS 26 SDK）
+    runs-on: macos-26
     timeout-minutes: 90
     permissions:
       contents: write

@@ -1,4 +1,4 @@
-# Mini Todo 手机版（Android 先行）
+# Mini Todo 手机版（Android；iOS 预览）
 
 Flutter 3.50 + flutter_rust_bridge 2.13.0。业务逻辑全部复用 PC 的 `pc-gpui/crates/core`（mini-todo-core），与 PC、cloud 共用同一个
 WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trellis/tasks/11-29-mobile-flutter/prd.md`，构建的坑见同目录 `notes-build.md`，
@@ -18,10 +18,11 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 | `lib/main_smoke.dart` | 冒烟入口：打开数据库、读数据、拉节假日（验证 Android 上的 rustls / 网络权限） |
 | `rust/` | 桥接 crate `mini_todo_mobile`（独立 Cargo 工程，path 依赖 core；`Cargo.lock` 与 pc-gpui 保持同版本，不要随手 `cargo update`） |
 | `rust/examples/peer.rs` | 同步互通测试里宿主机上的"另一台设备"（同一套 core） |
-| `rust_builder/` | cargokit：gradle 构建时按 ABI 编译 `rust/`（`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来） |
-| `integration_test/` | 设备上的同步互通测试，`run_sync_interop.py` 编排（只连测试用的 WebDAV） |
+| `rust_builder/` | cargokit：gradle 构建时按 ABI 编译 `rust/`（`run_build_tool.cmd` 已修成会把 Rust 编译失败的退出码带出来）；iOS 经 CocoaPods（`ios/mini_todo_mobile.podspec`） |
+| `ios/` | iOS 工程（预览，见文末「iOS」）：`Podfile`、`Runner/AppDelegate.swift`（通知代理、后台刷新任务）、`Runner/Info.plist` |
+| `integration_test/` | 设备上的同步互通测试，`run_sync_interop.py` 编排（只连测试用的 WebDAV）；`app_smoke_test.dart` 启动冒烟（CI 在 iOS 模拟器上跑） |
 | `test/` | widget / 逻辑测试（假 Repository，不需要 Rust 动态库） |
-| `scripts/build_release.py` | 发版构建（本机与 CI 共用）：版本号取自 `mobile/VERSION`、按 ABI 分包、核对正式证书；CI 的重新签名也是它 |
+| `scripts/build_release.py` | 发版构建（本机与 CI 共用）：版本号取自 `mobile/VERSION`、按 ABI 分包、核对正式证书；CI 的重新签名也是它；`--platform ios` 出不签名的 IPA |
 | `VERSION` | 手机版版本号（唯一来源，与 PC 分开发布，tag `mobile-v<版本>`） |
 | `scripts/gen_launcher_icons.py` | 从 PC 图标生成启动图标（自适应图标 + Android 13 单色层 + 旧版 PNG），改了 PC 图标后重跑 |
 
@@ -102,3 +103,33 @@ workmanager 0.10.10（compileSdk 35）：插件清单自带 `FOREGROUND_SERVICE`
 下一个周期（登记后第一次会立即执行一次）；WorkManager 的作业在命名空间 `androidx.work.systemjobscheduler` 里，强制执行要带
 `-n androidx.work.systemjobscheduler`。构建时 Flutter 会警告 workmanager_android 还在用 Kotlin Gradle 插件（"Future versions of Flutter will
 fail…"）：现在能编，升级 Flutter 前先看插件有没有迁到 Built-in Kotlin。
+
+## iOS（预览：不签名的 IPA）
+
+同一套 Flutter 工程，iOS 只出**不签名**的 `mini-todo_<版本>_ios-unsigned.ipa`：没有 Apple 开发者账号，不上 App Store / TestFlight，
+用户用 AltStore、Sideloadly 等工具以自己的 Apple ID 签名安装（免费 Apple ID 签的包 7 天后要重签）。维护者没有 Mac / iPhone，
+**只在 CI 的 macOS runner 上编译、并在 iOS 模拟器上跑启动冒烟**，真机上的通知、后台刷新、相册选图都没验证过。
+
+- 构建（只能在 macOS 上，需要 **Xcode 26**（workmanager_apple 0.9.11 用到 iOS 26 SDK 的 `BGContinuedProcessingTask`，Xcode 16 编不过；
+  CI 用 `macos-26` runner）、CocoaPods、Rust 的 `aarch64-apple-ios` 目标）：仓库根目录 `python3 mobile/scripts/build_release.py --platform ios`。
+  脚本跑 `flutter build ios --release --no-codesign`，核对 Info.plist 的版本号（`CFBundleShortVersionString` = 版本号的数字部分，
+  `CFBundleVersion` = 与 Android 相同的 versionCode）以及 `mini_todo_mobile.framework` 导出了 flutter_rust_bridge 的入口符号，再把
+  `Payload/Runner.app` 打成 IPA
+- Rust 集成：`rust/Cargo.toml` 的 crate-type 是 `cdylib`（Android 的 .so）+ `staticlib`（iOS）。`rust_builder/ios/mini_todo_mobile.podspec`
+  只有 CocoaPods 形式：其它插件走 Swift Package Manager（Flutter 默认），这一个经 `ios/Podfile`（`use_frameworks!`）成为 `mini_todo_mobile.framework`，
+  cargokit 编出的 `.a` 用 `-force_load` 链进去（staticlib 不带 Rust 依赖要的系统框架，podspec 手动加 `-framework CoreFoundation`，
+  给 chrono 的 iana-time-zone 用；Rust 依赖新引入别的框架时链接会报 Undefined symbols，照样加），frb 运行时按 `mini_todo_mobile.framework/mini_todo_mobile` 打开。第一次在 Mac 上构建时
+  CocoaPods 会改 `Runner.xcodeproj`（加 Pods 的构建阶段），这些改动可以提交
+- 最低 iOS 15（`ios/Podfile`、Runner 工程、podspec 三处一致）；bundle id `com.minitodo.miniTodo`（自签工具通常会换成签名者自己的前缀，
+  数据在 App 沙箱里，换 bundle id 等于新装）
+- 与 Android 的差异：
+  - 提醒：`UNUserNotificationCenter` 的日历触发器，App 不在也按时弹（最多挂 64 条，调度器只排 60 条）；没有"精确闹钟"，设置页不显示那一项和
+    国产 ROM 的提示。前台显示与点击回调靠 `ios/Runner/AppDelegate.swift` 设的通知代理；授权框仍是第一次有带提醒的待办时才弹
+  - 后台同步：workmanager 在 iOS 上是 `BGAppRefreshTask`，任务标识 `mini_todo.sync`（`Info.plist` 的 `BGTaskSchedulerPermittedIdentifiers`、
+    `AppDelegate.swift`、`lib/services/background_sync.dart` 三处一致），间隔只是最早开始时间，何时执行全由 iOS 决定（可能很久一次；
+    「后台 App 刷新」关掉就不执行）。模拟器上不执行
+  - 没有应用内更新（`main.dart` 在非 Android 上不建 `AppUpdateController`，「关于」只显示版本号）
+  - WebDAV 走 Rust 的 rustls（不经 NSURLSession），App Transport Security 管不到，`http://` 的 WebDAV 也能连
+- CI：`mobile-ci.yml` 的 `ios` 作业打 IPA（产物 `mini-todo-ios-unsigned-ipa`），再挑最新 iOS 运行时的一台 iPhone 模拟器跑
+  `flutter test integration_test/app_smoke_test.dart`（真实启动路径 → 经 Rust 建一条待办并等首页显示 → 通知插件的 iOS 初始化）；
+  `release-mobile.yml` 的 `build-ios` 把 IPA 传到 Release，失败不挡发布
