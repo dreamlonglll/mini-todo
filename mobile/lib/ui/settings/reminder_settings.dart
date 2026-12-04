@@ -1,4 +1,4 @@
-// 设置页的「提醒」区：通知权限、精确闹钟权限的状态与授权按钮、发送测试通知。
+// 设置页的「提醒」区：通知权限、精确闹钟权限（仅 Android）的状态与授权按钮、发送测试通知。
 // 没有 [ReminderScheduler]（测试里）时整块不显示。从系统设置页回来（App 回到前台）时重新读取状态。
 
 import 'package:material_ui/material_ui.dart';
@@ -81,6 +81,7 @@ class _ReminderSettingsSectionState extends State<ReminderSettingsSection> {
     if (_scheduler == null) return const SizedBox.shrink();
     final colors = AppColors.of(context);
     final permissions = _permissions;
+    final isIos = Theme.of(context).platform == TargetPlatform.iOS;
     TextStyle hint([Color? color]) => TextStyle(
       fontSize: FontSizes.meta,
       height: 1.5,
@@ -131,16 +132,19 @@ class _ReminderSettingsSectionState extends State<ReminderSettingsSection> {
                   actionText: '去开启',
                   onAction: _busy ? null : _enableNotifications,
                 ),
-                Divider(height: 1, color: colors.dividerSubtle),
-                _PermissionTile(
-                  title: '精确闹钟',
-                  granted: permissions?.exactAlarms,
-                  grantedText: '已允许：按时提醒',
-                  deniedText: '未允许：提醒可能被系统推迟几分钟',
-                  deniedColor: kWarning,
-                  actionText: '去授权',
-                  onAction: _busy ? null : _enableExact,
-                ),
+                // 精确闹钟与国产 ROM 的后台限制只有 Android 有；iOS 的定时通知本来就按时弹出
+                if (!isIos) ...[
+                  Divider(height: 1, color: colors.dividerSubtle),
+                  _PermissionTile(
+                    title: '精确闹钟',
+                    granted: permissions?.exactAlarms,
+                    grantedText: '已允许：按时提醒',
+                    deniedText: '未允许：提醒可能被系统推迟几分钟',
+                    deniedColor: kWarning,
+                    actionText: '去授权',
+                    onAction: _busy ? null : _enableExact,
+                  ),
+                ],
                 const SizedBox(height: 6),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -149,11 +153,13 @@ class _ReminderSettingsSectionState extends State<ReminderSettingsSection> {
                     child: const Text('发送测试通知'),
                   ),
                 ),
-                const SizedBox(height: 8),
-                Text(
-                  '部分手机（如小米、华为、OPPO、vivo）会限制后台，提醒不准时请在系统设置里允许 Mini Todo 自启动 / 后台运行',
-                  style: hint(),
-                ),
+                if (!isIos) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    '部分手机（如小米、华为、OPPO、vivo）会限制后台，提醒不准时请在系统设置里允许 Mini Todo 自启动 / 后台运行',
+                    style: hint(),
+                  ),
+                ],
               ],
             ),
           ),

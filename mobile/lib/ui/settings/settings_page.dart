@@ -566,8 +566,12 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             ),
             _hint(
-              '打开或回到 App、修改待办后也会同步；App 在后台时由系统安排，约每 $background 分钟一次'
-              '（最短 15 分钟，省电模式或系统的后台限制下可能推迟）',
+              // iOS 的后台刷新（BGAppRefreshTask）不按固定间隔，由系统按使用习惯安排
+              Theme.of(context).platform == TargetPlatform.iOS
+                  ? '打开或回到 App、修改待办后也会同步；App 在后台时由 iOS 按使用习惯安排，'
+                        '可能很久才同步一次（「设置 → 通用 → 后台 App 刷新」关闭时不会同步）'
+                  : '打开或回到 App、修改待办后也会同步；App 在后台时由系统安排，约每 $background 分钟一次'
+                        '（最短 15 分钟，省电模式或系统的后台限制下可能推迟）',
               colors,
             ),
             const SizedBox(height: 4),

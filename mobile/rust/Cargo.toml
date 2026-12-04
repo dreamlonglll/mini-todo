@@ -6,8 +6,10 @@ publish = false
 description = "Mini Todo 手机版的 Rust 桥接层：把 mini-todo-core 经 flutter_rust_bridge 暴露给 Flutter"
 
 [lib]
-# 当前仅支持 Android（加载动态库 .so）；移除 staticlib 减少构建耗时与中间产物体积（未来支持 iOS 时再加回）
-crate-type = ["cdylib"]
+# cdylib：Android 加载的 .so；staticlib：iOS 由 cargokit 把 .a 经 -force_load 链进 mini_todo_mobile.framework
+# （rust_builder/ios/mini_todo_mobile.podspec），frb 在 iOS 上按 `mini_todo_mobile.framework/mini_todo_mobile` 打开。
+# Android 的 cargokit 只拷 .so（多出的 .a 不进 APK）
+crate-type = ["cdylib", "staticlib"]
 
 # 独立的 Cargo 工程（同 cloud/），不进 pc-gpui 的 workspace：PC 的 CI 不必编 flutter_rust_bridge
 [workspace]

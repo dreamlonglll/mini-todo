@@ -3,6 +3,10 @@
 // Android 上：定时通知 = AlarmManager（插件在 SharedPreferences 里记着排过的通知，开机 / 升级后由它的
 // ScheduledNotificationBootReceiver 重新排；到点由 ScheduledNotificationReceiver 弹出——App 进程不在也行，
 // 系统会为这个广播拉起进程）。`am force-stop`（设置里的「强行停止」）会清掉闹钟，这是系统行为。
+//
+// iOS 上：定时通知 = UNUserNotificationCenter 的日历触发器，由系统按时弹出（App 不在也行），没有"精确闹钟"权限
+// 一说；一个 App 最多挂 64 条（[ReminderScheduler.maxScheduled] 是 60）。前台显示与点击回调靠
+// ios/Runner/AppDelegate.swift 设的 UNUserNotificationCenter 代理。
 
 import 'dart:ui' show Color;
 
@@ -95,6 +99,11 @@ class LocalNotificationsPlatform implements NotificationPlatform {
         AndroidFlutterLocalNotificationsPlugin
       >();
 
+  IOSFlutterLocalNotificationsPlugin? get _ios => _plugin
+      .resolvePlatformSpecificImplementation<
+        IOSFlutterLocalNotificationsPlugin
+      >();
+
   @override
   String get timeZone => _location.name;
 
@@ -109,6 +118,13 @@ class LocalNotificationsPlatform implements NotificationPlatform {
     await _plugin.initialize(
       settings: const InitializationSettings(
         android: AndroidInitializationSettings(_icon),
+        // iOS：初始化时不弹授权框（插件默认会弹），同 Android 13+ 一样等第一次有带提醒的待办时再请求
+        // （[ReminderScheduler] 的 _maybeAskPermission）。缺了这一项插件在 iOS 上直接抛错
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestSoundPermission: false,
+          requestBadgePermission: false,
+        ),
       ),
       onDidReceiveNotificationResponse: (response) =>
           onTap(NotificationTap(id: response.id, payload: response.payload)),
@@ -158,6 +174,13 @@ class LocalNotificationsPlatform implements NotificationPlatform {
       // 描述可能很长：展开后显示全文
       styleInformation: BigTextStyleInformation(body),
     ),
+    // App 在前台时也显示横幅、进通知中心、响铃（不改角标）
+    iOS: const DarwinNotificationDetails(
+      presentBanner: true,
+      presentList: true,
+      presentSound: true,
+      presentBadge: false,
+    ),
   );
 
   @override
@@ -203,23 +226,42 @@ class LocalNotificationsPlatform implements NotificationPlatform {
   Future<void> cancel(int id) => _plugin.cancel(id: id);
 
   @override
-  Future<bool> notificationsEnabled() async =>
-      await _android?.areNotificationsEnabled() ?? true;
+  Future<bool> notificationsEnabled() async {
+    final ios = _ios;
+    if (ios != null) return (await ios.checkPermissions())?.isEnabled ?? false;
+    return await _android?.areNotificationsEnabled() ?? true;
+  }
 
+  /// iOS：只在还没决定过时弹系统授权框；拒绝过之后立刻返回 false（调用方随后打开设置页）
   @override
-  Future<bool> requestNotificationsPermission() async =>
-      await _android?.requestNotificationsPermission() ?? true;
-
-  @override
-  Future<void> openNotificationSettings() async {
-    await _android?.openAppNotificationSettings();
+  Future<bool> requestNotificationsPermission() async {
+    final ios = _ios;
+    if (ios != null) {
+      return await ios.requestPermissions(alert: true, sound: true) ?? false;
+    }
+    return await _android?.requestNotificationsPermission() ?? true;
   }
 
   @override
-  Future<bool> canScheduleExact() async =>
-      await _android?.canScheduleExactNotifications() ?? false;
+  Future<void> openNotificationSettings() async {
+    final ios = _ios;
+    if (ios != null) {
+      await ios.openAppNotificationSettings();
+      return;
+    }
+    await _android?.openAppNotificationSettings();
+  }
+
+  /// iOS 的定时通知本来就按时弹出，没有"精确闹钟"权限
+  @override
+  Future<bool> canScheduleExact() async {
+    if (_ios != null) return true;
+    return await _android?.canScheduleExactNotifications() ?? false;
+  }
 
   @override
-  Future<bool> requestExactAlarmPermission() async =>
-      await _android?.requestExactAlarmsPermission() ?? false;
+  Future<bool> requestExactAlarmPermission() async {
+    if (_ios != null) return true;
+    return await _android?.requestExactAlarmsPermission() ?? false;
+  }
 }

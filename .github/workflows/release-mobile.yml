@@ -1,6 +1,6 @@
 name: Release (mobile)
 
-# 手机版（mobile/，Flutter + mini-todo-core）的发布流水线，与 PC 的 release.yml 分开：推 `mobile-v*` tag 触发，只出 APK，
+# 手机版（mobile/，Flutter + mini-todo-core）的发布流水线，与 PC 的 release.yml 分开：推 `mobile-v*` tag 触发，出 APK 与不签名的 IPA，
 # PC（Windows / macOS）与 cloud 不重新构建、不升级。
 # - 版本号唯一来源 `mobile/VERSION`（一行，如 `3.2.2`）；tag 必须等于 `mobile-v<版本>`，否则直接失败。
 #   ⚠️ 手机版的版本号只能往上走：3.2.1 及以前与 PC 同一个 `v*` tag 发布过，已装用户的 versionCode 是 30201（+ ABI 号 × 1000），
@@ -11,11 +11,14 @@ name: Release (mobile)
 #   版本比较里是 0，不会误报，但会挡住真正的 PC 新版本）。手机版自己列 `/releases` 找带 APK 的最新正式版（mobile/lib/logic/update_logic.dart）
 # - build-android → sign-android：构建作业不碰任何 Secrets（构建期会执行几百个 Rust / Gradle 依赖的构建脚本），打出 debug 签名的包；
 #   签名作业在另一台 runner 上只跑本仓库的签名脚本与 SDK 自带的 apksigner：Secrets 还原正式密钥库、重新签名、核对证书指纹，再上传
-# - publish：对 release 的全部资产算 SHA256SUMS.txt 上传，再把 draft 转正（仍然 `--latest=false`）。Android 是这里唯一的平台，
-#   构建或签名失败时 release 停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
+# - publish：对 release 的全部资产算 SHA256SUMS.txt 上传，再把 draft 转正（仍然 `--latest=false`）。发布只看 Android：
+#   Android 构建或签名失败时 release 停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
 # - 资产名同以前随 PC 发布时：`mini-todo_<版本>_android-<abi>.apk`（arm64-v8a / armeabi-v7a / x86_64）+ `SHA256SUMS.txt`
+# - build-ios：不签名的 IPA `mini-todo_<版本>_ios-unsigned.ipa`（预览，用户自己签名安装）。没有密钥，构建与上传在同一个作业
+#   （同 release.yml 的 build-macos）。**失败不挡发布**：publish 只看 Android，iOS 失败时作业标红，之后 Re-run failed jobs
+#   或 workflow_dispatch 补建（补建后 publish 会重算 SHA256SUMS.txt，所以要让 publish 也重跑）
 #
-# 手动触发（workflow_dispatch）= 给**已存在**的手机版 release 补建 APK：不新建 release、不生成 changelog，从 inputs.tag 的代码构建，
+# 手动触发（workflow_dispatch）= 给**已存在**的手机版 release 补建 APK 与 IPA：不新建 release、不生成 changelog，从 inputs.tag 的代码构建，
 # `--clobber` 覆盖同名资产，publish 只重算 SHA256SUMS.txt，不碰 draft / prerelease / latest。工作流取自触发时选的分支，代码取自 tag。
 #
 # 安全口径与 release.yml 相同：顶层只给 contents: read，写 release 的作业各自提权；checkout 不把 token 落进 .git/config；
@@ -274,10 +277,73 @@ jobs:
           printf 'upload: %s\n' "${files[@]}"
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
+  # iOS 预览：不签名的 IPA。不碰任何 Secrets；失败不挡发布（publish 的 if 不看它）
+  build-ios:
+    name: iOS build & upload (unsigned IPA, mobile)
+    needs: [create-release]
+    if: >-
+      !cancelled() &&
+      (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    # ⚠️ 与 mobile-ci.yml 的 ios 作业同一个标签
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      FLUTTER_VERSION: '3.50.1'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install Rust stable (iOS target)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios
+
+      - name: Install Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 手动补建时 create-release 被跳过、tag 与版本号的校验没跑：这里再比一次
+          VERSION=$(tr -d '[:space:]' < mobile/VERSION)
+          if [ "mobile-v$VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::tag $RELEASE_TAG 与 mobile/VERSION 的版本 $VERSION 不一致"
+            exit 1
+          fi
+          flutter --version
+          flutter precache --ios
+          python3 mobile/scripts/build_release.py --platform ios --out dist
+          ls -la dist
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          shopt -s nullglob
+          files=(dist/mini-todo_*_ios-unsigned.ipa)
+          if [ "${#files[@]}" -ne 1 ]; then
+            echo "::error::dist/ 下应有 1 个 IPA，实际：${files[*]:-<none>}"
+            exit 1
+          fi
+          printf 'upload: %s\n' "${files[@]}"
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
   # 签名上传成功后：对 release 的全部资产算 SHA256 → SHA256SUMS.txt 覆盖上传（手机版应用内更新靠它校验 APK）；
-  # push 路径再把 draft 转正，仍然不标 Latest。手动补建只重算校验和
+  # push 路径再把 draft 转正，仍然不标 Latest。手动补建只重算校验和。
+  # 等 build-ios 跑完（成功或失败都行）再算校验和，IPA 成功时也在 SHA256SUMS.txt 里
   publish:
-    needs: [create-release, sign-android]
+    needs: [create-release, sign-android, build-ios]
     if: >-
       !cancelled() && needs.sign-android.result == 'success' &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')

@@ -12,10 +12,16 @@
     另一个只跑本脚本与 apksigner 的作业用 `--sign-only --keystore <路径>` 重新签名（口令从环境变量 ANDROID_KEYSTORE_PASSWORD 读，
     不进命令行）
 
+- iOS（`--platform ios`，只能在 macOS 上）：`flutter build ios --release --no-codesign`，把 Runner.app 打成
+  <out>/mini-todo_<版本>_ios-unsigned.ipa（不签名：用户自己用 AltStore / Sideloadly 等工具签名安装）。
+  CFBundleShortVersionString = 版本号的数字部分（预发布后缀 Flutter 会去掉），CFBundleVersion = 上面的 versionCode；
+  打包前核对版本号，以及 Rust 库（mini_todo_mobile.framework）里有 flutter_rust_bridge 要找的入口符号
+
 用法（仓库根目录）：
   python mobile/scripts/build_release.py --require-release-key            # 本机发版：三个 ABI，gradle 用正式密钥签
   python mobile/scripts/build_release.py --abi x86_64                     # 只打模拟器用的包
   python mobile/scripts/build_release.py --sign-only --keystore ks.jks    # 给 --out 里已有的包重新签名并核对（CI）
+  python3 mobile/scripts/build_release.py --platform ios                  # 不签名的 IPA（macOS；CI 的 mobile-ci / release-mobile）
   FLUTTER=E:/SDK/FlutterSDK/bin/flutter.bat python mobile/scripts/build_release.py   # flutter 不在 PATH 时
 """
 
@@ -25,10 +31,12 @@ import argparse
 import glob
 import hashlib
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -37,6 +45,12 @@ MOBILE = ROOT / "mobile"
 VERSION_FILE = MOBILE / "VERSION"
 KEY_PROPERTIES = MOBILE / "android" / "key.properties"
 APK_DIR = MOBILE / "build" / "app" / "outputs" / "flutter-apk"
+IOS_APP = MOBILE / "build" / "ios" / "iphoneos" / "Runner.app"
+
+# iOS：Rust 桥接库经 CocoaPods 成为 mini_todo_mobile.framework（Rust 的 .a 用 -force_load 链进去），
+# flutter_rust_bridge 在运行时按名字查找这些入口（Mach-O 的 C 符号前面多一个下划线）。少了它们 App 启动即失败
+IOS_RUST_FRAMEWORK = Path("Frameworks") / "mini_todo_mobile.framework" / "mini_todo_mobile"
+FRB_ENTRY_SYMBOLS = ("_frb_get_rust_content_hash", "_frb_pde_ffi_dispatcher_primary")
 
 # 正式密钥的别名与证书 SHA-256 指纹，同 mobile/README.md「release 签名」
 RELEASE_KEY_ALIAS = "mini-todo"
@@ -186,12 +200,70 @@ def sign_only(out_dir: Path, keystore: Path) -> None:
         print(f"{apk}  {apk.stat().st_size / 1024 / 1024:.1f} MB  sha256 {digest}")
 
 
+def verify_ios_app(app: Path, version: str, code: int) -> None:
+    """核对 Runner.app：版本号、Rust 库与 flutter_rust_bridge 的入口符号"""
+    with open(app / "Info.plist", "rb") as f:
+        info = plistlib.load(f)
+    # Flutter 给 iOS 的 build-name 只取开头的数字部分（`3.3.0-pre` → `3.3.0`）
+    short_version = re.match(r"\d+(?:\.\d+)*", version)
+    expected = (short_version.group(0) if short_version else version, str(code))
+    actual = (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
+    if actual != expected:
+        sys.exit(f"Runner.app 的版本号不对：{actual}（应为 {expected}）")
+    print(f"  {info.get('CFBundleIdentifier')}  版本 {actual[0]}（{actual[1]}）  最低 iOS {info.get('MinimumOSVersion')}")
+
+    binary = app / IOS_RUST_FRAMEWORK
+    if not binary.is_file():
+        sys.exit(f"Runner.app 里没有 Rust 库 {IOS_RUST_FRAMEWORK}（cargokit / CocoaPods 没把它集成进来）")
+    archs = subprocess.run(["lipo", "-archs", str(binary)], capture_output=True, text=True, check=True).stdout.split()
+    if "arm64" not in archs:
+        sys.exit(f"{IOS_RUST_FRAMEWORK} 没有 arm64 切片：{archs}")
+    out = subprocess.run(["nm", "-gU", str(binary)], capture_output=True, text=True, check=True).stdout
+    exported = {line.split()[-1] for line in out.splitlines() if line.strip()}
+    missing = [s for s in FRB_ENTRY_SYMBOLS if s not in exported]
+    if missing:
+        sys.exit(f"{IOS_RUST_FRAMEWORK} 没有导出 {missing}（共导出 {len(exported)} 个符号）")
+    size = binary.stat().st_size / 1024 / 1024
+    print(f"  Rust 库 OK：{IOS_RUST_FRAMEWORK}（{' '.join(archs)}，{size:.1f} MB，导出 {len(exported)} 个符号）")
+
+
+def build_ios(args: argparse.Namespace, version: str, code: int) -> None:
+    """不签名的 IPA：flutter build ios --no-codesign → 核对 → Payload/Runner.app 打成 zip"""
+    if sys.platform != "darwin":
+        sys.exit("iOS 只能在 macOS 上构建（本仓库在 CI 的 macOS runner 上构建，见 .github/workflows/mobile-ci.yml）")
+    print(f"版本 {version}，CFBundleVersion {code}，iOS（不签名）")
+    if IOS_APP.exists():
+        shutil.rmtree(IOS_APP)
+    run_build([
+        args.flutter, "build", "ios", "--release", "--no-codesign",
+        "--build-name", version, "--build-number", str(code),
+    ])
+    if not IOS_APP.is_dir():
+        sys.exit(f"没有产出 {IOS_APP}")
+    verify_ios_app(IOS_APP, version, code)
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ipa = out_dir / f"mini-todo_{version}_ios-unsigned.ipa"
+    ipa.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = Path(tmp) / "Payload"
+        payload.mkdir()
+        # ditto 保留符号链接、权限与扩展属性；zip -y 存符号链接本身
+        subprocess.run(["ditto", str(IOS_APP), str(payload / "Runner.app")], check=True)
+        subprocess.run(["zip", "-qry", str(ipa), "Payload"], cwd=tmp, check=True)
+    digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
+    print(f"{ipa}  {ipa.stat().st_size / 1024 / 1024:.1f} MB  sha256 {digest}")
+
+
 def main() -> None:
     # Windows 控制台默认 GBK：统一按 UTF-8 输出（CI 的 Linux 本来就是）
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--platform", choices=("android", "ios"), default="android",
+                    help="android：按 ABI 分包的 APK（默认）；ios：不签名的 IPA（只能在 macOS 上）")
     ap.add_argument("--abi", default=",".join(ABIS), help=f"逗号分隔，可选 {', '.join(ABIS)}")
     ap.add_argument("--out", default=str(ROOT / "dist"), help="输出目录（默认仓库根目录的 dist/）")
     ap.add_argument("--require-release-key", action="store_true", help="必须用正式密钥签名，并核对证书")
@@ -204,6 +276,13 @@ def main() -> None:
         if args.keystore is None:
             sys.exit("--sign-only 需要 --keystore")
         sign_only(Path(args.out), args.keystore)
+        return
+
+    if args.platform == "ios":
+        if args.require_release_key:
+            sys.exit("--require-release-key 只用于 Android；iOS 包不签名")
+        version = mobile_version()
+        build_ios(args, version, version_code(version))
         return
 
     abis = [a.strip() for a in args.abi.split(",") if a.strip()]
