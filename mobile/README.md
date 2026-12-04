@@ -51,13 +51,15 @@ pc-gpui 的锁文件保持同版本：core 的依赖变了要同步更新它（C
 ## 版本号与发布
 
 手机版与 PC **分开发布**：版本号唯一来源是 `mobile/VERSION`（一行，如 `3.2.2`），tag 是 `mobile-v<版本>`，由
-`.github/workflows/release-mobile.yml` 只构建 APK（PC 与 cloud 不动）。3.2.1 及以前与 PC 同一个版本号、同一个 `v*` tag 发布过，
-所以**版本号只能从 3.2.1 往上走**（versionCode 变小的包装不上去）。只发手机版：
+`.github/workflows/release-mobile.yml` 构建三个 APK 与一个不签名的 IPA（PC 与 cloud 不动）。**每个手机版都必须同时带 APK 与 IPA**。
+3.2.1 及以前与 PC 同一个版本号、同一个 `v*` tag 发布过，所以**版本号只能从 3.2.1 往上走**（versionCode 变小的包装不上去）。只发手机版：
 
-1. 改 `mobile/VERSION`，写发布说明 `.github/release-notes/mobile-v<版本>.md`，提交推 main（等 `Mobile CI` 绿）
+1. 改 `mobile/VERSION`，写发布说明 `.github/release-notes/mobile-v<版本>.md`（含 iOS 段落：IPA 不签名、要用 AltStore / Sideloadly 等自己签名安装、
+   免费 Apple ID 7 天过期、未经真机验收），提交推 main（等 `Mobile CI` 绿，含 ios 作业）
 2. `git tag mobile-v<版本> && git push origin mobile-v<版本>` → `Release (mobile)` 运行；release 一律**不标 Latest**
    （Latest 留给 PC：已装的 PC 只看 `/releases/latest`），版本号含 `-` 时标 pre-release
-3. APK 构建 / 签名失败时 release 停在 draft；偶发失败在该次运行上 Re-run failed jobs，或 `gh workflow run "Release (mobile)" -f tag=mobile-v<版本>` 补建
+3. APK 构建 / 签名或 IPA 构建任一失败，release 都停在 draft：在该次运行上 Re-run failed jobs（连同 publish 重跑并转正）。
+   `gh workflow run "Release (mobile)" -f tag=mobile-v<版本>` 只给已转正的 release 补建 / 覆盖资产，不会把 draft 转正
 
 应用内更新列 GitHub 的 `/releases`，在带 APK 的正式版里取版本号最大的（`mobile-v*` 去掉前缀再比较，旧的 `v*` 同发 release 也算），
 不看 Latest。⚠️ 3.2.1 的手机版还在查 `/releases/latest`，看不到 `mobile-v*` 的发布：这些用户要从 Release 页手动装一次新版，之后就能应用内升级。
@@ -132,4 +134,4 @@ fail…"）：现在能编，升级 Flutter 前先看插件有没有迁到 Built
   - WebDAV 走 Rust 的 rustls（不经 NSURLSession），App Transport Security 管不到，`http://` 的 WebDAV 也能连
 - CI：`mobile-ci.yml` 的 `ios` 作业打 IPA（产物 `mini-todo-ios-unsigned-ipa`），再挑最新 iOS 运行时的一台 iPhone 模拟器跑
   `flutter test integration_test/app_smoke_test.dart`（真实启动路径 → 经 Rust 建一条待办并等首页显示 → 通知插件的 iOS 初始化）；
-  `release-mobile.yml` 的 `build-ios` 把 IPA 传到 Release，失败不挡发布
+  `release-mobile.yml` 的 `build-ios` 把 IPA 传到 Release，它失败时 release 停在 draft（每个手机版都必须带 IPA）

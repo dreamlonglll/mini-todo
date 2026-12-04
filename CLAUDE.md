@@ -964,8 +964,9 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
   → `build-android`（不碰密钥，出 debug 签名的包）→ `sign-android`（环境 `android-release`，另一台 runner 上只跑签名脚本：Secrets 还原密钥库、
   apksigner 重新签名、核对证书指纹）出 `mini-todo_<版本>_android-{arm64-v8a,armeabi-v7a,x86_64}.apk` → publish 上传 `SHA256SUMS.txt` 并转正。
   **一律 `--latest=false`**：Latest 留给 PC（已装的 PC 只看 `/releases/latest`），手机版的应用内更新自己列 `/releases` 找带 APK 的最新正式版。
-  Android 失败时 release 停在 draft。`build-ios`（macOS runner，不签名的 `mini-todo_<版本>_ios-unsigned.ipa`，构建与上传同一个作业）**失败不挡发布**。
-  `workflow_dispatch`（tag）给已有的手机版 release 补建 APK 与 IPA。发布说明 `.github/release-notes/mobile-v<版本>.md`
+  `build-ios`（macOS runner，不签名的 `mini-todo_<版本>_ios-unsigned.ipa`，构建与上传同一个作业）。**每个手机版都必须同时带 APK 与 IPA**：
+  Android 或 iOS 任一失败，release 都停在 draft（Re-run failed jobs 补救）。`workflow_dispatch`（tag）给已有的手机版 release 补建 APK 与 IPA
+  （补建时 IPA 不是必需的：mobile-v3.2.3 及以前的 tag 编不出 IPA）。发布说明 `.github/release-notes/mobile-v<版本>.md`
 - `cache-warm.yml`：在 main 上预热 release 用的 Rust 缓存（`release.yml` 只读缓存；`gpui-windows` / `gpui-macos` / `cloud` 三个作业与 release 逐字对齐）
 - `pc-gpui-ci.yml`：Windows fmt / clippy / test + release 构建（上传 `mini-todo-gpui-windows-x64` 产物），Linux clippy / test，
   macOS clippy / test + universal release 构建并组装 `.app`（上传 `mini-todo-gpui-macos-universal` 产物）

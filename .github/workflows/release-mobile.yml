@@ -11,15 +11,17 @@ name: Release (mobile)
 #   版本比较里是 0，不会误报，但会挡住真正的 PC 新版本）。手机版自己列 `/releases` 找带 APK 的最新正式版（mobile/lib/logic/update_logic.dart）
 # - build-android → sign-android：构建作业不碰任何 Secrets（构建期会执行几百个 Rust / Gradle 依赖的构建脚本），打出 debug 签名的包；
 #   签名作业在另一台 runner 上只跑本仓库的签名脚本与 SDK 自带的 apksigner：Secrets 还原正式密钥库、重新签名、核对证书指纹，再上传
-# - publish：对 release 的全部资产算 SHA256SUMS.txt 上传，再把 draft 转正（仍然 `--latest=false`）。发布只看 Android：
-#   Android 构建或签名失败时 release 停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
+# - publish：对 release 的全部资产算 SHA256SUMS.txt 上传，再把 draft 转正（仍然 `--latest=false`）。**每个手机版都必须同时带 APK 与 IPA**：
+#   Android 构建 / 签名或 iOS 构建任一失败，release 都停在 draft（匿名用户看不到）：修好后在该次运行上 Re-run failed jobs
+#   （会连同下游的 publish 一起重跑并转正）
 # - 资产名同以前随 PC 发布时：`mini-todo_<版本>_android-<abi>.apk`（arm64-v8a / armeabi-v7a / x86_64）+ `SHA256SUMS.txt`
-# - build-ios：不签名的 IPA `mini-todo_<版本>_ios-unsigned.ipa`（预览，用户自己签名安装）。没有密钥，构建与上传在同一个作业
-#   （同 release.yml 的 build-macos）。**失败不挡发布**：publish 只看 Android，iOS 失败时作业标红，之后 Re-run failed jobs
-#   或 workflow_dispatch 补建（补建后 publish 会重算 SHA256SUMS.txt，所以要让 publish 也重跑）
+# - build-ios：不签名的 IPA `mini-todo_<版本>_ios-unsigned.ipa`（用户自己签名安装）。没有密钥，构建与上传在同一个作业
+#   （同 release.yml 的 build-macos）
 #
 # 手动触发（workflow_dispatch）= 给**已存在**的手机版 release 补建 APK 与 IPA：不新建 release、不生成 changelog，从 inputs.tag 的代码构建，
 # `--clobber` 覆盖同名资产，publish 只重算 SHA256SUMS.txt，不碰 draft / prerelease / latest。工作流取自触发时选的分支，代码取自 tag。
+# 补建时 IPA 不是必需的：比 iOS 支持早的 tag（mobile-v3.2.3 及以前）编不出 IPA，build-ios 失败也照样重算校验和。
+# 停在 draft 的 release 不要用补建来救（补建不转正），用 Re-run failed jobs
 #
 # 安全口径与 release.yml 相同：顶层只给 contents: read，写 release 的作业各自提权；checkout 不把 token 落进 .git/config；
 # 所有 action 钉 commit SHA（行尾注释是原 tag）。签名作业的环境 `android-release` 必须放行 tag `mobile-v*`
@@ -277,7 +279,7 @@ jobs:
           printf 'upload: %s\n' "${files[@]}"
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
-  # iOS 预览：不签名的 IPA。不碰任何 Secrets；失败不挡发布（publish 的 if 不看它）
+  # iOS：不签名的 IPA。不碰任何 Secrets；推 tag 发布时是必需的（失败则 publish 不跑、release 停在 draft）
   build-ios:
     name: iOS build & upload (unsigned IPA, mobile)
     needs: [create-release]
@@ -339,13 +341,13 @@ jobs:
           printf 'upload: %s\n' "${files[@]}"
           gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
 
-  # 签名上传成功后：对 release 的全部资产算 SHA256 → SHA256SUMS.txt 覆盖上传（手机版应用内更新靠它校验 APK）；
-  # push 路径再把 draft 转正，仍然不标 Latest。手动补建只重算校验和。
-  # 等 build-ios 跑完（成功或失败都行）再算校验和，IPA 成功时也在 SHA256SUMS.txt 里
+  # APK 签名上传、IPA 上传都成功后：对 release 的全部资产算 SHA256 → SHA256SUMS.txt 覆盖上传（手机版应用内更新靠它校验 APK）；
+  # push 路径再把 draft 转正，仍然不标 Latest。手动补建只重算校验和，且不要求 IPA（旧 tag 编不出来，见文件头）
   publish:
     needs: [create-release, sign-android, build-ios]
     if: >-
       !cancelled() && needs.sign-android.result == 'success' &&
+      (needs.build-ios.result == 'success' || github.event_name == 'workflow_dispatch') &&
       (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
