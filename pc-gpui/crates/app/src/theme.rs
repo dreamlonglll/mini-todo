@@ -891,6 +891,166 @@ pub mod update_window {
     pub const FOOTER_GAP: f32 = 10.;
 }
 
+/// 应用内通知窗口尺寸与动效 token（`windows::notification`）
+///
+/// 窗口客户区 360×132（`mini_todo_core::reminder::NOTIFICATION_WIDTH/HEIGHT`），卡片贴合客户区以直接享受
+/// Windows 11 DWM / macOS 原生圆角与硬件外阴影，避免透明留白触发双层系统边框。
+pub mod notification_window {
+    use std::time::Duration;
+
+    /// 卡片外圆角 8（与 Windows 11 DWM 原生 `DWMWCP_ROUND` 8px 圆角严丝合缝）；底栏内嵌圆角 7
+    pub const CARD_RADIUS: f32 = 8.;
+    pub const FOOTER_RADIUS: f32 = 7.;
+    /// 底部快捷操作栏高度
+    pub const FOOTER_HEIGHT: f32 = 34.;
+    /// 左侧强调色条宽度
+    pub const ACCENT_BAR_WIDTH: f32 = 3.5;
+    /// 左侧铃铛徽章尺寸与圆角
+    pub const ICON_BOX_SIZE: f32 = 34.;
+    pub const ICON_BOX_RADIUS: f32 = 9.;
+    pub const ICON_SIZE: f32 = 17.;
+    /// 右上角关闭按钮尺寸与图标
+    pub const CLOSE_BTN_SIZE: f32 = 22.;
+    pub const CLOSE_ICON_SIZE: f32 = 12.;
+    /// 底栏按钮高度与圆角
+    pub const ACTION_BTN_HEIGHT: f32 = 23.;
+    pub const ACTION_BTN_RADIUS: f32 = 6.;
+    /// 进场淡入与内容微滑入动效时长与水平起始位移
+    pub const ENTER_DURATION: Duration = Duration::from_millis(240);
+    pub const ENTER_SLIDE_X: f32 = 10.;
+}
+
+/// 应用内通知窗口颜色（跟随默认清单窗口的浅 / 深色主题；卡片底色不透明，避免 GPUI 外阴影透过半透明背景显示）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotificationTokens {
+    pub is_dark: bool,
+    /// 卡片主体底色（100% 不透明）
+    pub card_bg: Hsla,
+    /// 卡片外描边 / 悬停描边
+    pub card_border: Hsla,
+    pub card_border_hover: Hsla,
+    /// 底栏底色与顶部分隔线
+    pub footer_bg: Hsla,
+    pub footer_border: Hsla,
+    /// 待办标题 / 正文描述 / 空描述引导文案 / 元信息（提醒时间）
+    pub title: Hsla,
+    pub description: Hsla,
+    pub placeholder: Hsla,
+    pub meta: Hsla,
+    /// 重复提醒图标色
+    pub repeat_icon: Hsla,
+    /// 底栏左侧品牌 / 清单名
+    pub footer_text: Hsla,
+    /// 关闭按钮图标 / 悬停底 / 悬停图标
+    pub close_icon: Hsla,
+    pub close_hover_bg: Hsla,
+    pub close_hover_icon: Hsla,
+    /// 「知道了」次按钮
+    pub btn_bg: Hsla,
+    pub btn_border: Hsla,
+    pub btn_text: Hsla,
+    pub btn_hover_bg: Hsla,
+    pub btn_hover_border: Hsla,
+    pub btn_hover_text: Hsla,
+    /// 「完成」快捷按钮
+    pub complete_icon: Hsla,
+    pub complete_bg: Hsla,
+    pub complete_border: Hsla,
+    pub complete_text: Hsla,
+    pub complete_hover_bg: Hsla,
+    pub complete_hover_border: Hsla,
+    pub complete_hover_text: Hsla,
+    /// 已完成态轻标签
+    pub done_text: Hsla,
+}
+
+static NOTIFICATION_LIGHT: LazyLock<NotificationTokens> = LazyLock::new(|| NotificationTokens {
+    is_dark: false,
+    card_bg: hex(0xFFFFFF),
+    card_border: hex(0xE2E8F0),
+    card_border_hover: hex(0xCBD5E1),
+    footer_bg: hex(0xF8FAFC),
+    footer_border: hex(0xF1F5F9),
+    title: hex(0x0F172A),
+    description: hex(0x475569),
+    placeholder: hex(0x94A3B8),
+    meta: hex(0x64748B),
+    repeat_icon: hex(0x3B82F6),
+    footer_text: hex(0x94A3B8),
+    close_icon: hex(0x94A3B8),
+    close_hover_bg: hex(0xF1F5F9),
+    close_hover_icon: hex(0x334155),
+    btn_bg: hex(0xFFFFFF),
+    btn_border: hex(0xE2E8F0),
+    btn_text: hex(0x475569),
+    btn_hover_bg: hex(0xF1F5F9),
+    btn_hover_border: hex(0xCBD5E1),
+    btn_hover_text: hex(0x0F172A),
+    complete_icon: hex(0x10B981),
+    complete_bg: hex(0xFFFFFF),
+    complete_border: hex(0xE2E8F0),
+    complete_text: hex(0x334155),
+    complete_hover_bg: hex(0xECFDF5),
+    complete_hover_border: hex(0x6EE7B7),
+    complete_hover_text: hex(0x059669),
+    done_text: hex(0x059669),
+});
+
+static NOTIFICATION_DARK: LazyLock<NotificationTokens> = LazyLock::new(|| NotificationTokens {
+    is_dark: true,
+    card_bg: hex(0x161E2E),
+    card_border: rgba_css(255, 255, 255, 0.12),
+    card_border_hover: rgba_css(255, 255, 255, 0.22),
+    footer_bg: hex(0x111827),
+    footer_border: rgba_css(255, 255, 255, 0.07),
+    title: hex(0xF8FAFC),
+    description: hex(0xCBD5E1),
+    placeholder: hex(0x64748B),
+    meta: hex(0x94A3B8),
+    repeat_icon: hex(0x60A5FA),
+    footer_text: hex(0x64748B),
+    close_icon: hex(0x94A3B8),
+    close_hover_bg: rgba_css(255, 255, 255, 0.10),
+    close_hover_icon: hex(0xF8FAFC),
+    btn_bg: rgba_css(255, 255, 255, 0.06),
+    btn_border: rgba_css(255, 255, 255, 0.10),
+    btn_text: hex(0xCBD5E1),
+    btn_hover_bg: rgba_css(255, 255, 255, 0.13),
+    btn_hover_border: rgba_css(255, 255, 255, 0.20),
+    btn_hover_text: hex(0xFFFFFF),
+    complete_icon: hex(0x34D399),
+    complete_bg: rgba_css(16, 185, 129, 0.12),
+    complete_border: rgba_css(52, 211, 153, 0.24),
+    complete_text: hex(0xA7F3D0),
+    complete_hover_bg: rgba_css(16, 185, 129, 0.24),
+    complete_hover_border: rgba_css(52, 211, 153, 0.48),
+    complete_hover_text: hex(0xECFDF5),
+    done_text: hex(0x34D399),
+});
+
+/// 应用内通知窗口配色（`dark` 跟随默认清单窗口的日 / 夜）
+pub fn notification_tokens(dark: bool) -> &'static NotificationTokens {
+    if dark {
+        &NOTIFICATION_DARK
+    } else {
+        &NOTIFICATION_LIGHT
+    }
+}
+
+impl NotificationTokens {
+    /// 铃铛图标框的柔和底色与描边（按待办强调色与当前主题底色混合）
+    pub fn icon_surface(&self, accent: Hsla) -> (Hsla, Hsla) {
+        if self.is_dark {
+            (accent.opacity(0.16), accent.opacity(0.28))
+        } else {
+            (
+                editor_theme::tint(accent, 0.10),
+                editor_theme::tint(accent, 0.20),
+            )
+        }
+    }
+}
+
 // ---- 设置窗口（ui-settings-fence.md §2；Tailwind slate 系，与 `light()` 重合的直接取 `light()`） ----
 
 /// 设置窗口专用颜色
@@ -1119,6 +1279,20 @@ mod tests {
         assert_eq!(dark_menu.bg, hex(0x1D1E1F));
         assert_eq!(dark_menu.hover_bg, hex(0x18222B));
         assert_eq!(dark_menu.primary, light_menu.primary);
+    }
+
+    #[test]
+    fn notification_tokens_keep_card_surface_opaque_in_both_themes() {
+        let light_tok = notification_tokens(false);
+        let dark_tok = notification_tokens(true);
+        assert!(!light_tok.is_dark && dark_tok.is_dark);
+        // 卡片底色不透明，避免透过半透明底色影响文字可读性
+        assert!((light_tok.card_bg.a - 1.0).abs() < 1e-6);
+        assert!((dark_tok.card_bg.a - 1.0).abs() < 1e-6);
+        let (l_bg, _) = light_tok.icon_surface(light().primary);
+        let (d_bg, _) = dark_tok.icon_surface(light().primary);
+        assert!((l_bg.a - 1.0).abs() < 1e-6);
+        assert!(d_bg.a < 0.3);
     }
 
     #[test]

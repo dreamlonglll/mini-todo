@@ -72,10 +72,10 @@ impl Default for SlotPool {
     }
 }
 
-// 通知窗口尺寸与间距（逻辑像素）
-pub const NOTIFICATION_WIDTH: f64 = 320.0;
-pub const NOTIFICATION_HEIGHT: f64 = 120.0;
-pub const NOTIFICATION_MARGIN: f64 = 20.0;
+// 通知窗口尺寸与间距（逻辑像素；贴合系统原生圆角与硬件外阴影，避免透明壳出现双层 DWM 边框）
+pub const NOTIFICATION_WIDTH: f64 = 360.0;
+pub const NOTIFICATION_HEIGHT: f64 = 132.0;
+pub const NOTIFICATION_MARGIN: f64 = 16.0;
 pub const NOTIFICATION_SPACING: f64 = 10.0;
 
 /// 取一个空闲槽位（最小的未占用编号）
@@ -202,6 +202,10 @@ pub struct Reminder {
     pub id: i64,
     pub title: String,
     pub description: Option<String>,
+    /// 待办颜色（HEX，如 `#EF4444`；空或非法时由界面回落主色）
+    pub color: String,
+    /// 所属清单 id（`None` 表示归属未知，按默认清单处理）
+    pub list_id: Option<i64>,
     pub repeat_enabled: bool,
     pub repeat_type: Option<String>,
     pub repeat_interval: i32,
@@ -260,22 +264,27 @@ pub fn notification_kind(db: &Database) -> NotificationKind {
     }
 }
 
-const PENDING_COLUMNS: &str = "id, title, description, repeat_enabled, repeat_type, \
-     repeat_interval, repeat_weekdays, repeat_month_day, notify_at, notify_before";
+const PENDING_COLUMNS: &str = "id, title, description, color, list_id, repeat_enabled, \
+     repeat_type, repeat_interval, repeat_weekdays, repeat_month_day, notify_at, notify_before";
 
-/// 重复提醒相关列类型不对时按"未设置"处理：坏掉的可选字段不该让整条提醒发不出去
+/// 重复提醒与展示辅助列类型不对时按"未设置"处理：坏掉的可选字段不该让整条提醒发不出去
 fn pending_from_row(row: &rusqlite::Row) -> rusqlite::Result<Reminder> {
     Ok(Reminder {
         id: row.get(0)?,
         title: row.get(1)?,
         description: row.get::<_, Option<String>>(2)?,
-        repeat_enabled: row.get::<_, i32>(3).unwrap_or(0) != 0,
-        repeat_type: row.get(4).unwrap_or(None),
-        repeat_interval: row.get(5).unwrap_or(1),
-        repeat_weekdays: row.get(6).unwrap_or(None),
-        repeat_month_day: row.get(7).unwrap_or(None),
-        notify_at: row.get(8).unwrap_or(None),
-        notify_before: row.get::<_, Option<i32>>(9).unwrap_or(None).unwrap_or(0),
+        color: row
+            .get::<_, Option<String>>(3)
+            .unwrap_or(None)
+            .unwrap_or_default(),
+        list_id: row.get(4).unwrap_or(None),
+        repeat_enabled: row.get::<_, i32>(5).unwrap_or(0) != 0,
+        repeat_type: row.get(6).unwrap_or(None),
+        repeat_interval: row.get(7).unwrap_or(1),
+        repeat_weekdays: row.get(8).unwrap_or(None),
+        repeat_month_day: row.get(9).unwrap_or(None),
+        notify_at: row.get(10).unwrap_or(None),
+        notify_before: row.get::<_, Option<i32>>(11).unwrap_or(None).unwrap_or(0),
     })
 }
 
@@ -674,6 +683,8 @@ mod tests {
             id: 1,
             title: "t".to_string(),
             description: None,
+            color: String::new(),
+            list_id: None,
             repeat_enabled: true,
             repeat_type: Some(kind.to_string()),
             repeat_interval: interval,
@@ -739,22 +750,29 @@ mod tests {
     #[test]
     fn first_notification_sits_in_the_bottom_right_of_the_work_area() {
         let (x, y) = notification_position(AREA_125, REQUESTED_SIZE, 0);
-        assert_eq!(x, 1536.0 - 20.0 - 320.0);
-        assert!((y - (825.6 - 20.0 - 120.0)).abs() < 1e-9);
+        assert_eq!(x, 1536.0 - NOTIFICATION_MARGIN - NOTIFICATION_WIDTH);
+        assert!((y - (825.6 - NOTIFICATION_MARGIN - NOTIFICATION_HEIGHT)).abs() < 1e-9);
         assert_inside(AREA_125, REQUESTED_SIZE, (x, y));
     }
 
     #[test]
     fn notifications_stack_upwards_then_wrap_into_new_columns() {
-        // 825.6 高：每列放得下 (825.6 - 40 + 10) / 130 = 6 个
+        // 825.6 高：每列放得下 floor((825.6 - 32 + 10) / 142) = 5 个
         let (x0, y0) = notification_position(AREA_125, REQUESTED_SIZE, 0);
         let (x1, y1) = notification_position(AREA_125, REQUESTED_SIZE, 1);
         assert_eq!(x1, x0);
-        assert!((y0 - y1 - 130.0).abs() < 1e-9, "向上堆叠");
+        assert!(
+            (y0 - y1 - (NOTIFICATION_HEIGHT + NOTIFICATION_SPACING)).abs() < 1e-9,
+            "向上堆叠"
+        );
 
-        let (x6, y6) = notification_position(AREA_125, REQUESTED_SIZE, 6);
-        assert_eq!(x6, x0 - 330.0, "第 7 个换到左边一列");
-        assert_eq!(y6, y0);
+        let (x5, y5) = notification_position(AREA_125, REQUESTED_SIZE, 5);
+        assert_eq!(
+            x5,
+            x0 - (NOTIFICATION_WIDTH + NOTIFICATION_SPACING),
+            "第 6 个换到左边一列"
+        );
+        assert_eq!(y5, y0);
 
         for slot in 0..200 {
             assert_inside(
@@ -792,9 +810,8 @@ mod tests {
         assert!(x.is_finite() && y.is_finite());
     }
 
-    /// e2e 实测（Linux，GDK_SCALE=2）：请求 320×120，GTK 撑成 320×200；按请求尺寸算的位置
-    /// 让窗口底部被工作区边缘切掉 80 个逻辑像素。按真实尺寸重算后整扇窗口都在工作区内，
-    /// 堆叠也按真实行高
+    /// e2e 实测（Linux，GDK_SCALE=2）：平台可能撑高通知窗口（例如撑到 200 高）；按请求尺寸算的位置
+    /// 会让窗口底部被工作区边缘切掉。按真实尺寸重算后整扇窗口都在工作区内，堆叠也按真实行高
     #[test]
     fn taller_than_requested_windows_stay_inside_the_work_area() {
         // 1600×1000 物理 @2x，无面板
@@ -804,24 +821,30 @@ mod tests {
             width: 800.0,
             height: 500.0,
         };
-        let actual = NotificationSize::from_physical(640, 400, 2.0).unwrap();
+        let actual = NotificationSize::from_physical(720, 440, 2.0).unwrap();
         assert_eq!(
             actual,
             NotificationSize {
-                width: 320.0,
-                height: 200.0
+                width: 360.0,
+                height: 220.0
             }
         );
         assert!(actual.differs_from(REQUESTED_SIZE));
 
-        // 旧算法（按请求尺寸）：y = 360，底边 560 > 500，被切掉
+        // 旧算法（按请求尺寸）：y = 500 - 16 - 132 = 352，底边 352 + 220 = 572 > 500，被切掉
         let (_, stale_y) = notification_position(area, REQUESTED_SIZE, 0);
         assert!(stale_y + actual.height > area.height);
 
         let (x0, y0) = notification_position(area, actual, 0);
-        assert_eq!((x0, y0), (800.0 - 20.0 - 320.0, 500.0 - 20.0 - 200.0));
+        assert_eq!(
+            (x0, y0),
+            (
+                800.0 - NOTIFICATION_MARGIN - 360.0,
+                500.0 - NOTIFICATION_MARGIN - 220.0
+            )
+        );
         let (_, y1) = notification_position(area, actual, 1);
-        assert_eq!(y0 - y1, 210.0, "按真实行高向上堆叠");
+        assert_eq!(y0 - y1, 220.0 + NOTIFICATION_SPACING, "按真实行高向上堆叠");
         for slot in 0..50 {
             assert_inside(area, actual, notification_position(area, actual, slot));
         }
@@ -829,11 +852,11 @@ mod tests {
 
     #[test]
     fn physical_sizes_convert_with_the_scale_factor_and_reject_garbage() {
-        let s = NotificationSize::from_physical(400, 150, 1.25).unwrap();
+        let s = NotificationSize::from_physical(450, 165, 1.25).unwrap();
         assert!(!s.differs_from(REQUESTED_SIZE), "舍入误差内视为相同: {s:?}");
-        assert_eq!(NotificationSize::from_physical(0, 150, 1.0), None);
-        assert_eq!(NotificationSize::from_physical(320, 120, 0.0), None);
-        assert_eq!(NotificationSize::from_physical(320, 120, f64::NAN), None);
+        assert_eq!(NotificationSize::from_physical(0, 165, 1.0), None);
+        assert_eq!(NotificationSize::from_physical(360, 132, 0.0), None);
+        assert_eq!(NotificationSize::from_physical(360, 132, f64::NAN), None);
     }
 
     // ---- notify_at 解析 ----
@@ -1208,15 +1231,34 @@ mod tests {
             "尺寸符合预期不用挪"
         );
         let taller = NotificationSize {
-            width: 320.0,
-            height: 200.0,
+            width: 360.0,
+            height: 220.0,
         };
         assert_eq!(
             fit_to_actual_size(area, 0, REQUESTED_SIZE, taller),
-            Some((460.0, 280.0))
+            Some((
+                800.0 - NOTIFICATION_MARGIN - 360.0,
+                500.0 - NOTIFICATION_MARGIN - 220.0
+            ))
         );
         assert_eq!(last_actual_size(), Some(taller));
         assert!(next_window_label().starts_with("notification_"));
+    }
+
+    #[test]
+    fn pending_query_carries_todo_color_and_list_id() {
+        let db = Database::new_in_memory().unwrap();
+        insert_reminder(&db, 1, "2020-01-01 09:00:00", "");
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE todos SET color = '#EF4444', list_id = 1 WHERE id = 1",
+                [],
+            )
+        })
+        .unwrap();
+        let reminder = pending(&db, 1);
+        assert_eq!(reminder.color, "#EF4444");
+        assert_eq!(reminder.list_id, Some(1));
     }
 
     // ---- 接下来的触发时刻（手机端排程）----

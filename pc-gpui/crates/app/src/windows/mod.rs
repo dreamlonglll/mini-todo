@@ -731,15 +731,16 @@ pub fn open_debug(cx: &mut App, items: &[DebugOpen]) {
                         .cloned()
                 });
                 let content = match todo {
-                    Some(todo) => notification::NotificationContent {
-                        todo_id: Some(todo.id),
-                        title: todo.title,
-                        description: todo.description.unwrap_or_default(),
-                    },
+                    Some(todo) => notification::NotificationContent::from(&todo),
                     None => notification::NotificationContent {
                         todo_id: *todo_id,
                         title: "待办提醒".into(),
                         description: mini_todo_core::reminder::DEFAULT_BODY.into(),
+                        color: None,
+                        notify_at: None,
+                        notify_before: 0,
+                        repeat_enabled: false,
+                        list_id: None,
                     },
                 };
                 notification::open(cx, content);

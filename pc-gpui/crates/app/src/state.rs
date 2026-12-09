@@ -763,6 +763,23 @@ impl AppState {
         })
     }
 
+    /// 显式设置完成态（`updateTodo(id, {completed})`；通知窗口的「完成」按钮用它避免把已完成的反切换回未完成）
+    pub fn set_completed(
+        &mut self,
+        id: i64,
+        completed: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Todo, String>> {
+        self.update_todo(
+            id,
+            UpdateTodoRequest {
+                completed: Some(completed),
+                ..empty_update()
+            },
+            cx,
+        )
+    }
+
     /// 切换完成态（`updateTodo(id, {completed: !completed})`）
     pub fn toggle_complete(
         &mut self,
@@ -770,14 +787,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Task<Result<Todo, String>> {
         let completed = self.todo(id).is_some_and(|t| t.completed);
-        self.update_todo(
-            id,
-            UpdateTodoRequest {
-                completed: Some(!completed),
-                ..empty_update()
-            },
-            cx,
-        )
+        self.set_completed(id, !completed, cx)
     }
 
     /// 改象限（四象限拖拽；`color` 为 Some 时同时改颜色）

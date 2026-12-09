@@ -498,8 +498,8 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         wins = app.x.find(ui.NOTIFICATION)
         spots = {(w.x, w.y) for w in wins}
         check(len(spots) == len(wins), f"notification windows overlap: {wins}")
-        for w in wins:  # 关掉通知（右上角 ×）
-            app.x.click(w, w.w - 20, 20)
+        for w in wins:  # 关掉通知（右上角 ×：边框 1 + 内边距 10 + 按钮半宽 11 = 22；顶边框 1 + 内边距 10 + 半高 11 = 22）
+            app.x.click(w, w.w - 22, 22)
         return f"window {win.w}x{win.h}+{win.x}+{win.y}; {fmt(due)} -> {r['notify_at']}; {len(wins)} notification(s)"
     res.run("F09b daily repeat reminder fires an in-app notification window and advances +1 day", f09b, on_fail)
 

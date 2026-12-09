@@ -464,7 +464,7 @@ WINDOW_CASES = [
     ("W09", "main,settings:screen", "设置-屏幕配置", "设置", (680, 560)),
     ("W10", "main,settings:about", "设置-关于", "设置", (680, 560)),
     ("W11", "main,completed", "已完成", "已完成", (460, 550)),
-    ("W12", "main,notification:1", "应用内通知", "通知", (320, 120)),
+    ("W12", "main,notification:1", "应用内通知", "通知", (360, 132)),
     # 3.1：日历是独立窗口（系统标题「日历」，596×600），不再加宽默认清单窗口；新清单窗口的系统标题 = 清单名（新建时「清单」）
     ("W13", "main,calendar", "日历窗口", CALENDAR, (596, 600)),
     ("W14", "main,list:new", "新建的清单窗口", "清单", (380, 600)),
@@ -884,11 +884,11 @@ def group_notifications() -> None:
             print(f"    work={m['work']} clients={[(x, y, w, h) for y, x, w, h in ys]} rects={[n.rect() for n in wins]}")
             desc = f"work={m['work']} client=({x0},{y0},{w0}×{h0}) rects={[n.rect() for n in wins]}"
             geo.update(desc=desc, right=x0 + w0, bottom=y0 + h0, wr=wr, wb=wb, s=s)
-            c.near(x0 + w0, wr - round(20 * s), 3, f"最下方通知客户区右边缘 = 工作区右 - 20（{desc}）")
-            # 下边距单独在 N02 精确检查；这里只要求贴着工作区右下角（在工作区内、离底边不超过 30）
-            c.ok(wb - 30 * s <= y0 + h0 <= wb, f"最下方通知贴近工作区底边（下边缘 {y0 + h0}，工作区底 {wb}）")
-            c.near(round(w0 / s), 320, 2, "通知逻辑宽")
-            c.near(round(h0 / s), 120, 2, "通知逻辑高")
+            c.near(x0 + w0, wr - round(16 * s), 3, f"最下方通知客户区右边缘 = 工作区右 - 16（{desc}）")
+            # 下边距单独在 N02 精确检查；这里只要求贴着工作区右下角（在工作区内、离底边不超过 28）
+            c.ok(wb - 28 * s <= y0 + h0 <= wb, f"最下方通知贴近工作区底边（下边缘 {y0 + h0}，工作区底 {wb}）")
+            c.near(round(w0 / s), 360, 2, "通知逻辑宽")
+            c.near(round(h0 / s), 132, 2, "通知逻辑高")
             for i in range(1, len(ys)):
                 c.near(ys[i - 1][0] - ys[i][0], h0 + round(10 * s), 3, f"第 {i + 1} 条叠在上一条之上（间距 10）")
                 c.near(ys[i][1] + ys[i][2], x0 + w0, 2, f"第 {i + 1} 条右对齐")
@@ -906,17 +906,17 @@ def group_notifications() -> None:
     def n02():
         if not geo:
             raise Skip("N01 没有拿到通知窗口几何")
-        expected = geo["wb"] - round(20 * geo["s"])
+        expected = geo["wb"] - round(16 * geo["s"])
         off = expected - geo["bottom"]
         if abs(off) > 1:
             raise AssertionError(
-                f"通知客户区下边缘 {geo['bottom']}，规格为工作区底 - 20 = {expected}（偏差 {off}px；{geo['desc']}）。"
+                f"通知客户区下边缘 {geo['bottom']}，规格为工作区底 - 16 = {expected}（偏差 {off}px；{geo['desc']}）。"
                 "GPUI(gpui-pre-windows 0.3.9) calculate_window_rect 把只在底部的不可见边框高度对半分到上下，"
                 "按逻辑坐标建的窗口客户区整体比请求位置高 height_offset/2（96 DPI 下 4px）")
-        return f"下边距 20px（{geo['desc']}）"
+        return f"下边距 16px（{geo['desc']}）"
 
     C.report.case("N01", "应用内通知：TOOLWINDOW|TOPMOST、无 WS_SYSMENU、不抢焦点、右对齐、自下而上叠放（间距 10）", n01)
-    C.report.case("N02", "应用内通知：客户区距工作区底边正好 20px", n02)
+    C.report.case("N02", "应用内通知：客户区距工作区底边正好 16px", n02)
 
 
 # ----------------------------------------------------------------------------- I：交互

@@ -269,7 +269,7 @@ deliver(&Reminder) -> Result<(), String>：
 
 | 项 | 说明 | 旧代码 |
 |---|---|---|
-| `Reminder { id, title, description, repeat_* , notify_at, notify_before }`、`Reminder::body() -> &str` | 待发送的提醒；正文缺省 `DEFAULT_BODY = "待办事项提醒"`；`notify_before` 库里 NULL 按 0 | `PendingNotification` |
+| `Reminder { id, title, description, color, list_id, repeat_* , notify_at, notify_before }`、`Reminder::body() -> &str` | 待发送的提醒；正文缺省 `DEFAULT_BODY = "待办事项提醒"`；`notify_before` 库里 NULL 按 0 | `PendingNotification` |
 | `Reminder::fire_time() -> Option<NaiveDateTime>` | 这一次的触发时刻 = `notify_at` − 提前量（与 `run_due` 的"到点"口径相同）；无法解析 / 提前量为负（SQLite 算不出、`run_due` 永不选中）时 `None` | |
 | `Upcoming { todo_id, title, body, fire_at }`、`upcoming(db, now, until, limit) -> R<Vec<Upcoming>>` | **手机端排程用，PC 不调用**。未完成、未通知、有 `notify_at` 的待办里 `now < 触发时刻 <= until` 的，按 (触发时刻, id) 排序取前 `limit` 个；非重复只有一次，重复从当前 `notify_at` 起按 `calc_next_occurrence` 逐步推进（与 PC 到点后推进出的是同一串时间，月重复缺锚点时以当前日为锚），每一次都扣提前量；重复类型未知时只有当前这一次。已到点的不在这里（归 `run_due`）。纯读取 | |
 | `enum NotificationKind { System, App }`、`notification_kind(db)` | 每轮重新读（`app` → App，其它 / 读失败 → System） | `get_notification_type` |
@@ -279,11 +279,11 @@ deliver(&Reminder) -> Result<(), String>：
 | `STARTUP_DELAY = 5s` | 首次检查前的等待 | |
 | `SlotPool { acquire, release }`、`NOTIFICATION_SLOTS` | 堆叠槽位（取最小空闲） | `acquire_slot` / `release_slot` |
 | `WorkArea { x, y, width, height }`（逻辑像素）、`FALLBACK_WORK_AREA` | 主显示器工作区（GPUI `visible_bounds()` 即可） | `primary_work_area` |
-| `NotificationSize { width, height }`、`::from_physical`、`::differs_from`、`REQUESTED_SIZE`（320×120） | | |
+| `NotificationSize { width, height }`、`::from_physical`、`::differs_from`、`REQUESTED_SIZE`（360×132） | | |
 | `notification_position(area, size, slot) -> (f64, f64)` | 右下角起向上堆叠、满列向左换列、全满取模 | 同名 |
 | `last_actual_size()` / `remember_actual_size()` / `fit_to_actual_size(area, slot, placed_for, actual) -> Option<(f64, f64)>` | 按真实尺寸校正 | `fit_to_actual_size` |
 | `next_window_label() -> String` | `notification_{n}` | `NOTIFICATION_COUNTER` |
-| `NOTIFICATION_WIDTH/HEIGHT/MARGIN/SPACING` | 320 / 120 / 20 / 10（逻辑像素） | |
+| `NOTIFICATION_WIDTH/HEIGHT/MARGIN/SPACING` | 360 / 132 / 16 / 10（逻辑像素） | |
 
 ### `window_logic`
 
