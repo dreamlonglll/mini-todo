@@ -136,6 +136,7 @@ pc-gpui/scripts/shot.sh --no-build --open main,list:new --window 清单 /tmp/sho
 | `settings` / `settings:<general\|appearance\|data\|screen\|about>` | 设置窗口（指定左侧菜单） |
 | `completed` | 默认清单的已完成 |
 | `changelog` | 更新日志窗口，显示全部版本（`<=` 当前版本，不含「未发布」；同设置 → 关于「更新日志」） |
+| `update` | 版本更新弹窗（可配合 `MINI_TODO_DEBUG_LATEST_VERSION` 预览新版本日志与按钮状态） |
 | `notification` / `notification:<todoId>` | 应用内通知（无 id 时用默认文案；有 id 时用该待办的标题与描述） |
 | `fence:<fenceId>` | 收纳箱窗口 |
 | `fence:new` | 走托盘 / 菜单栏图标「新增收纳箱」同一实现新建一个收纳箱（在光标所在显示器右上角找空位，建收纳文件夹）并打开 |
@@ -160,6 +161,8 @@ GPUI 版新增的 debug 专用环境变量（release 一律忽略）：
 |---|---|
 | `MINI_TODO_DEBUG_CHANGELOG` | `auto`：数据隔离下也按正常规则判定启动时是否弹出更新日志、写本机记录 settings `last_run_version`。默认（不设）时隔离运行既不弹也不写——e2e / regress / 介绍视频常先用 `seed` 灌数据（= 已有数据库、没有记录），按正常规则会弹窗、打乱窗口断言。手测「从 3.0.x 升级」：用 v30 及更早的库；「从 3.1.0-pre 升级」：v31 库、删掉 `last_run_version` |
 | `MINI_TODO_DEBUG_DIALOG_PATH` | 非空时设置窗口的导出 / 导入文件对话框不弹出，直接返回该路径（导入导出冒烟测试） |
+| `MINI_TODO_DEBUG_UPDATE_API_URL` | 仅限本机回环 HTTP，覆盖版本检查 `/releases/latest` 地址并放行同机更新包下载（Windows E2E U 组） |
+| `MINI_TODO_DEBUG_CHANGELOG_URL` | 仅限本机回环 HTTP，覆盖远端 `assets/changelog.md` 拉取地址（Windows E2E U 组） |
 | `MINI_TODO_DEBUG_WINDOWS_UI` | `1` 时 Linux 上也显示 Windows 专有的设置项（「固定模式时，嵌入桌面中」），与按 Windows 渲染的参考截图对照 |
 | `MINI_TODO_DEBUG_FENCE_STATE` | `onedrive`：收纳箱窗口打开即显示云同步提示面板（Windows / Linux OneDrive 文案，macOS iCloud 文案）；`drag-hover`：显示外部拖入悬停的虚线框（两者在 Linux 上无法真实触发） |
 | `MINI_TODO_DESKTOP_DIR` | 非空时代替"用户桌面"（core `fence_fs::user_desktop_dir`：收纳箱移回的兜底目标、"不能收纳桌面本身"的保护、云同步提示的"来自桌面"判断）。mac e2e 用它让"移回桌面"落在临时目录：碰真实 `~/Desktop` 可能弹隐私授权框，runner 上没人点会一直卡住 |

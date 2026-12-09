@@ -23,10 +23,9 @@ use crate::state::{APP_VERSION, AppState, ViewMode};
 use crate::theme::{self, Palette, main_window as dims};
 use crate::ui::icon::{IconSource, icon, spinning};
 use crate::ui::message::{self, MessageKind};
-use crate::ui::message_box::{self, BoxKind, ConfirmOptions};
 use crate::ui::tooltip;
 use crate::windows::block::{BlockKey, DEFAULT_LIST_ID};
-use crate::windows::{ChildOf, completed, settings};
+use crate::windows::{ChildOf, completed, settings, update};
 
 /// 更新红点的光环动画周期
 const PULSE: Duration = Duration::from_secs(2);
@@ -347,27 +346,13 @@ impl ListWindow {
             })
     }
 
-    /// 点版本号且有更新：确认后打开 GitHub Release 页面（旧 `handleVersionClick`）
+    /// 点版本号且有更新：打开版本更新弹窗（展示升级日志，Windows 支持应用内下载并静默重启升级）
     fn confirm_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = self.state.read(cx);
-        if !state.has_update {
+        if !self.state.read(cx).has_update {
             return;
         }
-        let latest = state.latest_version.clone().unwrap_or_default();
-        message_box::confirm(
-            window,
-            cx,
-            ConfirmOptions::new("版本更新", format!("发现新版本 {latest}，是否前往下载？"))
-                .confirm_text("前往下载")
-                .cancel_text("稍后再说")
-                .kind(BoxKind::Info),
-            |confirmed, _, cx| {
-                if confirmed {
-                    let url = crate::services::update_check::releases_url(cx);
-                    cx.open_url(&url);
-                }
-            },
-        );
+        let parent = ChildOf::window(window, cx);
+        update::open(cx, Some(parent));
     }
 }
 

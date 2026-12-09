@@ -187,23 +187,29 @@ impl Section {
     /// 窗口里显示的 Markdown：内容里的 ATX 标题降一级、至少 [`MIN_BODY_HEADING_LEVEL`] 级并加粗（`### 新功能` →
     /// `#### **新功能**`；已含 `**` 的不再包），围栏代码块里的不动
     pub fn display_body(&self) -> String {
-        let mut fence: Option<(char, usize)> = None;
-        let mut out: Vec<String> = Vec::new();
-        for line in self.body.lines() {
-            if let Some(open) = fence {
-                if closes_fence(line, open) {
-                    fence = None;
-                }
-                out.push(line.to_string());
-            } else if let Some(open) = opens_fence(line) {
-                fence = Some(open);
-                out.push(line.to_string());
-            } else {
-                out.push(demote_heading(line));
-            }
-        }
-        out.join("\n")
+        demote_body(&self.body)
     }
+}
+
+/// 把 Markdown 正文里的 ATX 标题降一级、至少 [`MIN_BODY_HEADING_LEVEL`] 级并加粗，围栏代码块里的不动；
+/// 供更新日志窗口（[`Section::display_body`]）与版本更新弹窗（回退展示 GitHub Release 说明）共用
+pub fn demote_body(body: &str) -> String {
+    let mut fence: Option<(char, usize)> = None;
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        if let Some(open) = fence {
+            if closes_fence(line, open) {
+                fence = None;
+            }
+            out.push(line.to_string());
+        } else if let Some(open) = opens_fence(line) {
+            fence = Some(open);
+            out.push(line.to_string());
+        } else {
+            out.push(demote_heading(line));
+        }
+    }
+    out.join("\n")
 }
 
 /// ATX 标题行（行首最多 3 个空格、1~6 个 `#`、后面是空白或行尾）降级，见 [`Section::display_body`]；其它行原样

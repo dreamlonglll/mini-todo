@@ -67,6 +67,7 @@ pub fn run() {
         db::Db::init(cx, database);
         windows::WindowManager::init(cx);
         let state = AppState::init(cx);
+        services::updater::Updater::init(cx);
         // 整个应用的提示（加载待办失败等）显示在看得见的清单 / 日历窗口里（在加载数据之前订阅）
         services::notice::start(cx);
 

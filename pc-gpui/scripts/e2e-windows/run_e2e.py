@@ -18,13 +18,19 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import http.server
+import io
+import json
 import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import zipfile
 from pathlib import Path
 
 import winlib as W
@@ -55,6 +61,7 @@ class Ctx:
     explorer: bool = False
     emit_shots: set = set()
     suite: str = "debug"
+    no_minimize: bool = False
 
 
 C = Ctx()
@@ -413,15 +420,16 @@ def setup_env() -> None:
     # 屏幕上其它程序的窗口（例如 GitHub 托管 runner 的 hosted-compute-agent 终端）会挡住桌面、干扰取色与 Z 序断言：最小化
     keep = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "tray_icon_app"}
     minimized = []
-    for h in W.top_level_windows():
-        win = Win(h)
-        if not win.visible or win.cls in keep or not win.title or win.flags()["toolWindow"]:
-            continue
-        x0, y0, x1, y1 = win.rect()
-        if x1 - x0 < 50 or y1 - y0 < 50:
-            continue
-        win.show(W.SW_MINIMIZE)
-        minimized.append(W.describe_hwnd(h))
+    if not C.no_minimize:
+        for h in W.top_level_windows():
+            win = Win(h)
+            if not win.visible or win.cls in keep or not win.title or win.flags()["toolWindow"]:
+                continue
+            x0, y0, x1, y1 = win.rect()
+            if x1 - x0 < 50 or y1 - y0 < 50:
+                continue
+            win.show(W.SW_MINIMIZE)
+            minimized.append(W.describe_hwnd(h))
     print(f"  已最小化其它程序的窗口: {minimized}")
     W.park_cursor()
     W.redraw_desktop()
@@ -2272,6 +2280,349 @@ def group_platform(allow_real: bool) -> None:
         W.kill_all(C.exe)
 
 
+# ----------------------------------------------------------------------------- U：应用内更新与静默升级重启
+
+def _pids_of_exe(exe: Path) -> list[int]:
+    target = str(Path(exe).resolve()).lower()
+    out = W.run_ps(
+        "Get-Process mini-todo -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.Id)|$($_.Path)\" }",
+        timeout=30,
+    )
+    pids = []
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        pid_s, path_s = line.split("|", 1)
+        if pid_s.strip().isdigit() and path_s.strip().lower() == target:
+            pids.append(int(pid_s.strip()))
+    return pids
+
+
+class _MockUpdateServer:
+    """本机回环 mock GitHub Release + changelog.md + 便携版 ZIP 下载服务（供 U 组 E2E 使用）"""
+
+    def __init__(self, new_exe_bytes: bytes, tag: str = "v9.9.9"):
+        self.tag = tag
+        self.version = tag.lstrip("vV")
+        self.asset_name = f"mini-todo_{self.version}_x64-portable.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("mini-todo.exe", new_exe_bytes)
+        self.zip_bytes = buf.getvalue()
+        self.zip_sha256 = hashlib.sha256(self.zip_bytes).hexdigest()
+        self.sums_bytes = f"{self.zip_sha256}  {self.asset_name}\n".encode("utf-8")
+        self.changelog_ok = True
+        self.hits: list[str] = []
+        self._lock = threading.Lock()
+        self._httpd: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port = 0
+
+    def start(self) -> "_MockUpdateServer":
+        srv = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                with srv._lock:
+                    srv.hits.append(self.path)
+                    cl_ok = srv.changelog_ok
+                base = f"http://127.0.0.1:{srv.port}"
+                if self.path == "/releases/latest":
+                    body = json.dumps({
+                        "tag_name": srv.tag,
+                        "html_url": f"https://github.com/dreamlonglll/mini-todo/releases/tag/{srv.tag}",
+                        "published_at": "2026-12-09T09:00:00Z",
+                        "body": "## 更新内容\n\n- 回退说明：通过 GitHub Release body 展示的升级日志",
+                        "assets": [
+                            {
+                                "name": srv.asset_name,
+                                "browser_download_url": f"{base}/download/{srv.asset_name}",
+                                "size": len(srv.zip_bytes),
+                                "digest": f"sha256:{srv.zip_sha256}",
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": f"{base}/download/SHA256SUMS.txt",
+                                "size": len(srv.sums_bytes),
+                            },
+                        ],
+                    }).encode("utf-8")
+                    self._send(200, "application/json", body)
+                elif self.path == "/changelog.md":
+                    if not cl_ok:
+                        self._send(500, "text/plain", b"mock error")
+                        return
+                    md = (
+                        "# Mini Todo 更新日志\n\n"
+                        f"## {srv.version}（2026-12-09）\n\n"
+                        "- 新增应用内下载更新与重启静默升级\n"
+                        "- 在版本更新弹窗中展示多版本升级日志\n\n"
+                        "## 3.3.0（2026-12-05）\n\n"
+                        "- 中间版本优化项（跨版本聚合展示）\n\n"
+                        "## 3.2.2（2026-12-03）\n\n"
+                        "- 已安装版本（不应重复出现在升级区间）\n"
+                    ).encode("utf-8")
+                    self._send(200, "text/markdown; charset=utf-8", md)
+                elif self.path == "/download/SHA256SUMS.txt":
+                    self._send(200, "text/plain; charset=utf-8", srv.sums_bytes)
+                elif self.path == f"/download/{srv.asset_name}":
+                    self._send(200, "application/octet-stream", srv.zip_bytes)
+                else:
+                    self._send(404, "text/plain", b"not found")
+
+            def _send(self, code: int, ctype: str, data: bytes):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._httpd.server_address[1]
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def api_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/releases/latest"
+
+    @property
+    def changelog_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/changelog.md"
+
+    def stop(self) -> None:
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+
+def group_update() -> None:
+    """U 组：应用内版本更新弹窗（升级日志 + 便携版下载校验 + 静默替换重启）"""
+    portable_dir = C.work / "u-portable"
+    shutil.rmtree(portable_dir, ignore_errors=True)
+    portable_dir.mkdir(parents=True, exist_ok=True)
+    portable_exe = portable_dir / "mini-todo.exe"
+    shutil.copy2(C.exe, portable_exe)
+
+    orig_bytes = portable_exe.read_bytes()
+    # 保持 PE 字节完整（避免破坏二进制结构触发杀软误报），把旧文件 mtime 设为 2020-01-01 以验证磁盘替换
+    old_mtime = 1577836800.0
+    os.utime(portable_exe, (old_mtime, old_mtime))
+
+    server = _MockUpdateServer(orig_bytes).start()
+    data = fresh_data("u-data")
+    fences_root = C.work / "u-fences"
+    upd_env = {
+        "MINI_TODO_DEBUG_UPDATE_API_URL": server.api_url,
+        "MINI_TODO_DEBUG_CHANGELOG_URL": server.changelog_url,
+    }
+    app = App(portable_exe, data_dir=data, fences_root=fences_root, debug_open="main",
+              env=upd_env, tag="U", out_dir=C.out)
+    st: dict = {}
+
+    def u01():
+        app.start()
+        main = app.main(60)
+        st["main"] = main
+        W.wait_until(lambda: "[update] 发现新版本 v9.9.9" in app.log_text(), 15, "启动检查发现新版本 v9.9.9")
+        W.wait_until(lambda: "[update] 已从远端 changelog.md 加载更新日志" in app.log_text(), 15,
+                     "远端 changelog.md 加载完成")
+        W.park_cursor()
+        time.sleep(1.0)
+        img_main = shot(main, "U01-main-red-dot")
+        s = main.scale
+        dot = W.find_color_box(
+            img_main,
+            (round(36 * s), round(6 * s), round(220 * s), round(48 * s)),
+            lambda c: W.color_dist(c, (239, 68, 68)) <= 50,
+            min_count=6,
+        )
+        c = Checks()
+        c.ok(dot is not None, f"标题栏版本号旁出现红色更新圆点（dot={dot}）")
+        if dot:
+            W.user32.SetForegroundWindow(W._h(main.hwnd))
+            time.sleep(0.3)
+            bx0, by0, bx1, by1, _ = dot
+            cx_l = (bx0 + bx1) / 2 / s - 10
+            cy_l = (by0 + by1) / 2 / s
+            W.click(*main.pt(cx_l, cy_l))
+            upd = app.wait_window("版本更新", 15)
+            W.user32.SetForegroundWindow(W._h(upd.hwnd))
+            W.park_cursor()
+            time.sleep(1.5)
+            lw, lh = upd.logical_size()
+            c.eq(upd.cls, "Zed::Window", "版本更新弹窗类名")
+            check_no_caption_buttons(upd, c, "版本更新弹窗")
+            c.near(round(lw), 520, 2, "版本更新弹窗逻辑宽")
+            c.near(round(lh), 600, 2, "版本更新弹窗逻辑高")
+            img_upd = shot(upd, "U01-update-dialog")
+            colors = has_content(img_upd)
+            c.ok(colors >= 12, f"版本更新弹窗已渲染（不同颜色数 {colors}）")
+            dl_btn = find_blue_box(upd, (lw * 0.5, lh - 60, lw, lh), img=img_upd)
+            c.ok(dl_btn is not None, f"底部右侧显示主按钮「下载更新」（{dl_btn}）")
+            maybe_emit("U01", img_upd)
+            # 按 Esc 关闭弹窗
+            W.key("esc")
+            app.wait_gone(upd, 8)
+            c.ok(not upd.visible, "Esc 关闭版本更新弹窗")
+        return c.done()
+
+    def u02():
+        main = st.get("main")
+        if not main:
+            raise Skip("主窗口没有起来")
+        W.user32.SetForegroundWindow(W._h(main.hwnd))
+        time.sleep(0.3)
+        W.click(*title_button(main, LIST_SETTINGS))
+        stw = app.wait_window("设置", 15)
+        W.user32.SetForegroundWindow(W._h(stw.hwnd))
+        st["settings"] = stw
+        time.sleep(1.0)
+        # 左侧菜单第 5 项「关于」：x=80, y=57+8+4*39.5+20 ≈ 243
+        W.click(*stw.pt(80, 243))
+        W.park_cursor()
+        time.sleep(1.0)
+        img_about = shot(stw, "U02-settings-about")
+        boxes = detect_boxes(stw, 420, 110, 320, border=SETTINGS_BTN_BORDER, min_h=30, max_h=65, img=img_about)
+        print(f"    about buttons={boxes}")
+        c = Checks()
+        c.ok(len(boxes) >= 2, f"关于页识别到「检查更新」与「更新日志」两个按钮（{boxes}）")
+        if boxes:
+            top, bottom = boxes[0]
+            W.click(*stw.pt(420, (top + bottom) / 2))
+            upd = app.wait_window("版本更新", 15)
+            st["upd"] = upd
+            W.park_cursor()
+            time.sleep(1.2)
+            img_upd = shot(upd, "U02-update-from-about")
+            c.ok(upd.visible and has_content(img_upd) >= 12, "点击「检查更新」弹出版本更新弹窗")
+            maybe_emit("U02", img_upd)
+        return c.done()
+
+    def u03():
+        # 验证远端 changelog.md 拉取失败时优雅回退到 GitHub Release body
+        server.changelog_ok = False
+        fb_data = fresh_data("u-fallback-data")
+        fb_app = App(C.exe, data_dir=fb_data, fences_root=C.work / "u-fb-fences", debug_open="main,update",
+                     env=upd_env, tag="U-fallback", out_dir=C.out)
+        fb_app.start()
+        try:
+            W.wait_until(lambda: "[update] 发现新版本 v9.9.9" in fb_app.log_text(), 20, "回退用例发现新版本")
+            W.wait_until(lambda: "拉取远端 changelog.md 失败" in fb_app.log_text(), 15, "记录 changelog.md 拉取失败")
+            upd = fb_app.wait_window("版本更新", 20)
+            W.park_cursor()
+            time.sleep(1.5)
+            img_fb = shot(upd, "U03-update-fallback-body")
+            c = Checks()
+            colors = has_content(img_fb)
+            c.ok(colors >= 12, f"回退展示 GitHub Release body 渲染正常（颜色数 {colors}）")
+            c.ok("panicked" not in fb_app.log_text(), "无 panic")
+            maybe_emit("U03", img_fb)
+            return c.done()
+        finally:
+            fb_app.stop()
+            server.changelog_ok = True
+
+    def u04():
+        upd = st.get("upd")
+        if not upd or not upd.alive:
+            raise Skip("版本更新弹窗未打开")
+        W.user32.SetForegroundWindow(W._h(upd.hwnd))
+        time.sleep(0.5)
+        lw, lh = upd.logical_size()
+        dl_btn = find_blue_box(upd, (lw * 0.5, lh - 60, lw, lh))
+        c = Checks()
+        c.ok(dl_btn is not None, f"定位到「下载更新」按钮（{dl_btn}）")
+        if dl_btn:
+            W.click(*upd.pt(*dl_btn))
+            W.wait_until(
+                lambda: "更新包下载并校验完成，等待用户重启并更新" in app.log_text(),
+                45,
+                "下载更新包、SHA-256 校验并解包完成",
+            )
+            W.park_cursor()
+            time.sleep(1.0)
+            img_ready = shot(upd, "U04-ready-to-restart")
+            c.ok("/download/SHA256SUMS.txt" in server.hits, "请求了 SHA256SUMS.txt 核对摘要")
+            c.ok(f"/download/{server.asset_name}" in server.hits, f"下载了便携包 {server.asset_name}")
+            # 绿色成功提示条（#67C23A / #F0F9EB）
+            s = upd.scale
+            green = W.find_color_box(
+                img_ready,
+                (round(12 * s), round((lh - 120) * s), round((lw - 12) * s), round((lh - 50) * s)),
+                lambda col: W.color_dist(col, (103, 194, 58)) <= 45,
+                min_count=6,
+            )
+            c.ok(green is not None, f"显示下载完成绿色状态提示条（green={green}）")
+            restart_btn = find_blue_box(upd, (lw * 0.5, lh - 60, lw, lh), img=img_ready)
+            c.ok(restart_btn is not None, f"主按钮已切换为「重启并更新」（{restart_btn}）")
+            st["restart_btn"] = restart_btn
+            maybe_emit("U04", img_ready)
+        return c.done()
+
+    def u05():
+        upd = st.get("upd")
+        restart_btn = st.get("restart_btn")
+        if not upd or not upd.alive or not restart_btn:
+            raise Skip("更新包未处于就绪态")
+        old_pid = app.pid
+        W.user32.SetForegroundWindow(W._h(upd.hwnd))
+        time.sleep(0.4)
+        W.click(*upd.pt(*restart_btn))
+
+        c = Checks()
+        try:
+            app.proc.wait(25)
+            c.ok(True, f"点击「重启并更新」后旧进程 cleanly 退出（pid={old_pid}, exit={app.proc.returncode}）")
+        except subprocess.TimeoutExpired:
+            c.ok(False, f"旧进程（pid={old_pid}）25s 内未退出")
+            return c.done()
+
+        def find_restarted():
+            pids = [p for p in _pids_of_exe(portable_exe) if p != old_pid]
+            if not pids:
+                return None
+            ws = W.windows_of(pids, MAIN)
+            return (pids[0], ws[0]) if ws else None
+
+        restarted = W.wait_until(find_restarted, 30, "静默替换后新进程自动重启并显示主窗口")
+        new_pid, new_main = restarted
+        st["restarted_pid"] = new_pid
+        W.park_cursor()
+        time.sleep(1.5)
+        img_new = shot(new_main, "U05-restarted-main")
+        c.ok(new_pid != old_pid, f"新进程已拉起（old_pid={old_pid} → new_pid={new_pid}）")
+        c.ok(has_content(img_new) >= 12, "重启后的主窗口正常渲染")
+
+        new_mtime = portable_exe.stat().st_mtime
+        c.ok(new_mtime > old_mtime + 3600, f"磁盘上的 mini-todo.exe 已被静默替换（mtime {old_mtime:.0f} → {new_mtime:.0f}）")
+        c.ok(not (data / "updates" / server.asset_name).exists(), "更新完成后已清理下载的便携版 zip 包")
+
+        upd_log_path = data / "updates" / "update.log"
+        upd_log = upd_log_path.read_text(encoding="utf-8", errors="replace") if upd_log_path.exists() else ""
+        c.ok("portable swap ok" in upd_log, "update.log 记录便携版原子替换成功")
+        c.ok("launching:" in upd_log, "update.log 记录重新拉起新版本")
+        maybe_emit("U05", img_new)
+        return c.done(f"old_pid={old_pid} -> new_pid={new_pid}")
+
+    try:
+        C.report.case("U01", "发现新版本：标题栏红点 → 版本更新弹窗 + 远端多版本升级日志", u01)
+        C.report.case("U02", "设置 → 关于「检查更新」打开版本更新弹窗", u02)
+        C.report.case("U03", "远端 changelog.md 失败时优雅回退到 GitHub Release body", u03)
+        C.report.case("U04", "点击「下载更新」→ SHA-256 校验解包 → 切换为「重启并更新」", u04)
+        C.report.case("U05", "点击「重启并更新」→ 静默替换便携版 exe 并自动重启应用", u05)
+    finally:
+        app.stop()
+        W.kill_all(portable_exe)
+        server.stop()
+        shutil.rmtree(portable_dir, ignore_errors=True)
+
+
 # ----------------------------------------------------------------------------- 入口
 
 def main() -> int:
@@ -2286,6 +2637,7 @@ def main() -> int:
     # 按用例 ID 跳过（逗号分隔，如 I06 —— 它会写入再删除与安装版共用的 HKCU Run\mini-todo）
     ap.add_argument("--skip", default="")
     ap.add_argument("--allow-real-profile", action="store_true")
+    ap.add_argument("--no-minimize", action="store_true")
     ap.add_argument("--emit-shots", default="")
     ap.add_argument("--emit-failures", type=int, default=1)
     ap.add_argument("--uia-dump", action="store_true")
@@ -2297,6 +2649,7 @@ def main() -> int:
     C.out = Path(args.out).resolve()
     C.work = Path(args.work).resolve() if args.work else C.out.parent / "e2e-work"
     C.suite = args.suite
+    C.no_minimize = args.no_minimize
     C.emit_shots = {s.strip() for s in args.emit_shots.split(",") if s.strip()}
     C.out.mkdir(parents=True, exist_ok=True)
     C.work.mkdir(parents=True, exist_ok=True)
@@ -2329,6 +2682,8 @@ def main() -> int:
                 group_fence_geometry()
             if want("L"):
                 group_lists()
+            if want("U"):
+                group_update()
         if want("P"):
             group_platform(args.allow_real_profile)
     finally:

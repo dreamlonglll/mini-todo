@@ -340,6 +340,16 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; 应用内静默更新（/S /LAUNCH）安装完成后自动重启主程序
+Function .onInstSuccess
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/LAUNCH" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\${MAIN_EXE}"'
+  ${EndIf}
+FunctionEnd
+
 Function un.onInit
   ${If} ${RunningX64}
     SetRegView 64

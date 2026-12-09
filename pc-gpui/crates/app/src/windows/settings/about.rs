@@ -14,8 +14,7 @@ use crate::state::APP_VERSION;
 use crate::theme::{self, settings_tokens};
 use crate::ui::icon::{icon, spinning};
 use crate::ui::message;
-use crate::ui::message_box::{self, BoxKind, ConfirmOptions};
-use crate::windows::{ChildOf, changelog};
+use crate::windows::{ChildOf, changelog, update};
 
 /// 关于页的整行描边按钮（「检查更新」「更新日志」）：居中、gap 8、`padding 12px 16px`、1px 边、圆角 8、14px / 500
 fn outline_button(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
@@ -46,6 +45,13 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// 打开版本更新弹窗（展示升级日志，Windows 支持应用内静默更新）
+    fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = ChildOf::window(window, cx);
+        update::open(cx, Some(parent));
+        cx.notify();
+    }
+
     fn check_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.checking_update {
             return;
@@ -62,26 +68,11 @@ impl SettingsWindow {
                 this.checking_update = false;
                 cx.notify();
                 // 以检查后的全局状态为准（启动检查已发现的新版本也算）
-                let state = this.state.read(cx);
-                if !state.has_update {
+                if !this.state.read(cx).has_update {
                     message::success(window, cx, "当前已是最新版本");
                     return;
                 }
-                let latest = state.latest_version.clone().unwrap_or_default();
-                let url = update_check::releases_url(cx);
-                message_box::confirm(
-                    window,
-                    cx,
-                    ConfirmOptions::new("版本更新", format!("发现新版本 {latest}，是否前往下载？"))
-                        .confirm_text("前往下载")
-                        .cancel_text("稍后再说")
-                        .kind(BoxKind::Info),
-                    move |confirmed, _, cx| {
-                        if confirmed {
-                            cx.open_url(&url);
-                        }
-                    },
-                );
+                this.open_update_dialog(window, cx);
             });
         })
         .detach();
@@ -137,6 +128,7 @@ impl SettingsWindow {
                     .when_some(update, |this, latest| {
                         this.child(
                             div()
+                                .id("about-update-badge")
                                 .px(px(8.))
                                 .py(px(2.))
                                 .rounded(px(10.))
@@ -145,6 +137,10 @@ impl SettingsWindow {
                                 .line_height(px(badge_size * 1.5))
                                 .font_weight(theme::WEIGHT_MEDIUM)
                                 .text_color(t.update_badge_text)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_update_dialog(window, cx)
+                                }))
                                 .child(format!("新版本 {latest}")),
                         )
                     }),

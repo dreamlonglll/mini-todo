@@ -869,6 +869,28 @@ pub mod changelog_window {
     pub const SCROLLBAR: f32 = 6.;
 }
 
+/// 版本更新弹窗尺寸 token（`windows::update`；日志区沿用 [`changelog_window`]）
+pub mod update_window {
+    /// 520×600，可缩放，最小 440×440
+    pub const WIDTH: f32 = 520.;
+    pub const HEIGHT: f32 = 600.;
+    pub const MIN_WIDTH: f32 = 440.;
+    pub const MIN_HEIGHT: f32 = 440.;
+    /// 顶部版本摘要条内边距
+    pub const HEADER_PADDING_X: f32 = 24.;
+    pub const HEADER_PADDING_Y: f32 = 14.;
+    /// 顶部标题字号 17 / 600；当前版本徽标 11
+    pub const TITLE_SIZE: f32 = 17.;
+    pub const BADGE_SIZE: f32 = 11.;
+    /// 状态与下载进度条区内边距
+    pub const STATUS_PADDING_X: f32 = 24.;
+    pub const STATUS_PADDING_Y: f32 = 12.;
+    /// 下载进度条高度 6
+    pub const PROGRESS_HEIGHT: f32 = 6.;
+    /// 底部按钮区间距 10
+    pub const FOOTER_GAP: f32 = 10.;
+}
+
 // ---- 设置窗口（ui-settings-fence.md §2；Tailwind slate 系，与 `light()` 重合的直接取 `light()`） ----
 
 /// 设置窗口专用颜色

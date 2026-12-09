@@ -125,9 +125,61 @@ fn derive_key(
     Ok(LessSafeKey::new(unbound))
 }
 
+/// 流式 SHA-256 哈希器（用于校验应用更新包完整性等场景）
+pub struct Sha256Hasher {
+    ctx: ring::digest::Context,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            ctx: ring::digest::Context::new(&ring::digest::SHA256),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.ctx.update(data);
+    }
+
+    /// 完成计算并返回 64 位小写十六进制摘要
+    pub fn finish_hex(self) -> String {
+        use std::fmt::Write as _;
+
+        let digest = self.ctx.finish();
+        let mut out = String::with_capacity(64);
+        for byte in digest.as_ref() {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_hasher_matches_standard_vectors() {
+        let empty = Sha256Hasher::new().finish_hex();
+        assert_eq!(
+            empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let mut h = Sha256Hasher::default();
+        h.update(b"hello ");
+        h.update(b"world");
+        assert_eq!(
+            h.finish_hex(),
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+    }
 
     #[test]
     fn round_trip_and_random_ciphertext() {

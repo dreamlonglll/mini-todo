@@ -92,6 +92,11 @@ pub fn images_dir() -> PathBuf {
     app_data_dir().join("images")
 }
 
+/// 桌面端应用内更新下载缓存目录（安装包 / 便携包临时文件，升级完成后自动清理）
+pub fn updates_dir() -> PathBuf {
+    app_data_dir().join("updates")
+}
+
 /// K5 安全图片文件名：单个普通路径段，匹配 `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` 且不含 `..`。
 /// 实现由共享协议 crate `mini-todo-protocol` 统一维护。
 pub use mini_todo_protocol::image_name::is_safe_image_name;

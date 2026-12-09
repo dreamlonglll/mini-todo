@@ -100,17 +100,43 @@ where
 /// 不等 [`spawn_io`]（WebDAV 同步等可能很久；同步是单事务，被打断下次重来）
 pub fn quit_after_pending(cx: &mut App) {
     cx.spawn(async move |cx| {
-        let deadline = Instant::now() + QUIT_WAIT;
-        while pending() > 0 && Instant::now() < deadline {
-            cx.background_executor().timer(QUIT_POLL).await;
-        }
-        let left = pending();
-        if left > 0 {
-            log::warn!("[app] 退出时还有 {left} 个数据库操作没完成（已等 {QUIT_WAIT:?}）");
-        }
+        wait_pending_db(cx).await;
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// 静默升级重启前调用：先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 写库完成（最多 [`QUIT_WAIT`]），
+/// 再在后台执行 `before_quit`（如拉起静默更新进程）；只有 `before_quit` 返回 `Ok(())` 时才退出应用，
+/// 返回 `Err` 时把错误交回 `on_error`、应用保持运行。
+pub fn wait_pending_then_quit(
+    cx: &mut App,
+    before_quit: impl FnOnce() -> Result<(), String> + Send + 'static,
+    on_error: impl FnOnce(String, &mut App) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        wait_pending_db(cx).await;
+        let result = cx
+            .background_executor()
+            .spawn(async move { before_quit() })
+            .await;
+        cx.update(|cx| match result {
+            Ok(()) => cx.quit(),
+            Err(err) => on_error(err, cx),
+        });
+    })
+    .detach();
+}
+
+async fn wait_pending_db(cx: &gpui_kit::AsyncApp) {
+    let deadline = Instant::now() + QUIT_WAIT;
+    while pending() > 0 && Instant::now() < deadline {
+        cx.background_executor().timer(QUIT_POLL).await;
+    }
+    let left = pending();
+    if left > 0 {
+        log::warn!("[app] 退出时还有 {left} 个数据库操作没完成（已等 {QUIT_WAIT:?}）");
+    }
 }
 
 /// 在独立命名的 OS 线程执行长耗时阻塞 I/O（网络请求、WebDAV 同步、大目录清理等），
