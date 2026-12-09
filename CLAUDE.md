@@ -50,7 +50,7 @@ mini-todo/
 │   └── video/                              # 功能介绍视频 mini-todo-intro.mp4（同上；README 内嵌的是它上传到 GitHub 后的附件链接）
 ├── pc-gpui/                                # PC 端（Cargo workspace；详见各 crate README）
 │   ├── Cargo.toml                          # [workspace] members = crates/core、crates/app；[workspace.package] version 是
-│   │                                       # 版本号唯一来源（当前 3.2.2）；release thin LTO + strip
+│   │                                       # 版本号唯一来源（当前 3.3.0）；release thin LTO + strip
 │   ├── Cargo.lock                          # 提交；CI 一律 --locked
 │   ├── crates/
 │   │   ├── core/                           # mini-todo-core：业务核心（不依赖 GPUI / Tauri / tokio，全部阻塞函数）
@@ -977,7 +977,7 @@ debug 专用环境变量（**只在 debug 构建读取，release 一律忽略**�
   三个 ABI 的 release 包（debug 签名，上传为产物；同时在 main 上存 Gradle 依赖缓存给发版用）；`ios` 作业（macOS runner）打不签名的 IPA（上传
   `mini-todo-ios-unsigned-ipa` 产物）并在 iOS 模拟器上跑 `integration_test/app_smoke_test.dart`
 - **PC 版本号只有一处**：`pc-gpui/Cargo.toml` 的 `[workspace.package] version`（改完 `pc-gpui/Cargo.lock` 与 `mobile/rust/Cargo.lock` 同步，后者在 `mobile/rust` 下 `cargo update -p mini-todo-core`，
-  因为手机版 path 依赖 core、core 的版本继承工作区），当前 `3.2.2`。**手机版的版本号在 `mobile/VERSION`**（当前 `3.2.3`），与 PC 各自升级、各自发布；只能往上走（versionCode）。
+  因为手机版 path 依赖 core、core 的版本继承工作区），当前 `3.3.0`。**手机版的版本号在 `mobile/VERSION`**（当前 `3.2.3`），与 PC 各自升级、各自发布；只能往上走（versionCode）。
   cloud 版本在 `cloud/Cargo.toml`，与 tag 无关。发布步骤与安装器契约见 `.trellis/spec/pc-gpui/release.md`
 - 改版本号时同步改应用内更新日志 `pc-gpui/crates/app/assets/changelog.md`：把 `## 未发布` 改成 `## <版本号>（日期）`（或补写该版本的段落）；
   忘了写时单测 `current_version_has_a_changelog_section` 让 `cargo test` / CI 失败
