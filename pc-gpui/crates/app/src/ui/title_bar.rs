@@ -22,7 +22,6 @@
 //! ```ignore
 //! WindowTitleBar::new("editor-title", "待办详情")
 //!     .action(EpButton::new("edit").text().primary().icon(EpIcon::Edit).icon_size(14.).label("编辑"))
-//!     .on_close(|_, window, _| window.remove_window())
 //! ```
 
 use std::rc::Rc;

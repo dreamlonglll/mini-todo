@@ -70,7 +70,7 @@ impl UpdateWindow {
         if *self.updater.read(cx).phase() == UpdatePhase::Installing {
             return;
         }
-        window.remove_window();
+        crate::platform::remove_window(window, cx);
     }
 
     fn render_section(&self, index: usize, section: &Section, cx: &App) -> impl IntoElement {
@@ -407,7 +407,7 @@ impl UpdateWindow {
                 .child(
                     EpButton::new("update-later")
                         .label("稍后再说")
-                        .on_click(|_, window, _| window.remove_window()),
+                        .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
                 )
                 .child(
                     EpButton::new("update-open-release")
@@ -433,7 +433,7 @@ impl UpdateWindow {
             UpdatePhase::Idle => vec![
                 EpButton::new("update-later")
                     .label("稍后再说")
-                    .on_click(|_, window, _| window.remove_window())
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx))
                     .into_any_element(),
                 EpButton::new("update-download")
                     .primary()
@@ -455,7 +455,7 @@ impl UpdateWindow {
             UpdatePhase::Verifying => vec![
                 EpButton::new("update-later")
                     .label("稍后再说")
-                    .on_click(|_, window, _| window.remove_window())
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx))
                     .into_any_element(),
                 EpButton::new("update-verifying")
                     .primary()
@@ -466,7 +466,7 @@ impl UpdateWindow {
             UpdatePhase::ReadyToInstall => vec![
                 EpButton::new("update-later")
                     .label("稍后再说")
-                    .on_click(|_, window, _| window.remove_window())
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx))
                     .into_any_element(),
                 EpButton::new("update-restart")
                     .primary()
@@ -484,7 +484,7 @@ impl UpdateWindow {
             UpdatePhase::Error(_) => vec![
                 EpButton::new("update-later")
                     .label("稍后再说")
-                    .on_click(|_, window, _| window.remove_window())
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx))
                     .into_any_element(),
                 EpButton::new("update-retry")
                     .primary()

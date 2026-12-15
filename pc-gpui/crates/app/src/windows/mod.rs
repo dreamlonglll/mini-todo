@@ -508,7 +508,15 @@ impl WindowManager {
             spec.bounds.size,
         );
         spec.display_id = monitor.as_ref().map(|m| m.display_id);
-        let handle: AnyWindowHandle = match open_window(cx, &spec, build) {
+        let handle: AnyWindowHandle = match open_window(cx, &spec, |window, cx| {
+            // 原生关闭请求也要先清理 AppKit 的响应链，再由 GPUI 销毁子窗口。
+            #[cfg(target_os = "macos")]
+            window.on_window_should_close(cx, |window, cx| {
+                platform::remove_window(window, cx);
+                false
+            });
+            build(window, cx)
+        }) {
             Ok(handle) => handle.into(),
             Err(e) => {
                 log::error!("[window] 打开 {kind:?} 窗口失败: {e}");
