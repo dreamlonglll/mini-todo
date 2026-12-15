@@ -77,23 +77,21 @@ pub(super) fn notify_status_text(
 impl EditorWindow {
     /// 标题栏：h2 + [编辑]（只读时）+ 关闭（直接关窗，不确认）
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        WindowTitleBar::new("editor-title", self.header_title())
-            .when(self.is_view_mode, |bar| {
-                bar.action(
-                    EpButton::new("editor-edit")
-                        .text()
-                        .primary()
-                        .icon(EpIcon::Edit)
-                        .icon_size(14.)
-                        .label("编辑")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            // 原地切换：不重新加载、不重拍快照
-                            this.is_view_mode = false;
-                            cx.notify();
-                        })),
-                )
-            })
-            .on_close(|_, window, _| window.remove_window())
+        WindowTitleBar::new("editor-title", self.header_title()).when(self.is_view_mode, |bar| {
+            bar.action(
+                EpButton::new("editor-edit")
+                    .text()
+                    .primary()
+                    .icon(EpIcon::Edit)
+                    .icon_size(14.)
+                    .label("编辑")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        // 原地切换：不重新加载、不重拍快照
+                        this.is_view_mode = false;
+                        cx.notify();
+                    })),
+            )
+        })
     }
 
     fn notify_status(&self, cx: &App) -> String {

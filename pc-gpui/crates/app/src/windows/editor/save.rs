@@ -245,7 +245,7 @@ impl EditorWindow {
             }
             let _ = this.update_in(cx, |_, window, cx| {
                 message::success(window, cx, "待办已创建");
-                window.remove_window();
+                crate::platform::remove_window(window, cx);
             });
         })
         .detach();
@@ -279,7 +279,7 @@ impl EditorWindow {
             }
             let _ = this.update_in(cx, |_, window, cx| {
                 message::success(window, cx, "待办已保存");
-                window.remove_window();
+                crate::platform::remove_window(window, cx);
             });
         })
         .detach();
@@ -379,7 +379,7 @@ impl EditorWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.updating_complete = false;
                 match result {
-                    Ok(_) => window.remove_window(),
+                    Ok(_) => crate::platform::remove_window(window, cx),
                     Err(e) => message::error_with(
                         window,
                         cx,

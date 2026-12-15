@@ -977,10 +977,6 @@ impl EditorWindow {
     // 关闭 / 快捷键
     // ------------------------------------------------------------------
 
-    fn close_window(window: &mut Window) {
-        window.remove_window();
-    }
-
     /// 子任务窗口打开期间窗口级快捷键全部失效
     fn shortcuts_enabled(&self, cx: &App) -> bool {
         self.subtask_window
@@ -1097,15 +1093,15 @@ impl EditorWindow {
                     .confirm_text("放弃")
                     .cancel_text("继续编辑")
                     .kind(message_box::BoxKind::Warning),
-                |confirmed, window, _| {
+                |confirmed, window, cx| {
                     if confirmed {
-                        Self::close_window(window);
+                        crate::platform::remove_window(window, cx);
                     }
                 },
             );
             return;
         }
-        Self::close_window(window);
+        crate::platform::remove_window(window, cx);
     }
 
     /// 图片预览（描述渲染里点图片）

@@ -282,7 +282,9 @@ impl CompletedWindow {
                     .cursor_pointer()
                     .text_color(palette.text_tertiary)
                     .hover(|s| s.bg(hex(editor_theme::RED_100)))
-                    .on_click(|_: &ClickEvent, window, _| window.remove_window())
+                    .on_click(|_: &ClickEvent, window, cx| {
+                        crate::platform::remove_window(window, cx)
+                    })
                     .child(
                         icon(AppIcon::CloseThin, 10., palette.text_tertiary)
                             .group_hover("completed-close", |s| s.text_color(palette.error)),

@@ -60,8 +60,8 @@ impl ChangelogWindow {
         }
     }
 
-    fn on_close_action(&mut self, _: &EditorClose, window: &mut Window, _: &mut Context<Self>) {
-        window.remove_window();
+    fn on_close_action(&mut self, _: &EditorClose, window: &mut Window, cx: &mut Context<Self>) {
+        crate::platform::remove_window(window, cx);
     }
 
     fn render_section(&self, index: usize, section: &Section, cx: &App) -> impl IntoElement {
@@ -179,7 +179,7 @@ impl Render for ChangelogWindow {
                 EpButton::new("changelog-ok")
                     .primary()
                     .label("知道了")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
             );
         div()
             .id("changelog-window")

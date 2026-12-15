@@ -298,7 +298,7 @@ impl SubtaskWindow {
                     drafts.save(id, title, content);
                     cx.notify();
                 });
-                window.remove_window();
+                crate::platform::remove_window(window, cx);
             }
             Source::Db(id) => {
                 let id = *id;
@@ -317,7 +317,7 @@ impl SubtaskWindow {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.saving = false;
                         match result {
-                            Ok(_) => window.remove_window(),
+                            Ok(_) => crate::platform::remove_window(window, cx),
                             Err(e) => message::error_with(window, cx, "保存子任务失败", &e),
                         }
                         cx.notify();
@@ -350,15 +350,15 @@ impl SubtaskWindow {
                     .confirm_text("放弃")
                     .cancel_text("继续编辑")
                     .kind(message_box::BoxKind::Warning),
-                |confirmed, window, _| {
+                |confirmed, window, cx| {
                     if confirmed {
-                        window.remove_window();
+                        crate::platform::remove_window(window, cx);
                     }
                 },
             );
             return;
         }
-        window.remove_window();
+        crate::platform::remove_window(window, cx);
     }
 
     fn on_submit_action(&mut self, _: &EditorSubmit, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,8 +431,9 @@ impl SubtaskWindow {
                         ),
                     )
                     .child(
-                        control("subtask-close", EpIcon::Close, "关闭", true)
-                            .on_click(|_: &ClickEvent, window, _| window.remove_window()),
+                        control("subtask-close", EpIcon::Close, "关闭", true).on_click(
+                            |_: &ClickEvent, window, cx| crate::platform::remove_window(window, cx),
+                        ),
                     ),
             )
     }
@@ -517,7 +518,7 @@ impl Render for SubtaskWindow {
                     .icon(EpIcon::Close)
                     .icon_gap(6.)
                     .label(if view_mode { "关闭" } else { "取消" })
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
             )
             .when(!view_mode, |this| {
                 this.child(

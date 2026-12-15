@@ -223,6 +223,23 @@ impl MonitorInfo {
     }
 }
 
+/// 销毁窗口。macOS 切换第一响应者可能同步触发 GPUI 回调，必须等 App 解除借用。
+pub fn remove_window(window: &mut Window, _cx: &App) {
+    #[cfg(target_os = "macos")]
+    if let Some(native) = hwnd(window) {
+        use gpui_kit::AppContext as _;
+
+        let handle = window.window_handle();
+        _cx.spawn(async move |cx| {
+            macos::ns::prepare_for_close(native.0);
+            let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        })
+        .detach();
+        return;
+    }
+    window.remove_window();
+}
+
 /// 窗口的原生句柄（Windows / macOS 有）
 pub fn hwnd(window: &Window) -> Option<Hwnd> {
     imp::hwnd(window)

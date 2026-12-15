@@ -31,7 +31,7 @@ CI：`.github/workflows/pc-gpui-e2e-macos.yml`（`workflow_dispatch`，以及推
 | M03 只读详情（`editor:1:view`） | 约 1080×600pt（屏幕放不下时按可见区域）、截图有内容、OCR 认出待办 #1 的标题 | |
 | M04 退出 | `tell application id "com.tauri-app.mini-todo" to quit`（不行再 `NSRunningApplication.terminate()`）后 15s 内退出、退出码 0、没有残留窗口、无 panic | 退出方式与用时 |
 | M05 ⌘Q | 先切到前台并确认前台进程是本应用（打印前台应用），经系统输入流发 ⌘Q → 10s 内退出、退出码 0 | 切前台的方式 |
-| M06 App 菜单 | AX 读菜单栏 1：应用菜单有「退出… / 设置… / 隐藏…」，「编辑」有剪切 / 拷贝 / 粘贴 / 全选，「窗口」有最小化 / 关闭窗口（文案取自 `services/mac_menu.rs`）；AX 点「设置…」→ 设置窗口出现、OCR 认出「常规」 | 全部菜单项（含勾选 / 禁用） |
+| M06 App 菜单 | AX 读菜单栏 1：应用菜单有「退出… / 设置… / 隐藏…」，「编辑」有剪切 / 拷贝 / 粘贴 / 全选，「窗口」有最小化 / 关闭窗口（文案取自 `services/mac_menu.rs`）；AX 点「设置…」→ 设置窗口出现、OCR 认出「常规」→ ⌘W 关闭设置后能从菜单重新打开、默认清单窗口仍在 | 全部菜单项（含勾选 / 禁用） |
 | M07 菜单栏图标 | 状态项菜单有「添加待办项 / 新增待办清单 / 显示日历 / 重置位置 / 打开设置 / 开机自启动 / 退出」与收纳箱三项「新增收纳箱 / 显示/隐藏所有收纳箱 / 重置收纳箱位置」（`services/tray.rs`），**没有**「固定模式」（3.1 删除，锁定按窗口）；「打开设置」→ 设置窗口；「退出」→ 退出码 0 | 菜单打开方式（AXPress / 右键） |
 | M08 ⌘W 与 Dock 唤起 | 前台时 ⌘W → 默认清单窗口离开屏幕（关闭 = 隐藏，`window_prefs[list:1].hidden = 1`）、进程仍在；`open <app>`（LaunchServices reopen → `on_reopen`）→ 同一个窗口号重新出现、没有另起进程 | |
 | M09 新建待办 | 点 FAB（默认清单窗口右下角，中心距右 / 下边 44pt）→ 新建窗口 → `CGEventKeyboardSetUnicodeString` 逐字输入"E2E 新建待办"（OCR 认不出时退到 `pbcopy` + ⌘A ⌘V）→ ⌘Enter → 窗口关闭、库里有该标题、`list_id = 1`、`created_at` / `updated_at` 是 `YYYY-MM-DD HH:MM:SS` → 默认清单窗口 OCR 认出 | 输入方式 |

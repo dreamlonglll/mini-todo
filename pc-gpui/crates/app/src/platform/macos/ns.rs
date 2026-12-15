@@ -257,6 +257,21 @@ pub fn order_out(number: isize) -> bool {
     with_window(number, |window| window.orderOut(None)).is_some()
 }
 
+/// GPUI 释放 AccessKit 适配器时会还原 contentView 的类。先让 AppKit 把第一响应者切到窗口本身，
+/// 并在视图仍存活时处理显示事务，避免 Touch Bar 下一轮才移除 nextResponder 观察者而抛出
+/// NSRangeException（https://github.com/zed-industries/zed/issues/64819）。
+pub fn prepare_for_close(number: isize) {
+    with_window(number, |window| {
+        if !window.makeFirstResponder(None) {
+            window.orderOut(None);
+        }
+        // SAFETY: CATransaction 的 +flush 无参数、返回 void；此处在主线程且未借用 GPUI App。
+        unsafe {
+            let _: () = objc2::msg_send![objc2::class!(CATransaction), flush];
+        }
+    });
+}
+
 pub fn is_visible(number: isize) -> bool {
     with_window(number, |window| window.isVisible()).unwrap_or(false)
 }

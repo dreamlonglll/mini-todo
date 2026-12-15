@@ -431,7 +431,7 @@ impl EditorWindow {
                     .icon_gap(6.)
                     .icon(EpIcon::Close)
                     .label("取消")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
             )
             .child(save)
     }

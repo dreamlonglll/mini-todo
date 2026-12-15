@@ -22,7 +22,6 @@
 //! ```ignore
 //! WindowTitleBar::new("editor-title", "待办详情")
 //!     .action(EpButton::new("edit").text().primary().icon(EpIcon::Edit).icon_size(14.).label("编辑"))
-//!     .on_close(|_, window, _| window.remove_window())
 //! ```
 
 use std::rc::Rc;
@@ -123,7 +122,7 @@ impl WindowTitleBar {
         self
     }
 
-    /// 关闭按钮点击（默认 `window.remove_window()`）
+    /// 关闭按钮点击（默认 `platform::remove_window`）
     pub fn on_close(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_close = Some(Rc::new(f));
         self
@@ -147,7 +146,7 @@ impl RenderOnce for WindowTitleBar {
                 .icon_size(14.)
                 .on_click(move |event, window, cx| match &on_close {
                     Some(handler) => handler(event, window, cx),
-                    None => window.remove_window(),
+                    None => crate::platform::remove_window(window, cx),
                 })
         });
         div()

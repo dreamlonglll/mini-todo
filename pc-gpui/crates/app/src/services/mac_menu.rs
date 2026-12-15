@@ -148,7 +148,7 @@ fn close_window(window: &mut Window, cx: &mut App) {
     }
     match WindowManager::kind_of(cx, id) {
         Some(crate::windows::WindowKind::Fence) => {}
-        _ => window.remove_window(),
+        _ => crate::platform::remove_window(window, cx),
     }
 }
 
