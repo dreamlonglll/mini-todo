@@ -190,6 +190,11 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        window.on_window_should_close(cx, |window, cx| {
+            crate::platform::remove_window(window, cx);
+            false
+        });
         let state = AppState::global(cx);
         let url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("https://dav.example.com/dav"));

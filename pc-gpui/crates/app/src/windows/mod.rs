@@ -550,7 +550,14 @@ impl WindowManager {
 
     /// 关闭窗口
     pub fn close(cx: &mut App, handle: AnyWindowHandle) {
-        let _ = cx.update_window(handle, |_, window, _| window.remove_window());
+        let _ = cx.update_window(handle, |_, window, cx| {
+            // 后台批量关闭（如清空通知）仍同步释放窗口和槽位。
+            if window.is_window_active() {
+                platform::remove_window(window, cx);
+            } else {
+                window.remove_window();
+            }
+        });
     }
 }
 

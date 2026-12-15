@@ -453,7 +453,7 @@ impl SettingsWindow {
                             MessageKind::Success,
                             "数据导入成功",
                         );
-                        window.remove_window();
+                        crate::platform::remove_window(window, cx);
                     }
                     Err(e) => {
                         log::error!("[settings] 导入失败: {e}");
