@@ -39,6 +39,7 @@ from winlib import App, Checks, Report, Skip, Win
 HERE = Path(__file__).resolve().parent
 MAIN = "Mini Todo"
 EP_PRIMARY = (64, 158, 255)      # Element Plus 主色 #409EFF（编辑按钮文字、确认框按钮、开关开）
+EP_PRIMARY_HOVER = (121, 187, 255)  # 主按钮悬停色 #79BBFF（theme.rs 的 primary_light_3）
 APP_PRIMARY = (59, 130, 246)     # 应用主色 #3B82F6（FAB、设置页主按钮）
 SWITCH_OFF = (220, 223, 230)     # 开关关闭轨道 #DCDFE6
 PROBE_TITLE = "__mini_todo_e2e_probe"
@@ -2559,7 +2560,10 @@ def group_update() -> None:
                 min_count=6,
             )
             c.ok(green is not None, f"显示下载完成绿色状态提示条（green={green}）")
-            restart_btn = find_blue_box(upd, (lw * 0.5, lh - 60, lw, lh), img=img_ready)
+            # 按钮出现在刚点过的位置，光标移走后可能仍是悬停色：两种颜色都认
+            btn_region = (lw * 0.5, lh - 60, lw, lh)
+            restart_btn = (find_blue_box(upd, btn_region, img=img_ready)
+                           or find_blue_box(upd, btn_region, rgb=EP_PRIMARY_HOVER, tol=12, img=img_ready))
             c.ok(restart_btn is not None, f"主按钮已切换为「重启并更新」（{restart_btn}）")
             st["restart_btn"] = restart_btn
             maybe_emit("U04", img_ready)
