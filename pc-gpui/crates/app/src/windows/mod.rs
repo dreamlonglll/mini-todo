@@ -254,6 +254,12 @@ pub fn open_window<V: Render>(
         options.display_id = display_id;
     }
     let handle = cx.open_window(options, move |window, cx| {
+        // 默认在 GPUI 销毁窗口前清理 AppKit 响应链。清单、日历和收纳箱在 build 中覆盖此回调。
+        #[cfg(target_os = "macos")]
+        window.on_window_should_close(cx, |window, cx| {
+            platform::remove_window(window, cx);
+            false
+        });
         let view = build(window, cx);
         cx.new(|cx| {
             let root = Root::new(view, window, cx);
@@ -508,15 +514,7 @@ impl WindowManager {
             spec.bounds.size,
         );
         spec.display_id = monitor.as_ref().map(|m| m.display_id);
-        let handle: AnyWindowHandle = match open_window(cx, &spec, |window, cx| {
-            // 原生关闭请求也要先清理 AppKit 的响应链，再由 GPUI 销毁子窗口。
-            #[cfg(target_os = "macos")]
-            window.on_window_should_close(cx, |window, cx| {
-                platform::remove_window(window, cx);
-                false
-            });
-            build(window, cx)
-        }) {
+        let handle: AnyWindowHandle = match open_window(cx, &spec, build) {
             Ok(handle) => handle.into(),
             Err(e) => {
                 log::error!("[window] 打开 {kind:?} 窗口失败: {e}");
@@ -559,12 +557,7 @@ impl WindowManager {
     /// 关闭窗口
     pub fn close(cx: &mut App, handle: AnyWindowHandle) {
         let _ = cx.update_window(handle, |_, window, cx| {
-            // 后台批量关闭（如清空通知）仍同步释放窗口和槽位。
-            if window.is_window_active() {
-                platform::remove_window(window, cx);
-            } else {
-                window.remove_window();
-            }
+            platform::remove_window(window, cx);
         });
     }
 }

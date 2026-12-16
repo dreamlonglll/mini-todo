@@ -525,7 +525,7 @@ def m06() -> str:
     app = start("M06")
     try:
         ck = Checks()
-        wait_for(app, MAIN_TITLE, MAIN_SIZE)
+        main = wait_for(app, MAIN_TITLE, MAIN_SIZE)
         time.sleep(2)
         last: list[str] = []
 
@@ -571,7 +571,7 @@ def m06() -> str:
         M.park_cursor()
         img, scale, stats, lines, found, how = ocr_until(app, win, "M06-settings", labels_check(["常规"]), 20)
         ck.ok(found, f"设置窗口 OCR 认出「常规」：{how}")
-        # 在前台关闭设置，覆盖 AppKit 清理 nextResponder 观察者时的崩溃。
+        # 在前台关闭设置，验证应用仍能响应菜单操作。此用例不保证触发 Touch Bar 的观察者清理。
         front = bring_to_front(app, win)
         ck.ok(front, "关闭设置前应用在前台")
         send_cmd_key(app, M.KEY_W, front)
@@ -579,7 +579,8 @@ def m06() -> str:
         # 重新打开，确认下一轮显示更新后应用仍能处理菜单动作。
         M.ax_press(settings_item.el)
         wait_for(app, SETTINGS_TITLE, SETTINGS_SIZE, timeout=15, exclude=(MAIN_TITLE,), strict=True)
-        ck.ok(app.alive() and main_win(app) is not None, "重新打开设置后默认清单窗口仍在")
+        # 唤起应用时清单可能短暂置顶，按原窗口号检查所有层级。
+        ck.ok(any(w.number == main.number for w in app.windows(layer=None)), "重新打开设置后默认清单窗口仍在")
         check_no_panic(ck, app)
         return ck.done(f"顶层菜单 {[t for t, _ in menus]}；{how}")
     finally:
@@ -1973,7 +1974,7 @@ def mf05() -> str:
     app = env.app
     try:
         ck = Checks()
-        wait_for(app, MAIN_TITLE, MAIN_SIZE)
+        main = wait_for(app, MAIN_TITLE, MAIN_SIZE)
         fence = wait_fences(app)[0]
         _, folder = first_fence(app, env)
         time.sleep(2.5)
@@ -2023,6 +2024,7 @@ def mf05() -> str:
         ck.ok(not folder.exists(), f"收纳文件夹删掉了（.DS_Store 不算剩余；{folder}）")
         strays = [p.name for p in env.desktop.iterdir() if p.name.startswith(".DS_Store")]
         ck.ok(not strays, f".DS_Store 没有被搬到桌面（{strays}）")
+        ck.ok(any(w.number == main.number for w in app.windows(layer=None)), "删除收纳箱后默认清单窗口仍在")
         ck.ok(not fence_windows(app), "本进程没有收纳箱窗口了")
         check_no_panic(ck, app)
         return ck.done(f"删除按钮 {tried[-1] if tried else '?'}")

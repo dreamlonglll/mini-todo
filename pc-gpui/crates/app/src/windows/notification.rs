@@ -405,21 +405,19 @@ impl NotificationWindow {
     /// 点击卡片主体：有 `todo_id` 时关闭通知并打开只读详情，否则直接关闭
     fn on_body_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         let todo_id = self.content.todo_id;
-        window.remove_window();
+        platform::remove_window(window, cx);
         if let Some(id) = todo_id {
             cx.defer(move |cx| open_todo_detail(cx, id));
         }
     }
 
-    /// 点击「完成」按钮：立即关闭通知，并在应用级任务里显式将该待办标记为已完成
+    /// 点击「完成」按钮：请求关闭通知，并在应用级任务里显式将该待办标记为已完成
     fn on_complete_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let Some(id) = self.content.todo_id else {
-            window.remove_window();
-            return;
-        };
-        window.remove_window();
-        cx.defer(move |cx| complete_todo_from_notification(cx, id));
+        platform::remove_window(window, cx);
+        if let Some(id) = self.content.todo_id {
+            cx.defer(move |cx| complete_todo_from_notification(cx, id));
+        }
     }
 }
 
@@ -538,7 +536,7 @@ impl Render for NotificationWindow {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                window.remove_window();
+                platform::remove_window(window, cx);
             }))
             .child(
                 icon(EpIcon::Close, dims::CLOSE_ICON_SIZE, tokens.close_icon)
@@ -735,7 +733,7 @@ impl Render for NotificationWindow {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                window.remove_window();
+                platform::remove_window(window, cx);
             }))
             .child("知道了");
 

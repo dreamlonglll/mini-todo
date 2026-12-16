@@ -1,8 +1,8 @@
 //! 收纳箱的面板（外观 / 删除确认 / 云同步提示（Windows OneDrive、macOS iCloud），§3.7–§3.9）与标题栏「更多」下拉菜单（§3.4.4）。
 
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point, px,
 };
 use mini_todo_core::db::UpdateFenceRequest;
 
@@ -106,11 +106,7 @@ impl FenceWindow {
                 match result {
                     Ok(result) if result.deleted => {
                         log::info!("[fence] 已删除收纳箱 #{id}");
-                        let handle = window.window_handle();
-                        cx.defer(move |cx| {
-                            runtime::close_deleted(cx, id);
-                            let _ = cx.update_window(handle, |_, window, _| window.remove_window());
-                        });
+                        cx.defer(move |cx| runtime::close_deleted(cx, id));
                     }
                     Ok(result) => {
                         this.set_panel(Panel::None, window, cx);
