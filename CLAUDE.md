@@ -34,7 +34,7 @@ git 历史取（删除前的最后一个提交是 `749405a`，例如 `git show 7
 | Markdown | gpui-base `TextView` + 自写块级排版（`markdown` crate，GFM：表格 / 任务清单 / 删除线 / 自动链接） | 编辑为"源码 + 预览"（已知偏差，见下文） |
 | 业务核心 | `mini-todo-core`（`crates/core`）+ 共享协议 `mini-todo-protocol`（`shared/mini-todo-protocol`） | rusqlite 0.32 bundled（SQLite WAL）、reqwest 0.12 blocking（进程级 Client 复用）、windows 0.62（与 app/gpui 统一版本）、ring 0.17（可选 WebDAV E2EE）；macOS 收纳箱文件层用 libc / objc2；不依赖 GPUI / Tauri / tokio，函数全部阻塞 |
 | 农历 | tyme4rs | lunar-javascript 同一作者的 Rust 库，结果与旧前端逐日比对（`tests/fixtures/lunar_fixture.json`） |
-| 平台集成 | windows 0.62（与 gpui 同版本）、tray-icon、notify-rust、auto-launch、rfd、embed-resource；macOS：objc2 0.6 / objc2-app-kit 0.3（与 gpui-pre-macos 同版本） | 托盘 / 菜单栏图标、Toast、开机自启、带过滤器的文件对话框（rfd 仅 Windows）、exe 图标与版本信息；macOS 的 NSWindow / NSScreen 调用（含收纳箱桌面层、取色面板 `NSColorPanel`）、系统通知走 GPUI `show_system_notification`（notify-rust 不在 mac 上编译） |
+| 平台集成 | windows 0.62（与 gpui 同版本）、tray-icon、notify-rust、auto-launch、rfd、embed-resource；macOS：objc2 0.6 / objc2-app-kit 0.3（与 gpui-pre-macos 同版本） | 托盘 / 菜单栏图标、Toast、开机自启、带过滤器的文件对话框（rfd 仅 Windows）、exe 图标与版本信息；macOS 的 NSWindow / NSScreen 调用（含收纳箱桌面层、取色面板 `NSColorPanel`）、系统通知走 `UNUserNotificationCenter`（notify-rust 不在 mac 上编译） |
 | 安装包 | NSIS（`pc-gpui/scripts/windows-installer.nsi`）+ 便携 zip；macOS universal dmg（`pc-gpui/scripts/macos/`） | 由 `release.yml` 构建：Windows x64 + macOS universal（整包 ad-hoc 签名，不公证） |
 | 测试 | cargo test、`scripts/regress.py`（Xvfb 截图对照 + 冒烟）、`scripts/e2e-linux/`、`scripts/e2e-windows/`、`scripts/e2e-macos/`、`scripts/mac-check/`（mac 专属代码的本地交叉检查） | 见 `.trellis/spec/pc-gpui/verification.md` |
 
@@ -180,9 +180,9 @@ mini-todo/
 - 完成态切换、排序
 
 ### 通知提醒
-- 系统通知 / 应用内通知窗口。系统通知：Windows 用 Toast（`notify-rust`，后台线程发，失败不推进、下一分钟重试）；macOS 用 GPUI 的
-  `show_system_notification`（`UNUserNotificationCenter`，归属 bundle id `com.tauri-app.mini-todo`，只能在主线程调用，调度器经通道交给前台；
-  拿不到投递结果，交出即视为已投递；只有从 ad-hoc 签名的 `.app` 启动才可用，第一次发通知时才请求授权）
+- 系统通知 / 应用内通知窗口。系统通知：Windows 用 Toast（`notify-rust`，后台线程发，失败不推进、下一分钟重试）；macOS 用
+  `UNUserNotificationCenter`（归属 bundle id `com.tauri-app.mini-todo`，只能在主线程调用，调度器经通道交给前台；
+  启动时使用系统通知或切换到系统通知时检查权限，仅 notDetermined 请求授权；到点只检查，未获授权或提交失败改用应用内通知）
 - 预设提前提醒（5/15/30 分钟）、自定义提前时间
 - 应用内通知窗口（360×132、置顶、不抢焦点、贴合系统圆角与原生外阴影）自动跟随默认清单窗口的浅 / 深色主题，展示待办颜色强调条、提醒时间 / 重复标识、清洗后的 2 行纯文本描述与淡入微滑入动效；点击卡片打开该待办只读详情，底部提供「完成」与「知道了」快捷操作；按主显示器工作区（逻辑像素）定位，自下而上叠放、超出换列（core `reminder` 的槽位与叠放算法）；按窗口实际尺寸重新定位并记住，保证不出屏
 
@@ -667,7 +667,7 @@ services::scheduler（后台线程）
         ├── 扫描 completed = 0 AND notified = 0 AND notify_at - COALESCE(notify_before,0) <= now（按时间排序）
         ├── 逐条投递，单条出错只记日志、不影响其它提醒
         ├── System → 系统通知：Windows Toast 在后台线程发（失败不推进）；macOS 经通道交给前台 show_system_notification
-        │     （拿不到投递结果，交出即视为已投递）
+        │     （检查权限并等待提交结果，失败时改用应用内通知，两者都失败才重试）
         ├── App → 经通道交给前台建应用内通知窗口（建窗失败不推进、下一分钟重试）
         ├── 重复提醒：解析 notify_at（空格 / T 均可）→ 计算下一次 → 写规范格式并重置 notified = 0
         └── 非重复：notified = 1
@@ -754,7 +754,7 @@ WebDAV 服务端差异（实测，见 `.trellis/spec/backend/sync-protocol.md`�
    Retina、多显示器 / 混合缩放、Spaces / 全屏、阴影与圆角观感、Intel 机型（x86_64 切片只在 arm64 runner 上交叉编译、`lipo` 合并，
    CI 没有运行过它）都靠用户反馈。另外：
    - 只有 ad-hoc 签名、不公证：首次打开要放行（`xattr -cr` 或「隐私与安全性 → 仍要打开」），每次升级都要重新放行
-   - 系统通知拿不到投递结果（授权被拒也视为已投递），`cargo run` 的裸二进制收不到通知；runner 上测不了通知横幅与授权
+   - 系统接受请求后仍可能不显示横幅；`cargo run` 的裸二进制使用应用内通知；runner 上测不了通知横幅与授权
    - 清单 / 日历窗口没有嵌入桌面，固定模式没有"不进 Dock / ⌘Tab"；固定模式在 Spaces / 全屏下的行为（`collectionBehavior`）没有处理
    - 多清单 / 日历窗口（3.1）没有新增 mac 专属代码，共用路径没在 Mac 上跑过：⌘W 隐藏（`orderOut:`）、全部隐藏后点 Dock 带出隐藏的清单窗口、
      新清单窗口进入改名时能否拿到 key、隐藏状态下 `setFrame:` 后再显示（「重置位置」）、清单 / 日历窗口的自绘拖动、缩放与吸附、

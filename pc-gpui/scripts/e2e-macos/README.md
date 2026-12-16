@@ -145,3 +145,17 @@ python3 -u scripts/e2e-macos/run_e2e.py --app /tmp/mt-bundle/mini-todo.app --see
 - 新用例：在 `run_e2e.py` 的 `SMOKE` / `RELEASE` 里加一项（`(用例号, 标题, 函数, 超时)`）；窗口尺寸与标题取自 `crates/app/src/windows/**`
   的 `WindowSpec`，菜单 / 界面文案取自源码，布局坐标按逻辑点从源码常量算（如 FAB = `theme.rs` 的 `FAB_INSET` + `FAB_SIZE / 2`）。
 - 要在 x86_64 切片上跑：从 universal .app（`pc-gpui-ci.yml` 的产物或 release 的 dmg）启动时用 `arch -x86_64`（Rosetta）。
+
+### macOS 通知权限升级测试
+
+在仓库根目录运行。每次测试使用独立的 bundle id 和数据目录，安装路径位于 `pc-gpui/target/`。脚本用同一份源码、不同编译优化设置和版本号生成两个 ad-hoc 签名的 debug 包，模拟在原路径替换应用。此测试不涉及已安装的正式版，也不能代替实际发布包升级验证。
+
+```bash
+bash pc-gpui/scripts/macos/test-notification-upgrade.sh undecided
+bash pc-gpui/scripts/macos/test-notification-upgrade.sh allow
+bash pc-gpui/scripts/macos/test-notification-upgrade.sh deny
+```
+
+- `undecided` 自动检查升级前后均为 `notDetermined`，全程不申请授权。
+- `allow` 和 `deny` 需在 A 版分别选择「允许」或「不允许」。保持默认通知偏好，按提示在 A、B 两版各建一条两分钟后到期的提醒。确认收到系统通知或软件通知后，用 ⌘Q 退出。脚本会核对该版本的系统通知提交成功或软件通知窗口创建成功日志，再由测试者在终端输入 y 确认看到了提醒。拒绝时应仅在首次拒绝后提示一次，B 版启动应静默，设置页仍有提示和「打开通知设置」链接。
+- 脚本在 B 版正常启动前只读权限，若与 A 版不同则停止并保留日志。终端打印的测试目录内有各阶段日志，便于区分权限丢失、重复请求和投递失败。

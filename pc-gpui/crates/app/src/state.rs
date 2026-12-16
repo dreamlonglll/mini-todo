@@ -499,6 +499,10 @@ impl AppState {
             }
             let _ = this.update(cx, |this, cx| {
                 this.initialized = true;
+                #[cfg(target_os = "macos")]
+                if this.notification_type == NotificationType::System {
+                    crate::services::notify::prepare(cx);
+                }
                 this.settings_revision += 1;
                 cx.notify();
             });

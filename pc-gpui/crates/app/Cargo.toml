@@ -38,7 +38,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 # 系统通知（Windows Toast，AppUserModelID 与 set_app_identity 一致；与旧版 tauri-plugin-notification 底层同一库）。
-# macOS 走 GPUI 的 `show_system_notification`（services/notify.rs），不编 notify-rust（省掉 mac-notification-sys 的 ObjC 编译）
+# macOS 走 `UNUserNotificationCenter`（services/notify.rs），不编 notify-rust（省掉 mac-notification-sys 的 ObjC 编译）
 notify-rust = "4"
 
 [target.'cfg(windows)'.dependencies]
@@ -72,11 +72,16 @@ tray-icon = { version = "0.21", default-features = false }
 # `platform/macos/ns.rs`）。
 # 与 gpui-pre-macos 同一版本（objc2 0.6 / objc2-foundation 0.3.2 / objc2-app-kit 0.3.2），不多编一份。
 # 改这里的版本或特性时同步改 `pc-gpui/scripts/mac-check/Cargo.toml`（本地交叉检查 ns.rs 用）
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "UNNotification", "UNNotificationSound", "UNNotificationContent", "UNNotificationRequest",
+    "UNNotificationTrigger", "UNNotificationSettings", "UNUserNotificationCenter",
+] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "objc2-core-foundation",
-    "NSArray",
+    "NSArray", "NSBundle", "NSError",
     "NSDictionary",
     "NSGeometry",
     "NSString",

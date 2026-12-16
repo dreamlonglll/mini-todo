@@ -4174,6 +4174,7 @@ version = "3.3.0"
 dependencies = [
  "async-channel",
  "auto-launch",
+ "block2 0.6.2",
  "chrono",
  "dirs 5.0.1",
  "embed-resource",
@@ -4187,6 +4188,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "raw-window-handle",
  "regex",
  "rfd",

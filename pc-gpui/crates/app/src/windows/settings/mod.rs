@@ -224,9 +224,15 @@ impl SettingsWindow {
                 this.sync_from_state(cx);
                 cx.notify();
             }),
+            #[cfg(target_os = "macos")]
+            cx.observe_global::<crate::services::notify::Permission>(|_, cx| cx.notify()),
             cx.observe_global::<WindowManager>(|_, cx| cx.notify()),
             // 关于页打开的更新日志是本窗口的模态子窗口：本窗口获得焦点时把它带回前台
             cx.observe_window_activation(window, |_, window, cx| {
+                #[cfg(target_os = "macos")]
+                if window.is_window_active() {
+                    crate::services::notify::refresh_permission(cx);
+                }
                 WindowManager::forward_activation(window, cx);
             }),
             cx.subscribe_in(&url_input, window, |_, _, event: &InputEvent, _, cx| {
@@ -319,6 +325,8 @@ impl SettingsWindow {
 
     /// 打开时读取（旧 `onMounted`）：开机自启、屏幕配置、应用设置、同步设置、系统字体
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        crate::services::notify::refresh_permission(cx);
         self.load_autostart(cx);
         self.state.update(cx, |state, cx| {
             state.reload_screen_configs(cx).detach();
