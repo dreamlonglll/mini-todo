@@ -2467,7 +2467,7 @@ def group_update() -> None:
             c.ok(dl_btn is not None, f"底部右侧显示主按钮「下载更新」（{dl_btn}）")
             maybe_emit("U01", img_upd)
             # 按 Esc 关闭弹窗
-            W.key("esc")
+            W.key_combo("esc")
             app.wait_gone(upd, 8)
             c.ok(not upd.visible, "Esc 关闭版本更新弹窗")
         return c.done()
