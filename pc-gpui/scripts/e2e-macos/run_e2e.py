@@ -2032,10 +2032,21 @@ def mf05() -> str:
         fence_case_end(env, app)
 
 
+def clear_reminders(env: FenceEnv) -> None:
+    """fence_start 的 prepare：清掉样例数据里的提醒时间。样例数据带一批过期的提醒，启动 5 秒后与之后每个整分钟都会投递；
+    runner 拿不到通知权限，3.3.2 起改发应用内通知窗口，而隐藏中的应用一弹窗口就被取消隐藏，会干扰要求应用保持隐藏的用例"""
+    con = sqlite3.connect(env.data / "data.db")
+    try:
+        con.execute("UPDATE todos SET notify_at = NULL")
+        con.commit()
+    finally:
+        con.close()
+
+
 def mf06() -> str:
     """⌘H / 别的应用发起的隐藏：主窗口藏起来、收纳箱留在桌面（canHide = NO）；应用隐藏中点收纳箱：不激活应用、不取消隐藏"""
     M.dump_windows("用例开始前")
-    env = fence_start("MF06")
+    env = fence_start("MF06", prepare=clear_reminders)
     app = env.app
     try:
         ck = Checks()
