@@ -126,8 +126,24 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
+        if value == NotificationType::System
+            && cx.try_global::<crate::services::notify::Permission>()
+                == Some(&crate::services::notify::Permission::Denied)
+        {
+            crate::services::notify::open_notification_settings(cx);
+            return;
+        }
         let previous = self.state.read(cx).notification_type;
-        if previous == value || self.notification_switching {
+        if self.notification_switching {
+            return;
+        }
+        if previous == value {
+            // 权限未确定时界面显示软件通知，点击系统通知仍需重新检查权限。
+            #[cfg(target_os = "macos")]
+            if value == NotificationType::System {
+                crate::services::notify::prepare(cx);
+            }
             return;
         }
         self.notification_switching = true;
@@ -138,6 +154,16 @@ impl SettingsWindow {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.notification_switching = false;
+                #[cfg(target_os = "macos")]
+                if result.is_ok() && value == NotificationType::System {
+                    crate::services::notify::prepare(cx);
+                    if cx.try_global::<crate::services::notify::Permission>()
+                        != Some(&crate::services::notify::Permission::Allowed)
+                    {
+                        cx.notify();
+                        return;
+                    }
+                }
                 match result {
                     Ok(()) => message::success(
                         window,
@@ -182,6 +208,15 @@ impl SettingsWindow {
             .alpha_preview
             .unwrap_or((state.window_bg.alpha * 100.).round() as f32);
         let notification = state.notification_type;
+        #[cfg(target_os = "macos")]
+        let permission = cx
+            .try_global::<crate::services::notify::Permission>()
+            .copied();
+        #[cfg(target_os = "macos")]
+        let permission_warning =
+            permission.and_then(|p| p.settings_warning(notification == NotificationType::System));
+        #[cfg(target_os = "macos")]
+        let notification = displayed_notification(notification, permission);
 
         let state_entity = self.state.clone();
         let toggle = move |id: &'static str,
@@ -322,7 +357,7 @@ impl SettingsWindow {
             cx,
         );
 
-        div()
+        let panel = div()
             .flex()
             .flex_col()
             .child(panel_title("常规", cx))
@@ -402,7 +437,36 @@ impl SettingsWindow {
                 radio,
                 true,
                 cx,
-            ))
+            ));
+        #[cfg(target_os = "macos")]
+        let panel = panel.when_some(permission_warning, |panel, text| {
+            let hint = super::card_hint(EpIcon::WarningFilled, text, true, cx);
+            if permission != Some(crate::services::notify::Permission::Denied) {
+                return panel.child(hint);
+            }
+            panel.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(hint.flex_1().min_w_0())
+                    .child(
+                        div()
+                            .id("open-notification-settings")
+                            .mt(px(4.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_size(theme::text_px(cx, 12.))
+                            .text_color(t.primary)
+                            .hover(move |s| s.text_color(t.primary_dark).underline())
+                            .on_click(|_, _, cx| {
+                                crate::services::notify::open_notification_settings(cx)
+                            })
+                            .child("打开通知设置"),
+                    ),
+            )
+        });
+        panel
     }
 }
 
@@ -417,4 +481,29 @@ fn show_embed_row_for_screenshots() -> bool {
     {
         false
     }
+}
+
+// 只改变选中项，不覆盖用户保存的偏好。重新授权后调度器会自动恢复系统通知。
+#[cfg(target_os = "macos")]
+fn displayed_notification(
+    saved: NotificationType,
+    permission: Option<crate::services::notify::Permission>,
+) -> NotificationType {
+    match permission {
+        Some(crate::services::notify::Permission::Allowed) => saved,
+        _ => NotificationType::App,
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn only_confirmed_permission_displays_saved_system_preference() {
+    use crate::services::notify::Permission::{Allowed, Ask, Denied, Unknown};
+    use NotificationType::{App, System};
+    for permission in [None, Some(Ask), Some(Denied), Some(Unknown)] {
+        assert_eq!(displayed_notification(System, permission), App);
+        assert_eq!(displayed_notification(App, permission), App);
+    }
+    assert_eq!(displayed_notification(System, Some(Allowed)), System);
+    assert_eq!(displayed_notification(App, Some(Allowed)), App);
 }

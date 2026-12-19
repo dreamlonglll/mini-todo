@@ -58,6 +58,13 @@ pub fn run() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_app_identity(APP_IDENTIFIER, APP_NAME);
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        if paths::dev_data_dir_override().is_some()
+            && std::env::args_os().any(|arg| arg == "--notification-status-only")
+        {
+            services::notify::inspect_and_quit(cx);
+            return;
+        }
         gpui_kit::component::set_locale("zh-CN");
         theme::init(cx);
         // macOS：应用菜单（⌘Q / ⌘, / ⌘W、编辑菜单）。GPUI 不会自动建，没有它就没有 ⌘Q

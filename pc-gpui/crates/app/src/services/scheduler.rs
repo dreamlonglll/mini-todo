@@ -5,7 +5,7 @@
 //! 要在主线程做的事经通道交给前台并等它回话：
 //! - 应用内通知要建窗口：窗口没建成返回 `Err`，core 就不推进这条提醒、下一分钟重试（与旧版 `send_app_notification`
 //!   返回 `Err` 时一致）；
-//! - macOS 的系统通知（`UNUserNotificationCenter` 只能在主线程调用）：交给前台即视为已投递（拿不到投递结果，见 `notify.rs`）。
+//! - macOS 的系统通知：授权或提交失败时改用应用内通知。
 //!
 //! 单条提醒出错只记日志，不影响同一轮的其它提醒（core `run_due` 负责）。
 
@@ -30,25 +30,6 @@ enum ForegroundJob {
         title: String,
         body: String,
     },
-}
-
-impl ForegroundJob {
-    fn run(self, cx: &mut App) -> Result<(), String> {
-        match self {
-            ForegroundJob::OpenWindow(content) => {
-                if notification::open(cx, content).is_some() {
-                    Ok(())
-                } else {
-                    Err("创建通知窗口失败".to_string())
-                }
-            }
-            #[cfg(target_os = "macos")]
-            ForegroundJob::SystemNotification { tag, title, body } => {
-                crate::services::notify::show_system_notification(cx, &tag, &title, &body);
-                Ok(())
-            }
-        }
-    }
 }
 
 /// 交给前台执行的请求
@@ -87,7 +68,7 @@ fn system_notification(
     requests: &async_channel::Sender<ForegroundRequest>,
     reminder: &Reminder,
 ) -> Result<(), String> {
-    run_in_foreground(
+    let result = run_in_foreground(
         requests,
         ForegroundJob::SystemNotification {
             tag: format!(
@@ -98,7 +79,14 @@ fn system_notification(
             title: reminder.title.clone(),
             body: reminder.body().to_string(),
         },
-    )
+    );
+    result.or_else(|err| {
+        log::warn!("[notify] 系统通知不可用，改用应用内通知: {err}");
+        run_in_foreground(
+            requests,
+            ForegroundJob::OpenWindow(NotificationContent::from(reminder)),
+        )
+    })
 }
 
 /// 发出一条提醒（后台线程调用；需要前台的投递阻塞等待前台的结果）
@@ -119,10 +107,31 @@ fn deliver(
 /// 启动提醒调度（`run()` 里调用一次）
 pub fn start(cx: &mut App) {
     let (requests, incoming) = async_channel::unbounded::<ForegroundRequest>();
+    #[cfg(target_os = "macos")]
+    crate::services::notify::install_delegate(cx);
     // 前台：打开通知窗口 / 发 macOS 系统通知
     cx.spawn(async move |cx| {
         while let Ok(request) = incoming.recv().await {
-            let result = cx.update(|cx| request.job.run(cx));
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            let delivery = match &request.job {
+                ForegroundJob::OpenWindow(_) => "app-window-opened",
+                ForegroundJob::SystemNotification { .. } => "system-accepted",
+            };
+            let result = match request.job {
+                ForegroundJob::OpenWindow(content) => cx.update(|cx| {
+                    notification::open(cx, content)
+                        .map(|_| ())
+                        .ok_or_else(|| "创建通知窗口失败".to_string())
+                }),
+                #[cfg(target_os = "macos")]
+                ForegroundJob::SystemNotification { tag, title, body } => {
+                    crate::services::notify::show_system_notification(cx, &tag, &title, &body).await
+                }
+            };
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            if result.is_ok() {
+                log::info!("[notify] delivery={delivery}");
+            }
             let _ = request.reply.send(result).await;
         }
     })
@@ -158,5 +167,54 @@ pub fn start(cx: &mut App) {
         })
     {
         log::error!("[notify] 启动提醒调度线程失败: {e}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_notification_fallback_preserves_delivery_result() {
+    let reminder = Reminder {
+        id: 12,
+        title: "提醒".into(),
+        description: None,
+        color: String::new(),
+        list_id: None,
+        repeat_enabled: false,
+        repeat_type: None,
+        repeat_interval: 1,
+        repeat_weekdays: None,
+        repeat_month_day: None,
+        notify_at: None,
+        notify_before: 0,
+    };
+    for (accepted, window_ok) in [(true, false), (false, true), (false, false)] {
+        let (tx, rx) = async_channel::unbounded::<ForegroundRequest>();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let mut opened = false;
+                while let Ok(request) = rx.recv_blocking() {
+                    let result = match request.job {
+                        ForegroundJob::SystemNotification { .. } => {
+                            accepted.then_some(()).ok_or("denied")
+                        }
+                        ForegroundJob::OpenWindow(content) => {
+                            assert_eq!(content.todo_id, Some(12));
+                            assert!(!opened);
+                            opened = true;
+                            window_ok.then_some(()).ok_or("window failed")
+                        }
+                    };
+                    request
+                        .reply
+                        .send_blocking(result.map_err(String::from))
+                        .unwrap();
+                }
+                opened
+            });
+            let result = system_notification(&tx, &reminder);
+            drop(tx);
+            assert_eq!(worker.join().unwrap(), !accepted);
+            assert_eq!(result.is_ok(), accepted || window_ok);
+        });
     }
 }
