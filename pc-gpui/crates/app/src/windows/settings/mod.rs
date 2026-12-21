@@ -173,6 +173,10 @@ pub struct SettingsWindow {
     current_screen_id: String,
     /// 每个屏幕组合保存了哪些窗口的位置（打开时后台读）
     screen_layouts: HashMap<String, screen::LayoutSummary>,
+    /// 正在就地重命名的屏幕组合 ID
+    editing_screen_id: Option<String>,
+    /// 屏幕配置重命名输入框（构造视图时创建，不在 render 里新建）
+    screen_name_input: Entity<InputState>,
 
     // ---- 关于 ----
     checking_update: bool,
@@ -200,6 +204,12 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder("留空表示不加密")
                 .masked(true)
+        });
+        let max_screen_name_chars = mini_todo_core::settings::MAX_SCREEN_CONFIG_NAME_CHARS;
+        let screen_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空恢复默认名称")
+                .validate(move |s, _| s.chars().count() <= max_screen_name_chars)
         });
         let bg_picker = cx.new(|cx| EpColorPicker::new("bg-color-picker", window, cx));
         let font_select = cx.new(|cx| {
@@ -241,6 +251,16 @@ impl SettingsWindow {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &screen_name_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.finish_screen_rename(true, window, cx)
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(
                 &bg_picker,
                 window,
@@ -314,6 +334,8 @@ impl SettingsWindow {
             seen_report: None,
             current_screen_id: crate::platform::screen_config_id(cx),
             screen_layouts: HashMap::new(),
+            editing_screen_id: None,
+            screen_name_input,
             checking_update: false,
             _subscriptions: subscriptions,
         };
@@ -344,6 +366,7 @@ impl SettingsWindow {
         let dark = state.is_dark(self.target);
         let family = state.todo_font_family.clone();
         let report = state.last_sync_report.clone();
+        let live_screen_id = state.current_screen_config_id.clone();
         self.bg_picker.update(cx, |picker, cx| {
             picker.set_value(Some(color), cx);
             picker.set_disabled(!dark, cx);
@@ -352,6 +375,10 @@ impl SettingsWindow {
             let value = (!family.trim().is_empty()).then(|| SharedString::from(family));
             select.set_value(value, cx);
         });
+        if !live_screen_id.is_empty() && live_screen_id != self.current_screen_id {
+            self.current_screen_id = live_screen_id;
+            self.load_screen_layouts(cx);
+        }
         if report.is_some() && report != self.seen_report {
             if let Some(report) = &report {
                 self.last_sync_at = Some(report.last_sync_at.clone());
@@ -362,6 +389,7 @@ impl SettingsWindow {
 
     fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.tab != tab {
+            self.editing_screen_id = None;
             self.tab = tab;
             self.scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();

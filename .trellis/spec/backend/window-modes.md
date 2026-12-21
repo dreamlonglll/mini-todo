@@ -190,9 +190,11 @@ There is **no** `is_desktop` column or key: "embedded" is not a third mode, it i
 - 日历只在「显示日历」开着时显示；关着时已建的窗口在隐藏状态下摆好、解锁、保存，没建过的只写布局（下次显示时出现在层叠里的位置）。不改「显示日历」本身。
 - 第 1 步写库失败只记日志，第 3 步照样摆好、各自保存。macOS 先 `cx.activate(true)`；Linux 不能移动窗口，只按重置尺寸 `window.resize`。
 
-**保存**：系统 / 程序挪窗（DPI、显示器变化）500ms 防抖保存（`schedule_save`）；**用户自绘拖动 / 缩放中不防抖保存**，松手 16ms 后 `BlockDrag`
+**保存与切屏**：系统 / 程序挪窗 500ms 防抖保存（`schedule_save`）；**用户自绘拖动 / 缩放中不防抖保存**，松手 16ms 后 `BlockDrag`
 直接 `save_window_state` 一次。几何与锁定经 `store::save`（贴边隐藏中由调用方换成锚点）；不再写旧的全局键（`is_fixed` / `window_position` /
-`window_size` / `text_theme` …）。
+`window_size` / `text_theme` …）。运行中每 ~2 秒与 `schedule_save` 时实时检测屏幕组合变化（跳过 `unknown`）：一旦变化立刻取消待执行的防抖保存，
+400ms 防抖确认拓扑稳定后尝试认领旧无序多屏配置、登记新组合并恢复各窗口布局（没有记录的窗口仅在落到屏外时夹回工作区，不落库、不显示隐藏窗口），
+切屏摆窗期间屏蔽自动保存，绝不把系统重排后的位置写回旧组合。
 
 ### 3.1 清单 / 日历窗口的生命周期（`services/block_windows.rs`）
 

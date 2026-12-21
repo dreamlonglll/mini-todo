@@ -313,26 +313,68 @@ pub fn cursor_position_physical() -> Option<(i32, i32)> {
     imp::cursor_position_physical()
 }
 
-/// 当前屏幕组合 ID（`"{n}_{W}x{H}@{scale%}_…"`；debug 下 `MINI_TODO_SCREEN_ID_FILE` 可覆盖）。
-/// macOS 按各屏自己的缩放算（`MonitorInfo.scale` 是统一系数，见模块文档），与旧 Tauri 版一致
-pub fn screen_config_id(cx: &App) -> String {
+/// 当前屏幕组合的解析结果（新空间拓扑 ID + 可用于自动迁移的旧无序 ID + 当前各显示器矩形）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenResolution {
+    /// 当前屏幕组合 ID（单屏与旧格式一致，多屏含相对位置与主屏；debug 下 `MINI_TODO_SCREEN_ID_FILE` 可覆盖）
+    pub current_id: String,
+    /// 未命中 debug 覆盖且与 `current_id` 不同时的旧无序 ID（仅多屏非空，供 `adopt_legacy_screen_config` 自动迁移）
+    pub legacy_id: Option<String>,
+    /// 当前全部显示器的物理矩形 `(x, y, width, height)`（迁移认领时校验旧布局是否落在当前屏内）
+    pub monitor_rects: Vec<(i32, i32, i32, i32)>,
+}
+
+/// 当前各显示器的空间拓扑输入（Windows / Linux 用 `monitors(cx)`；macOS 分辨率按各屏自身缩放、布局坐标按统一系数）
+pub fn screen_monitors(cx: &App) -> Vec<mini_todo_core::settings::ScreenMonitor> {
     #[cfg(target_os = "macos")]
-    let list = {
+    {
         let _ = cx;
-        imp::screen_config_inputs()
-    };
+        imp::screen_monitors()
+    }
     #[cfg(not(target_os = "macos"))]
-    let list: Vec<(u32, u32, f64)> = monitors(cx)
+    {
+        monitors(cx)
+            .into_iter()
+            .map(|m| {
+                mini_todo_core::settings::ScreenMonitor::new(
+                    m.rect.x,
+                    m.rect.y,
+                    m.rect.width.max(0) as u32,
+                    m.rect.height.max(0) as u32,
+                    m.scale,
+                    m.primary,
+                )
+            })
+            .collect()
+    }
+}
+
+/// 解析当前屏幕组合（含新空间拓扑 ID、旧格式 ID 与显示器物理矩形）
+pub fn screen_config_resolution(cx: &App) -> ScreenResolution {
+    let list = screen_monitors(cx);
+    let (current_id, overridden) = mini_todo_core::settings::screen_config_id_from_layout(&list);
+    let legacy_id = if overridden {
+        None
+    } else {
+        let legacy_inputs: Vec<(u32, u32, f64)> =
+            list.iter().map(|m| (m.width, m.height, m.scale)).collect();
+        let legacy = mini_todo_core::settings::screen_config_id_of(&legacy_inputs);
+        (legacy != current_id).then_some(legacy)
+    };
+    let monitor_rects = list
         .iter()
-        .map(|m| {
-            (
-                m.rect.width.max(0) as u32,
-                m.rect.height.max(0) as u32,
-                m.scale,
-            )
-        })
+        .map(|m| (m.x, m.y, m.layout_width, m.layout_height))
         .collect();
-    mini_todo_core::settings::screen_config_id(&list)
+    ScreenResolution {
+        current_id,
+        legacy_id,
+        monitor_rects,
+    }
+}
+
+/// 当前屏幕组合 ID（单屏 `1_{W}x{H}@{scale%}`，多屏带相对位置与主屏标记；debug 下 `MINI_TODO_SCREEN_ID_FILE` 可覆盖）
+pub fn screen_config_id(cx: &App) -> String {
+    screen_config_resolution(cx).current_id
 }
 
 /// 建窗参数：`WindowSpec.bounds`（全局逻辑坐标）→ 交给 GPUI 的 `window_bounds` 与 `display_id`。

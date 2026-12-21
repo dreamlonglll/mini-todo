@@ -223,15 +223,17 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 
 > `view_mode` / `text_theme` / `show_calendar`（以及 settings `is_fixed`）是同步键、旧设备照常读写，3.1 起只作迁移 v31 的初始值，app 不再读写
 > 上面这几组函数——清单 / 日历窗口的视图、日 / 夜、显示日历、锁定在 `window_prefs`。
-| `screen_config_id_of(&[(w, h, scale)]) -> String` | 屏幕组合 ID `"{n}_{W}x{H}@{scale%}_…"`（面积降序、稳定排序；无显示器 `"unknown"`）。输入是**物理像素**与缩放，按 `EnumDisplayMonitors` 顺序 | （前端 `generateScreenConfigId`、`fence.rs::screen_config_id_of`） |
-| `screen_config_id(&[(w, h, scale)]) -> String` | 同上，debug 构建下 `MINI_TODO_SCREEN_ID_FILE` 可覆盖（清单 / 日历窗口与收纳箱都用它） | （`current_screen_config_id`） |
-| `screen_config_display_name(&str) -> String` | `"2屏: 3840x2160 (150%) + 1920x1080 (100%)"`；`unknown` → 未知配置，`legacy` → 旧版配置 | （前端 `generateScreenConfigDisplayName`） |
-| `UNKNOWN_SCREEN_CONFIG` | `"unknown"` | |
+| `ScreenMonitor`、`screen_config_id_for_monitors(&[ScreenMonitor]) -> String`、`screen_config_id_from_layout(&[ScreenMonitor]) -> (String, bool)` | 带空间相对位置与主屏标记的屏幕组合 ID：单屏与旧格式一致（`1_{W}x{H}@{scale%}`），多屏为 `{n}_{W}x{H}@{scale%}@{col},{row}[p]_…`（按物理位置左→右、上→下排序，容忍微小对齐偏移，区分左右 / 上下 / 主副屏互换）；`from_layout` 同时返回是否命中 debug `MINI_TODO_SCREEN_ID_FILE` 覆盖 | （新增） |
+| `screen_config_id_of(&[(w, h, scale)]) -> String` / `screen_config_id(&[(w, h, scale)]) -> String` | 旧版无位置顺序的屏幕组合 ID（面积降序、稳定排序；无显示器 `"unknown"`），用于单屏格式与旧多屏记录自动迁移认领 | （前端 `generateScreenConfigId`、`fence.rs::screen_config_id_of`） |
+| `screen_config_display_name(&str) -> String` / `format_screen_config_info(&str) -> String` | 默认显示名与详情文字（兼容旧格式；新多屏按物理顺序展示并标出 `左→右` / `上→下` 与 `(主)`） | （前端 `generateScreenConfigDisplayName`） |
+| `UNKNOWN_SCREEN_CONFIG`、`MAX_SCREEN_CONFIG_NAME_CHARS` | `"unknown"` / 自定义名称上限 50 字 | |
 | `get_screen_config(db, id) -> R<Option<ScreenConfig>>` | | `get_screen_config` |
-| `save_screen_config(db, &SaveScreenConfigRequest) -> R<ScreenConfig>` | 按 `config_id` upsert（`display_name: None` 保留旧值） | `save_screen_config` |
+| `save_screen_config(db, &SaveScreenConfigRequest) -> R<ScreenConfig>` | 按 `config_id` upsert（已有非空 `display_name` 时保留用户名称，不覆盖） | `save_screen_config` |
+| `ensure_screen_config(db, id) -> R<()>` | 不存在时登记空几何组合行（切屏后让设置页立即可见 / 可重命名，不覆盖已有行） | （新增） |
+| `adopt_legacy_screen_config(db, legacy_id, new_id, monitor_rects) -> R<bool>` | 启动或切屏时把旧版无序多屏记录原子认领到新 ID（仅当 `new_id` 无记录且旧布局坐标落在当前显示器范围内时认领） | （新增） |
 | `list_screen_configs(db) -> R<Vec<ScreenConfig>>` | `updated_at DESC` | `list_screen_configs` |
 | `delete_screen_config(db, id) -> R<()>` | 连带删除该组合的 `fence_layouts` 与 `window_layouts`（清单 / 日历窗口布局） | `delete_screen_config` |
-| `update_screen_config_name(db, id, name) -> R<()>` | | `update_screen_config_name` |
+| `update_screen_config_name(db, id, name) -> R<()>` | 改显示名（留空恢复默认名，限 50 字，不刷新 `updated_at`） | `update_screen_config_name` |
 
 ### `holiday`
 

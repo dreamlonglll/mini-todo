@@ -57,6 +57,12 @@ use crate::windows::snap::SnapKey;
 pub const TICK_INTERVAL: Duration = Duration::from_millis(200);
 /// 窗口被系统 / 程序挪动、改尺寸后保存窗口状态的防抖（用户自绘拖动 / 缩放松手后直接保存，不经防抖）
 pub const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// 检测屏幕组合变化的轮询间隔（与收纳箱 `services::fences` 同频，约 2 秒）
+const SCREEN_WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// 检测到屏幕组合变化后的稳定等待（跳过插拔扩展坞 / 休眠唤醒时的短暂中间态）
+const SCREEN_SWITCH_SETTLE: Duration = Duration::from_millis(400);
+/// 切屏恢复布局后屏蔽系统 `WM_MOVE`/`WM_SIZE` 自动防抖保存的窗口期（用户手动拖动仍立即保存）
+const SCREEN_SWITCH_SAVE_SUPPRESS: Duration = Duration::from_millis(1200);
 
 /// 一个登记的窗口
 struct Block {
@@ -87,8 +93,14 @@ impl Block {
 #[derive(Default)]
 pub struct WindowMode {
     blocks: BTreeMap<BlockKey, Block>,
-    /// 200ms 轮询是否在跑（没有窗口时停，再有窗口登记时重新启动）
+    /// 200ms 轮询是否在跑（没有固定窗口时停，进入固定模式时重新启动）
     tick_running: bool,
+    /// ~2s 屏幕组合变化监听是否在跑（没有窗口时停，有窗口登记时启动）
+    screen_watch_running: bool,
+    /// 屏幕切换防抖 / 取消代次
+    switch_generation: u64,
+    /// 在此时刻之前忽略系统挪窗触发的 `schedule_save`（防止切屏摆窗回写覆盖）
+    suppress_auto_save_until: Option<Instant>,
     /// 集中观察 `AppState` 的嵌入偏好与运行时偏好（第一个窗口登记时订阅）
     prefs_observer: Option<Subscription>,
     last_embed: bool,
@@ -144,6 +156,7 @@ pub fn register(
     block.hwnd = hwnd;
     block.view = Some(view);
     ensure_tick_loop(cx);
+    ensure_screen_watch(cx);
     snap::register(
         cx,
         SnapKey::Block(key),
@@ -716,6 +729,12 @@ pub fn reset_all(cx: &mut App) {
     // macOS：从菜单栏图标点的，本应用多半不在前台（同 bring_all_to_front）
     #[cfg(target_os = "macos")]
     cx.activate(true);
+    // 取消进行中的切屏防抖，并在重置摆窗期间抑制系统挪窗的自动防抖保存
+    {
+        let m = mode(cx);
+        m.switch_generation = m.switch_generation.wrapping_add(1);
+        m.suppress_auto_save_until = Some(Instant::now() + SCREEN_SWITCH_SAVE_SUPPRESS);
+    }
     refresh_screen_config_id(cx);
     let (monitor, scale) = platform::primary_monitor(cx)
         .map_or((FALLBACK_MONITOR, 1.), |m| (monitor_bounds(&m), m.scale));
@@ -794,7 +813,7 @@ pub fn reset_all(cx: &mut App) {
     .detach();
 }
 
-/// 重新计算当前屏幕组合 ID（旧 `initSettings` 的 `generateScreenConfigId`）；之后的保存写进新组合的记录
+/// 重新计算当前屏幕组合 ID（重置位置等主动刷新时调用）；之后的保存写进新组合的记录
 pub fn refresh_screen_config_id(cx: &mut App) {
     let id = platform::screen_config_id(cx);
     let state = AppState::global(cx);
@@ -810,11 +829,314 @@ pub fn refresh_screen_config_id(cx: &mut App) {
 }
 
 // ----------------------------------------------------------------------
+// 运行时屏幕组合切换监听（笔记本休眠带去公司 / 插拔外接屏不重启软件）
+// ----------------------------------------------------------------------
+
+/// 启动 ~2s 屏幕组合监听（只要存在已登记的清单 / 日历窗口就在后台检查；无窗口时自动停止）
+fn ensure_screen_watch(cx: &mut App) {
+    let m = mode(cx);
+    if m.screen_watch_running || m.blocks.is_empty() {
+        return;
+    }
+    m.screen_watch_running = true;
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(SCREEN_WATCH_INTERVAL).await;
+            let keep = cx.update(|cx| {
+                if mode(cx).blocks.is_empty() {
+                    mode(cx).screen_watch_running = false;
+                    return false;
+                }
+                check_screen_config_change(cx);
+                true
+            });
+            if !keep {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// 检查当前屏幕组合是否已与 `AppState.current_screen_config_id` 不同；变化时进入防抖切屏流程
+fn check_screen_config_change(cx: &mut App) {
+    let live = platform::screen_config_id(cx);
+    if live == settings::UNKNOWN_SCREEN_CONFIG {
+        return;
+    }
+    let current = AppState::global(cx)
+        .read(cx)
+        .current_screen_config_id
+        .clone();
+    if current.is_empty() {
+        AppState::global(cx).update(cx, |state, cx| {
+            state.current_screen_config_id = live;
+            cx.notify();
+        });
+        return;
+    }
+    if live != current {
+        schedule_screen_switch(cx, live);
+    }
+}
+
+/// 防抖切屏：立刻取消各窗口待执行的 `schedule_save`（防止系统重排窗口把新位置写回旧组合），
+/// 等 [`SCREEN_SWITCH_SETTLE`] 确认显示器拓扑稳定后再加载新组合布局并摆窗。
+fn schedule_screen_switch(cx: &mut App, candidate: String) {
+    let generation = {
+        let m = mode(cx);
+        m.switch_generation = m.switch_generation.wrapping_add(1);
+        for block in m.blocks.values_mut() {
+            block.save_generation = block.save_generation.wrapping_add(1);
+        }
+        m.switch_generation
+    };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(SCREEN_SWITCH_SETTLE).await;
+        cx.update(|cx| {
+            if mode(cx).switch_generation != generation {
+                return;
+            }
+            let resolution = platform::screen_config_resolution(cx);
+            if resolution.current_id == settings::UNKNOWN_SCREEN_CONFIG {
+                return;
+            }
+            let current = AppState::global(cx)
+                .read(cx)
+                .current_screen_config_id
+                .clone();
+            if resolution.current_id == current {
+                return;
+            }
+            if resolution.current_id != candidate {
+                // 扩展坞 / 唤醒还在多步切换中，再等一轮确认稳定
+                schedule_screen_switch(cx, resolution.current_id);
+                return;
+            }
+            apply_screen_switch(cx, resolution);
+        });
+    })
+    .detach();
+}
+
+/// 切屏时单个窗口要执行的摆窗与模式操作
+struct SwitchJob {
+    handle: AnyWindowHandle,
+    hwnd: Option<Hwnd>,
+    rect: Option<PhysRect>,
+    ops: Ops,
+}
+
+/// 切换到稳定后的新屏幕组合：
+/// 1. 屏蔽自动防抖保存并更新 `AppState.current_screen_config_id`；
+/// 2. 后台尝试认领旧无序多屏配置、登记新组合（让设置页立即可见 / 可重命名）、读取该组合的 `window_layouts`；
+/// 3. 对每个已登记窗口恢复保存的位置与锁定状态（没有记录的仅在落到屏外时夹回工作区，不落库、不显示隐藏窗口）。
+fn apply_screen_switch(cx: &mut App, resolution: platform::ScreenResolution) {
+    let new_id = resolution.current_id.clone();
+    let previous = AppState::global(cx)
+        .read(cx)
+        .current_screen_config_id
+        .clone();
+    if previous == new_id {
+        return;
+    }
+    log::info!("[window] 屏幕组合变化：{previous} → {new_id}");
+    {
+        let m = mode(cx);
+        m.suppress_auto_save_until = Some(Instant::now() + SCREEN_SWITCH_SAVE_SUPPRESS);
+        for block in m.blocks.values_mut() {
+            block.save_generation = block.save_generation.wrapping_add(1);
+        }
+    }
+    AppState::global(cx).update(cx, |state, cx| {
+        state.current_screen_config_id = new_id.clone();
+        cx.notify();
+    });
+
+    let works: Vec<PhysRect> = platform::monitors(cx)
+        .into_iter()
+        .map(|m| {
+            if m.work.width > 0 && m.work.height > 0 {
+                m.work
+            } else {
+                m.rect
+            }
+        })
+        .collect();
+    let fallback_scale = platform::primary_monitor(cx).map_or(1., |m| m.scale);
+    let legacy_id = resolution.legacy_id;
+    let monitor_rects = resolution.monitor_rects;
+    let screen_for_db = new_id.clone();
+
+    let load = spawn_db(cx, move |db| {
+        if let Some(old_id) = &legacy_id
+            && let Err(e) =
+                settings::adopt_legacy_screen_config(db, old_id, &screen_for_db, &monitor_rects)
+        {
+            log::warn!("[window] 迁移旧屏幕组合 {old_id} 失败: {e}");
+        }
+        if let Err(e) = settings::ensure_screen_config(db, &screen_for_db) {
+            log::warn!("[window] 登记屏幕组合 {screen_for_db} 失败: {e}");
+        }
+        let rows = mini_todo_core::window_prefs::layouts_for_screen(db, &screen_for_db)?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            map.insert(
+                BlockKey::from_window_key(row.key),
+                store::placement_of(&row),
+            );
+        }
+        Ok(map)
+    });
+
+    cx.spawn(async move |cx| {
+        let layouts = match load.await {
+            Ok(map) => map,
+            Err(e) => {
+                log::warn!("[window] 切屏读取布局失败: {e}");
+                return;
+            }
+        };
+        let planned = cx.update(|cx| {
+            // 读库期间又切到别的组合：丢弃过时结果
+            if AppState::global(cx).read(cx).current_screen_config_id != new_id {
+                return None;
+            }
+            AppState::global(cx).update(cx, |state, cx| {
+                state.reload_screen_configs(cx).detach();
+            });
+            let (embed, prefs) = {
+                let s = AppState::global(cx).read(cx);
+                (s.fixed_embed_desktop, s.runtime_prefs)
+            };
+            let keys = registered(cx);
+            let mut jobs = Vec::with_capacity(keys.len());
+            let mut restored = 0usize;
+            for key in keys {
+                let Some((handle, hwnd, was_edge_hidden)) = block(cx, key)
+                    .and_then(|b| Some((b.handle?, b.hwnd, b.state.is_edge_hidden())))
+                else {
+                    continue;
+                };
+                let raw_rect = hwnd.and_then(Hwnd::client_rect);
+                let current_logical_rect = raw_rect.and_then(|r| {
+                    block(cx, key).map(|b| {
+                        let p = b.state.auto_hide.persist_state(
+                            WindowPosition { x: r.x, y: r.y },
+                            WindowSize {
+                                width: r.width.max(0) as u32,
+                                height: r.height.max(0) as u32,
+                            },
+                        );
+                        PhysRect::new(
+                            p.position.x,
+                            p.position.y,
+                            p.size.width as i32,
+                            p.size.height as i32,
+                        )
+                    })
+                });
+                let saved = layouts.get(&key).copied();
+                if saved.is_some_and(|p| p.rect.is_some()) {
+                    restored += 1;
+                }
+                let mut target_rect = machine::screen_switch_rect(
+                    saved.and_then(|p| p.rect),
+                    current_logical_rect,
+                    &works,
+                );
+                // 原本正贴边藏在屏幕边缘且新组合无记录时，至少拉回锚点，避免清掉贴边状态后滞留屏外
+                if target_rect.is_none() && was_edge_hidden {
+                    target_rect = current_logical_rect;
+                }
+                let Some(block) = block_mut(cx, key) else {
+                    continue;
+                };
+                let target_fixed = saved.map_or(block.state.fixed, |p| p.fixed);
+                let fixed_changed = block.state.fixed != target_fixed;
+                let mut ops = Ops::default();
+                if was_edge_hidden || fixed_changed || saved.is_some() {
+                    block.state.reset_runtime();
+                }
+                if fixed_changed {
+                    block.state.fixed = target_fixed;
+                    ops = block
+                        .state
+                        .plan_mode(prefs, TargetMode::for_state(target_fixed, embed));
+                } else if was_edge_hidden {
+                    // 仍是经典固定但清掉了贴边隐藏：撤掉可能的临时置顶
+                    ops.steps.push(Op::Topmost(false));
+                }
+                if fixed_changed {
+                    notify_view(cx, key);
+                }
+                jobs.push(SwitchJob {
+                    handle,
+                    hwnd,
+                    rect: target_rect,
+                    ops,
+                });
+            }
+            log::info!(
+                "[window] 已按屏幕组合 {new_id} 切换 {} 个窗口（{restored} 个恢复到该组合的记录）",
+                jobs.len()
+            );
+            Some(jobs)
+        });
+        let Some(jobs) = planned else {
+            return;
+        };
+        for job in jobs {
+            match job.hwnd {
+                Some(hwnd) => {
+                    if let Some(rect) = job.rect {
+                        hwnd.set_client_rect(rect);
+                    }
+                    run_ops(hwnd, job.ops);
+                }
+                None => {
+                    if let Some(rect) = job.rect {
+                        let size = rect.to_logical(fallback_scale).size;
+                        let _ = cx.update_window(job.handle, |_, window, _| window.resize(size));
+                    }
+                }
+            }
+        }
+        cx.update(|cx| {
+            mode(cx).suppress_auto_save_until = Some(Instant::now() + SCREEN_SWITCH_SAVE_SUPPRESS);
+            ensure_tick_loop(cx);
+        });
+    })
+    .detach();
+}
+
+fn auto_save_suppressed(cx: &App) -> bool {
+    cx.try_global::<WindowMode>()
+        .and_then(|m| m.suppress_auto_save_until)
+        .is_some_and(|until| Instant::now() < until)
+}
+
+// ----------------------------------------------------------------------
 // 保存 / 恢复窗口状态
 // ----------------------------------------------------------------------
 
-/// 窗口被系统 / 程序挪动、改尺寸后防抖 500ms 保存（旧 `debouncedSaveState`）；用户自绘拖动 / 缩放中不调（松手直接保存）
+/// 窗口被系统 / 程序挪动、改尺寸后防抖 500ms 保存（旧 `debouncedSaveState`）；用户自绘拖动 / 缩放中不调（松手直接保存）。
+/// 若此刻屏幕组合已变化或正处于切屏摆窗屏蔽期，直接跳过保存（并触发切屏），绝不把系统重排后的位置写回旧组合。
 pub fn schedule_save(cx: &mut App, key: BlockKey) {
+    if auto_save_suppressed(cx) {
+        return;
+    }
+    let live = platform::screen_config_id(cx);
+    let current = AppState::global(cx)
+        .read(cx)
+        .current_screen_config_id
+        .clone();
+    if !current.is_empty() && live != current {
+        if live != settings::UNKNOWN_SCREEN_CONFIG {
+            schedule_screen_switch(cx, live);
+        }
+        return;
+    }
     let Some(generation) = block_mut(cx, key).map(|b| {
         b.save_generation += 1;
         b.save_generation
@@ -824,6 +1146,20 @@ pub fn schedule_save(cx: &mut App, key: BlockKey) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DEBOUNCE).await;
         cx.update(|cx| {
+            if auto_save_suppressed(cx) {
+                return;
+            }
+            let live = platform::screen_config_id(cx);
+            let current = AppState::global(cx)
+                .read(cx)
+                .current_screen_config_id
+                .clone();
+            if !current.is_empty() && live != current {
+                if live != settings::UNKNOWN_SCREEN_CONFIG {
+                    schedule_screen_switch(cx, live);
+                }
+                return;
+            }
             if block(cx, key).is_some_and(|b| b.save_generation == generation) {
                 save_window_state(cx, key);
             }
@@ -888,10 +1224,17 @@ fn persist_window_state(cx: &mut App, key: BlockKey, persist: WindowPersistState
     let state = AppState::global(cx);
     let screen_id = {
         let current = state.read(cx).current_screen_config_id.clone();
+        let live = platform::screen_config_id(cx);
         if current.is_empty() {
-            let id = platform::screen_config_id(cx);
-            state.update(cx, |state, _| state.current_screen_config_id = id.clone());
-            id
+            state.update(cx, |state, cx| {
+                state.current_screen_config_id = live.clone();
+                cx.notify();
+            });
+            live
+        } else if live != settings::UNKNOWN_SCREEN_CONFIG && live != current {
+            // 切屏防抖尚未落定前发生了用户主动保存：写到当前真实的 live 组合，避免覆盖旧组合，
+            // 同时不提前改写 current_screen_config_id，让其它窗口仍能完成切屏恢复
+            live
         } else {
             current
         }

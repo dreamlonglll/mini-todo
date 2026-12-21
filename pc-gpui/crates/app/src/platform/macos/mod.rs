@@ -114,9 +114,9 @@ pub fn physical_scale() -> f64 {
     layout().unit()
 }
 
-/// 屏幕组合 ID 的输入（各屏自己的缩放，与 2.5.0 一致）
-pub fn screen_config_inputs() -> Vec<(u32, u32, f64)> {
-    layout().screen_config_inputs()
+/// 包含空间排布与主屏信息的屏幕组合输入（分辨率与缩放按各屏自身缩放，布局坐标按统一系数）
+pub fn screen_monitors() -> Vec<mini_todo_core::settings::ScreenMonitor> {
+    layout().screen_monitors()
 }
 
 pub fn set_topmost(window: &Window, cx: &App, topmost: bool) {

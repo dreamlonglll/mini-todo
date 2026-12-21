@@ -388,7 +388,12 @@ fn check_screen_layout(cx: &mut App) {
         fence::forget_screen_config();
         return;
     }
-    let current = platform::screen_config_id(cx);
+    let resolution = platform::screen_config_resolution(cx);
+    let current = resolution.current_id;
+    // 插拔显示器 / 休眠唤醒期间系统可能短暂报 0 块屏（unknown），跳过避免误切
+    if current == mini_todo_core::settings::UNKNOWN_SCREEN_CONFIG {
+        return;
+    }
     let Some(previous) = fence::observe_screen_config(&current) else {
         return;
     };
@@ -421,7 +426,19 @@ fn check_screen_layout(cx: &mut App) {
         snapshot.push((id, rect, scale));
     }
     let areas = monitor_areas(cx);
+    let legacy_id = resolution.legacy_id;
+    let monitor_rects = resolution.monitor_rects;
     let task = spawn_db(cx, move |db| {
+        if let Some(old_id) = &legacy_id
+            && let Err(e) = mini_todo_core::settings::adopt_legacy_screen_config(
+                db,
+                old_id,
+                &current,
+                &monitor_rects,
+            )
+        {
+            log::warn!("[fence] 迁移旧屏幕组合 {old_id} 失败: {e}");
+        }
         Ok(fence::screen_switch(db, &previous, &current, &snapshot))
     });
     cx.spawn(async move |cx| {

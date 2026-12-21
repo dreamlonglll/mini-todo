@@ -1420,6 +1420,48 @@ impl AppState {
         })
     }
 
+    /// 重命名屏幕配置（设置 → 屏幕配置；乐观更新，失败回滚）
+    pub fn rename_screen_config(
+        &mut self,
+        config_id: String,
+        display_name: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let prev = self
+            .screen_configs
+            .iter()
+            .find(|c| c.config_id == config_id)
+            .and_then(|c| c.display_name.clone());
+        if let Some(cfg) = self
+            .screen_configs
+            .iter_mut()
+            .find(|c| c.config_id == config_id)
+        {
+            cfg.display_name = Some(display_name.clone());
+            self.settings_revision += 1;
+            cx.notify();
+        }
+        let id_for_db = config_id.clone();
+        let task = spawn_db(cx, move |db| {
+            settings::update_screen_config_name(db, &id_for_db, &display_name)
+        });
+        self.rollback_on_error(
+            task,
+            "重命名屏幕配置失败",
+            move |state| {
+                if let Some(cfg) = state
+                    .screen_configs
+                    .iter_mut()
+                    .find(|c| c.config_id == config_id)
+                {
+                    cfg.display_name = prev;
+                    state.settings_revision += 1;
+                }
+            },
+            cx,
+        )
+    }
+
     fn rollback_on_error(
         &mut self,
         task: Task<Result<(), String>>,

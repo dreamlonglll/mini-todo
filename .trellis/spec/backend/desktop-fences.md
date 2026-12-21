@@ -585,11 +585,8 @@ ALTER TABLE fences ADD COLUMN show_hidden INTEGER NOT NULL DEFAULT 0;      -- �
 
 #### 3.5 屏幕组合布局（PRD R5）
 
-- **ID 格式**与主窗口 `screen_configs.config_id` 完全相同：`{显示器数}_{宽}x{高}@{缩放%}_…`，主窗口与收纳箱都经 core
-  `settings::screen_config_id`（debug 下可被 `MINI_TODO_SCREEN_ID_FILE` 覆盖）→ `screen_config_id_of` 计算；app 侧入口
-  `platform::screen_config_id(cx)`。输入是 `EnumDisplayMonitors` 枚举顺序的（物理像素宽高、缩放比例）：缩放% = `round(scale × 100)`；
-  按像素面积**稳定**降序（同面积保持枚举顺序，与旧前端 JS `Array.prototype.sort` 一致）；无显示器为 `unknown`。单测
-  `screen_config_id_matches_the_frontend_format` 固定这个格式——旧版本写下的 `screen_configs` / `fence_layouts` 记录靠它继续命中。
+- **ID 格式**与清单 / 日历窗口 `screen_configs.config_id` 完全相同：单屏为 `1_{宽}x{高}@{缩放%}`（与旧版逐字一致），多屏为
+  `{显示器数}_{宽}x{高}@{缩放%}@{col},{row}[p]_…`（相对主屏的拓扑槽位，容忍微小对齐偏移，按左→右 / 上→下确定性排序，区分分辨率相同但左右顺序或主副屏不同的多屏环境）；无显示器为 `unknown`。统一经 `platform::screen_config_resolution(cx)` / `screen_config_id(cx)` → core `settings::screen_config_id_from_layout` 计算（debug 下可被 `MINI_TODO_SCREEN_ID_FILE` 覆盖）。旧版无序多屏记录在启动或切屏且保存的布局中心都落在当前显示器范围内时，经 `settings::adopt_legacy_screen_config` 自动原子认领到新 ID。
 - **有效几何**（`effective_rect` / `Placement`）：当前组合的 `fence_layouts` 记录 → 本次运行的临时几何 `SESSION_RECTS` → `fences.x/y/width/height`。
   折叠 / 固定 / 外观 / 图标大小全局共用，不随组合变化。
 - **写入时机**：只有 3.1「几何落库」表里的四种（新建、拖动结束、缩放结束、重置位置），每次都同时写当前组合的记录与 `fences` 的最近一次位置。

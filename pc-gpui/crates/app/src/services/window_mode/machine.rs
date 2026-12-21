@@ -393,6 +393,56 @@ pub fn reset_plan(
         .collect()
 }
 
+/// 屏幕组合变化后，单个窗口应采用的新几何（客户区物理像素）；无需移动时返回 `None`。
+///
+/// - 新组合有保存的几何（`saved = Some`）：只要与当前任一显示器工作区有交叠就原样恢复；
+///   完全落在全部显示器之外时（如微调过屏幕排布）夹进最近显示器的工作区；
+/// - 新组合没有保存的几何（`saved = None`）：沿用当前位置（`current`，贴边隐藏中由调用方先换成锚点）；
+///   中心落在全部显示器工作区之外时夹进最近显示器的工作区，否则不动。
+pub fn screen_switch_rect(
+    saved: Option<PhysRect>,
+    current: Option<PhysRect>,
+    works: &[PhysRect],
+) -> Option<PhysRect> {
+    let to_px = |r: PhysRect| mini_todo_core::fence::PxRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    };
+    let px_works: Vec<_> = works.iter().copied().map(to_px).collect();
+    let clamp = |rect: PhysRect| -> PhysRect {
+        let px = to_px(rect);
+        match mini_todo_core::fence::pick_work_area(px, &px_works) {
+            Some(work) => {
+                let c = mini_todo_core::fence::clamp_into(px, work);
+                PhysRect::new(c.x, c.y, c.width, c.height)
+            }
+            None => rect,
+        }
+    };
+    if let Some(saved_rect) = saved {
+        let px = to_px(saved_rect);
+        let visible = px_works.is_empty() || px_works.iter().any(|w| w.intersection_area(px) > 0);
+        return Some(if visible {
+            saved_rect
+        } else {
+            clamp(saved_rect)
+        });
+    }
+    let cur = current?;
+    if px_works.is_empty() {
+        return None;
+    }
+    let cx = cur.x + cur.width / 2;
+    let cy = cur.y + cur.height / 2;
+    if works.iter().any(|w| w.contains(cx, cy)) {
+        None
+    } else {
+        Some(clamp(cur))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +476,49 @@ mod tests {
             cursor: Some(cursor),
             ..TickFacts::default()
         }
+    }
+
+    #[test]
+    fn screen_switch_restores_saved_or_clamps_offscreen_windows() {
+        // 公司布局：主屏 (0, 0, 2560, 1550) 在左，外接屏 (2560, 0, 2560, 1400) 在右
+        let office_works = [
+            PhysRect::new(0, 0, 2560, 1550),
+            PhysRect::new(2560, 0, 2560, 1400),
+        ];
+
+        // 1. 新组合有保存的几何且在屏内：精确恢复
+        let saved_office = PhysRect::new(3000, 120, 380, 600);
+        assert_eq!(
+            screen_switch_rect(
+                Some(saved_office),
+                Some(PhysRect::new(-2000, 100, 380, 600)),
+                &office_works
+            ),
+            Some(saved_office)
+        );
+
+        // 2. 新组合有保存的几何但完全落在新屏外：夹进最近的工作区
+        let saved_off = PhysRect::new(-2000, 100, 380, 600);
+        assert_eq!(
+            screen_switch_rect(Some(saved_off), None, &office_works),
+            Some(PhysRect::new(0, 100, 380, 600))
+        );
+
+        // 3. 新组合没有保存几何，但窗口还在家里左屏的负坐标上：夹进公司主屏左缘
+        assert_eq!(
+            screen_switch_rect(
+                None,
+                Some(PhysRect::new(-2000, 100, 380, 600)),
+                &office_works
+            ),
+            Some(PhysRect::new(0, 100, 380, 600))
+        );
+
+        // 4. 新组合没有保存几何，且窗口本来就在主屏内：不动
+        assert_eq!(
+            screen_switch_rect(None, Some(PhysRect::new(100, 100, 380, 600)), &office_works),
+            None
+        );
     }
 
     #[test]

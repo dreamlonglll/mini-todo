@@ -98,7 +98,18 @@ fn load_startup_snapshot(cx: &mut App) {
     let embed = settings::fixed_embed_desktop(&db);
     let font_family = settings::font_family(&db).unwrap_or_default();
     let font_size = settings::font_size(&db).unwrap_or(crate::theme::DEFAULT_FONT_SIZE);
-    let screen_id = platform::screen_config_id(cx);
+    let resolution = platform::screen_config_resolution(cx);
+    if let Some(legacy_id) = &resolution.legacy_id
+        && let Err(e) = settings::adopt_legacy_screen_config(
+            &db,
+            legacy_id,
+            &resolution.current_id,
+            &resolution.monitor_rects,
+        )
+    {
+        log::warn!("[block] 迁移旧屏幕组合 {legacy_id} 失败: {e}");
+    }
+    let screen_id = resolution.current_id;
     crate::theme::apply_user_font(cx, &font_family, font_size);
     AppState::global(cx).update(cx, |state, cx| {
         state.set_startup_snapshot(lists, prefs);

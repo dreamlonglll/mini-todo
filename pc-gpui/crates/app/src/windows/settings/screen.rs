@@ -9,11 +9,12 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
+    Styled as _, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
 use mini_todo_core::Database;
 use mini_todo_core::db::ScreenConfig;
+use mini_todo_core::settings as core_settings;
 use mini_todo_core::window_prefs::{self, WindowKey, WindowLayout};
 
 use super::{SettingsWindow, card_hint, panel_title};
@@ -22,30 +23,48 @@ use crate::db::spawn_db;
 use crate::theme::{self, settings_tokens};
 use crate::ui::button::EpButton;
 use crate::ui::icon::icon;
+use crate::ui::input::EpInput;
 use crate::ui::message;
 use crate::ui::message_box::{self, BoxKind, ConfirmOptions};
 
-/// 旧 `formatConfigInfo`：`2_2560x1440@125_1920x1080@100` → `2 个显示器: 2560x1440 125%, 1920x1080 100%`
+/// 屏幕配置第二行详情文字（兼容旧格式与带空间排布的新多屏格式）
 pub(crate) fn format_config_info(config_id: &str) -> String {
-    match config_id {
-        "legacy" => return "旧版本迁移的配置".into(),
-        "unknown" => return "未知屏幕配置".into(),
-        _ => {}
+    core_settings::format_screen_config_info(config_id)
+}
+
+/// 屏幕配置重命名草稿的校验结果
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScreenRenameOutcome {
+    /// 与当前名称相同，无需写库
+    Unchanged,
+    /// 写入规范化后的名称（留空时恢复为默认名称）
+    Rename(String),
+    /// 校验未通过，提示文字并保持原名
+    Rejected(String),
+}
+
+pub(crate) fn screen_rename_outcome(
+    draft: &str,
+    current: &str,
+    config_id: &str,
+) -> ScreenRenameOutcome {
+    let trimmed = draft.trim();
+    if trimmed.chars().count() > core_settings::MAX_SCREEN_CONFIG_NAME_CHARS {
+        return ScreenRenameOutcome::Rejected(format!(
+            "配置名称不能超过 {} 个字",
+            core_settings::MAX_SCREEN_CONFIG_NAME_CHARS
+        ));
     }
-    let parts: Vec<&str> = config_id.split('_').collect();
-    if parts.len() < 2 {
-        return config_id.to_string();
+    let target = if trimmed.is_empty() {
+        core_settings::screen_config_display_name(config_id)
+    } else {
+        trimmed.to_string()
+    };
+    if target == current {
+        ScreenRenameOutcome::Unchanged
+    } else {
+        ScreenRenameOutcome::Rename(target)
     }
-    let monitors: Vec<String> = parts[1..]
-        .iter()
-        .map(|p| {
-            let mut it = p.split('@');
-            let res = it.next().unwrap_or_default();
-            let scale = it.next().unwrap_or("undefined");
-            format!("{res} {scale}%")
-        })
-        .collect();
-    format!("{} 个显示器: {}", parts[0], monitors.join(", "))
 }
 
 /// 删除屏幕配置的确认文字（一个组合下记着多个窗口：清单、日历、收纳箱的位置一起删）
@@ -140,6 +159,70 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// 开始就地重命名某条屏幕配置（输入框预填当前名并全选）
+    fn begin_screen_rename(
+        &mut self,
+        config: &ScreenConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = config
+            .display_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| core_settings::screen_config_display_name(&config.config_id));
+        self.editing_screen_id = Some(config.config_id.clone());
+        self.screen_name_input.update(cx, |s, cx| {
+            s.set_value(current, window, cx);
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 结束就地重命名：Enter / 失焦提交，Esc 放弃；留空则恢复为默认名称
+    pub(super) fn finish_screen_rename(
+        &mut self,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config_id) = self.editing_screen_id.take() else {
+            return;
+        };
+        cx.notify();
+        if !commit {
+            return;
+        }
+        let draft = self.screen_name_input.read(cx).value().to_string();
+        let current = self
+            .state
+            .read(cx)
+            .screen_configs
+            .iter()
+            .find(|c| c.config_id == config_id)
+            .and_then(|c| c.display_name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| core_settings::screen_config_display_name(&config_id));
+        let new_name = match screen_rename_outcome(&draft, &current, &config_id) {
+            ScreenRenameOutcome::Unchanged => return,
+            ScreenRenameOutcome::Rejected(text) => {
+                message::warning(window, cx, text);
+                return;
+            }
+            ScreenRenameOutcome::Rename(name) => name,
+        };
+        let task = self.state.update(cx, |state, cx| {
+            state.rename_screen_config(config_id, new_name, cx)
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            if let Err(e) = task.await {
+                let _ = cx.update(|window, cx| message::error(window, cx, e));
+            }
+        })
+        .detach();
+    }
+
     fn delete_screen_config(
         &mut self,
         config: ScreenConfig,
@@ -228,6 +311,8 @@ impl SettingsWindow {
                 .gap(px(8.))
                 .children(configs.into_iter().enumerate().map(|(index, config)| {
                     let active = config.config_id == current;
+                    let is_editing =
+                        self.editing_screen_id.as_deref() == Some(config.config_id.as_str());
                     let name = config
                         .display_name
                         .clone()
@@ -239,6 +324,7 @@ impl SettingsWindow {
                         .screen_layouts
                         .get(&config.config_id)
                         .map_or_else(|| "\u{a0}".to_string(), LayoutSummary::text);
+                    let to_rename = config.clone();
                     let to_delete = config.clone();
                     div()
                         .id(SharedString::from(format!("screen-config-{index}")))
@@ -265,14 +351,43 @@ impl SettingsWindow {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.))
+                                        .gap(px(6.))
                                         .text_size(title_size)
                                         .font_weight(theme::WEIGHT_MEDIUM)
                                         .text_color(t.label)
-                                        .child(name)
+                                        .when(is_editing, |this| {
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "screen-name-edit-{index}"
+                                                    )))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .max_w(px(280.))
+                                                    .on_key_down(cx.listener(
+                                                        |this, event: &KeyDownEvent, window, cx| {
+                                                            if event.keystroke.key == "escape" {
+                                                                this.finish_screen_rename(
+                                                                    false, window, cx,
+                                                                );
+                                                                cx.stop_propagation();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        EpInput::new(&self.screen_name_input)
+                                                            .small()
+                                                            .w_full(),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!is_editing, |this| {
+                                            this.child(div().min_w_0().truncate().child(name))
+                                        })
                                         .when(active, |this| {
                                             this.child(
                                                 div()
+                                                    .flex_none()
                                                     .px(px(8.))
                                                     .py(px(2.))
                                                     .rounded(px(10.))
@@ -305,17 +420,45 @@ impl SettingsWindow {
                                 ),
                         )
                         .child(
-                            div().flex_none().ml(px(8.)).child(
-                                EpButton::new(SharedString::from(format!("delete-config-{index}")))
+                            div()
+                                .flex_none()
+                                .ml(px(4.))
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(
+                                    EpButton::new(SharedString::from(format!(
+                                        "rename-config-{index}"
+                                    )))
+                                    .text()
+                                    .small()
+                                    .icon(EpIcon::EditPen)
+                                    .px(px(6.))
+                                    .tooltip("重命名")
+                                    .disabled(is_editing)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.begin_screen_rename(&to_rename, window, cx)
+                                    })),
+                                )
+                                .child(
+                                    EpButton::new(SharedString::from(format!(
+                                        "delete-config-{index}"
+                                    )))
                                     .danger()
                                     .text()
                                     .small()
                                     .icon(EpIcon::Delete)
+                                    .px(px(6.))
+                                    .tooltip(if active {
+                                        "当前正在使用的配置不能删除"
+                                    } else {
+                                        "删除"
+                                    })
                                     .disabled(active)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.delete_screen_config(to_delete.clone(), window, cx)
                                     })),
-                            ),
+                                ),
                         )
                 }))
                 .into_any_element()
@@ -349,12 +492,43 @@ mod tests {
             "2 个显示器: 2560x1440 125%, 1920x1080 100%"
         );
         assert_eq!(
+            format_config_info("2_2560x1440@100@-1,0_2560x1600@125@0,0p"),
+            "2 个显示器 (左→右): 2560x1440 100%, 2560x1600 125% (主)"
+        );
+        assert_eq!(
             format_config_info("1_1920x1080@100"),
             "1 个显示器: 1920x1080 100%"
         );
         assert_eq!(format_config_info("legacy"), "旧版本迁移的配置");
         assert_eq!(format_config_info("unknown"), "未知屏幕配置");
         assert_eq!(format_config_info("odd"), "odd");
+    }
+
+    #[test]
+    fn screen_rename_trims_validates_and_resets_default_when_blank() {
+        let id = "2_2560x1440@100@-1,0_2560x1600@125@0,0p";
+        let default_name = core_settings::screen_config_display_name(id);
+        assert_eq!(
+            screen_rename_outcome("  家里  ", &default_name, id),
+            ScreenRenameOutcome::Rename("家里".into())
+        );
+        assert_eq!(
+            screen_rename_outcome("家里", "家里", id),
+            ScreenRenameOutcome::Unchanged
+        );
+        assert_eq!(
+            screen_rename_outcome("   ", "家里", id),
+            ScreenRenameOutcome::Rename(default_name.clone())
+        );
+        assert_eq!(
+            screen_rename_outcome("", &default_name, id),
+            ScreenRenameOutcome::Unchanged
+        );
+        let too_long = "长".repeat(core_settings::MAX_SCREEN_CONFIG_NAME_CHARS + 1);
+        assert!(matches!(
+            screen_rename_outcome(&too_long, "家里", id),
+            ScreenRenameOutcome::Rejected(_)
+        ));
     }
 
     fn layout(key: WindowKey, width: i32, fixed: bool) -> WindowLayout {

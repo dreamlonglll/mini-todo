@@ -17,9 +17,11 @@
 //! 缩放混用（Retina 笔记本 + 1x 外接屏）时 tao 的换算不是一一映射——外接屏的"物理"区间与主屏的重叠（主屏 0..2880、
 //! 右侧外接屏 1440..3360），同一个坐标能落在两块屏上，恢复位置会挑错屏（2.5.0 自己恢复时也按窗口当前所在屏的缩放除，
 //! 同样会错）；统一系数是线性的，没有这个问题，代价是混用时外接屏上的"物理"尺寸不是真实像素。
-//! 屏幕组合 ID 不受影响：[`ScreenLayout::screen_config_inputs`] 仍按各屏自己的缩放算（与 2.5.0 逐字一致）。
+//! 屏幕组合 ID 见 [`ScreenLayout::screen_monitors`]：分辨率与缩放按各屏自身缩放算（单屏与 2.5.0 逐字一致），
+//! 多屏空间相对位置用统一的左上原点坐标系（[`ScreenLayout::to_physical`]）计算，混用缩放时不重叠。
 
 use gpui_kit::{Bounds, DisplayId, Pixels, point};
+use mini_todo_core::settings::ScreenMonitor;
 
 use super::{MonitorInfo, PhysRect};
 
@@ -146,7 +148,7 @@ impl ScreenLayout {
             .collect()
     }
 
-    /// 屏幕组合 ID 的输入：（各屏点尺寸 × 各自缩放, 各自缩放），与旧 Tauri 版（tao `available_monitors()`）一致
+    /// 旧版屏幕组合 ID 的输入：（各屏点尺寸 × 各自缩放, 各自缩放），与旧 Tauri 版（tao `available_monitors()`）一致
     pub fn screen_config_inputs(&self) -> Vec<(u32, u32, f64)> {
         self.screens
             .iter()
@@ -157,6 +159,29 @@ impl ScreenLayout {
                     (screen.frame.height * scale).round().max(0.0) as u32,
                     scale,
                 )
+            })
+            .collect()
+    }
+
+    /// 包含空间排布与主屏信息的屏幕组合输入：布局坐标用统一系数换算的左上原点坐标（混用缩放时不重叠），
+    /// 分辨率与缩放用各屏自身缩放（单屏与旧版逐字一致，第 0 个为主屏）
+    pub fn screen_monitors(&self) -> Vec<ScreenMonitor> {
+        self.screens
+            .iter()
+            .enumerate()
+            .map(|(index, screen)| {
+                let scale = valid_scale(screen.scale);
+                let phys = self.to_physical(screen.frame);
+                ScreenMonitor {
+                    x: phys.x,
+                    y: phys.y,
+                    layout_width: phys.width.max(1),
+                    layout_height: phys.height.max(1),
+                    width: (screen.frame.width * scale).round().max(0.0) as u32,
+                    height: (screen.frame.height * scale).round().max(0.0) as u32,
+                    scale,
+                    primary: index == 0,
+                }
             })
             .collect()
     }
@@ -239,9 +264,13 @@ mod tests {
         assert_eq!(monitors[0].work, PhysRect::new(0, 50, 2880, 1610));
         assert!(monitors[0].primary);
         assert_eq!(monitors[0].display_id, DisplayId::new(1));
-        // 屏幕组合 ID 与 2.5.0 一致
+        // 单屏屏幕组合 ID 与 2.5.0 一致
         assert_eq!(
             mini_todo_core::settings::screen_config_id_of(&layout.screen_config_inputs()),
+            "1_2880x1800@200"
+        );
+        assert_eq!(
+            mini_todo_core::settings::screen_config_id_for_monitors(&layout.screen_monitors()),
             "1_2880x1800@200"
         );
         // 逻辑矩形 = 点
@@ -288,10 +317,15 @@ mod tests {
             .collect();
         assert_eq!(hit, vec![DisplayId::new(7)]);
         assert_eq!(layout.to_cocoa(physical), on_external);
-        // 屏幕组合 ID 按各屏自己的缩放（与 2.5.0 一致）
+        // 旧屏幕组合 ID 按各屏自己的缩放（与 2.5.0 一致）
         assert_eq!(
             mini_todo_core::settings::screen_config_id_of(&layout.screen_config_inputs()),
             "2_2880x1800@200_1920x1080@100"
+        );
+        // 新多屏组合 ID：主屏在左、外接屏在右，混用缩放也能准确识别相对位置
+        assert_eq!(
+            mini_todo_core::settings::screen_config_id_for_monitors(&layout.screen_monitors()),
+            "2_2880x1800@200@0,0p_1920x1080@100@1,0"
         );
     }
 
@@ -390,10 +424,15 @@ mod tests {
                 Some(DisplayId::new(4))
             )
         );
-        // 屏幕组合 ID 按各屏自己的缩放、像素数大的在前
+        // 旧屏幕组合 ID 按各屏自己的缩放、像素数大的在前
         assert_eq!(
             mini_todo_core::settings::screen_config_id_of(&layout.screen_config_inputs()),
             "2_2880x1800@200_1920x1080@100"
+        );
+        // 新多屏组合 ID：2x 外接屏在左、1x 主屏在右，与「主屏在左、外接屏在右」明确区分
+        assert_eq!(
+            mini_todo_core::settings::screen_config_id_for_monitors(&layout.screen_monitors()),
+            "2_2880x1800@200@-1,0_1920x1080@100@0,0p"
         );
     }
 
@@ -403,6 +442,7 @@ mod tests {
         assert_eq!(layout.unit(), 1.);
         assert!(layout.monitors().is_empty());
         assert!(layout.screen_config_inputs().is_empty());
+        assert!(layout.screen_monitors().is_empty());
         // 无效缩放按 1
         let odd = CocoaScreen {
             scale: 0.,
