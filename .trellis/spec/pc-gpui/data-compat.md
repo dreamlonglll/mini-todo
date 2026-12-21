@@ -38,7 +38,7 @@
 | 单实例 | 同一个 Unix socket `/tmp/com_tauri_app_mini_todo_si.sock`、同一消息格式（`<cwd>\0\0<args 以 \0 连接>`） | 新旧两版互相识别，不会同时打开同一个库；只删自己绑定的那个 socket 文件（按文件身份判断），不会误删另一个实例新建的 |
 | 开机自启 | 同一个 LaunchAgent `~/Library/LaunchAgents/mini-todo.plist`（`Label = mini-todo`、`[<可执行文件绝对路径>, --autostart]`） | 旧 plist 在覆盖安装后照样拉起新版（路径不变）；已开启时每次启动刷新路径，从 App Translocation 临时位置运行时不刷新 |
 | WebDAV 密码 | 两版都明文存在 settings（core `services/secret.rs` 非 Windows 分支与 2.5.0 逐字相同） | 互通。以后改成钥匙串时要考虑降级：2.5.0 会把钥匙串标记当成明文密码 |
-| 屏幕组合 ID | 按各屏自己的缩放算 `{n}_{W}x{H}@{scale%}`（W / H = 点尺寸 × 该屏 `backingScaleFactor`），与 2.5.0（tao `availableMonitors()`）一致（`platform/mac_geometry.rs` 的 `screen_config_inputs`） | 2.5.0 记下的 `screen_configs` 记录按 ID 照常匹配 |
+| 屏幕组合 ID | 单屏按各屏自己的缩放算 `1_{W}x{H}@{scale%}`（W / H = 点尺寸 × 该屏 `backingScaleFactor`），与 2.5.0（tao `availableMonitors()`）逐字一致；多屏附加空间相对位置与主屏标记（`platform/mac_geometry.rs` 的 `screen_monitors`），旧无序多屏记录在布局落于当前屏幕内时自动迁移认领 | 2.5.0 记下的单屏 `screen_configs` 记录按 ID 照常匹配；多屏旧记录自动迁移到新 ID |
 | 窗口几何（物理像素） | 全局点坐标（主屏左上原点）× **统一系数**（所有屏 `backingScaleFactor` 的最大值）；2.5.0 是"点 × 窗口 / 显示器各自所在屏的缩放" | 所有屏缩放相同（单屏、多块 Retina、多块 1x）时逐像素一致，2.5.0 记下的主窗口位置（迁移 v31 复制给默认清单窗口）照常恢复；混用缩放（Retina 笔记本 + 1x 外接屏）时口径不同，2.5.0 记下的位置可能恢复到别处或回退为居中。只影响设备本地、不同步的 `screen_configs` / `window_layouts`，最多丢一次位置。3.1 起窗口几何写 `window_layouts`，`screen_configs` 只在默认清单窗口保存时顺带更新——装回旧版时它读到的是默认清单窗口最近一次的几何 |
 | 界面状态 | 2.5.0 的"展开全部子任务"存在 WKWebView 的 `localStorage`，3.0.x 存在数据目录的 `ui-state.json`（`subtaskExpandAll`）；3.1 起按窗口存在 `window_prefs.expand_all`，首次启动把 `ui-state.json` 的值迁给默认清单窗口后删掉这个键 | 2.5.0 的 `localStorage` 不迁移，升级后这个开关回到默认；装回 3.0.x 再改展开全部，它重新写这个键，升级回来按它最后的值再迁一次 |
 

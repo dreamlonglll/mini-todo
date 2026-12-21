@@ -350,7 +350,7 @@ gpui-pre-macos 能建窗（位置 / 显示器 / 置顶层级 / 可缩放都只�
   - 本 crate 的"物理像素" = 全局点坐标（左上原点）× **统一系数**（所有屏 `backingScaleFactor` 的最大值）；逻辑 → 物理用
     `platform::physical_scale(window)`，**不要**用 `window.scale_factor()`（那是窗口所在屏自己的缩放，混合缩放时与统一系数不同）。
     `MonitorInfo.scale` 在 mac 上恒为统一系数
-  - 屏幕组合 ID 例外：按各屏自己的缩放算（`platform::screen_config_id` → `mac_geometry::screen_config_inputs`），与 2.5.0 一致
+  - 屏幕组合 ID 例外：分辨率与缩放按各屏自己的缩放算、多屏相对排布按统一系数的左上原点坐标系算（`platform::screen_monitors` → `mac_geometry::ScreenLayout::screen_monitors`），单屏与 2.5.0 逐字一致
   - 窗口 frame = 客户区（`FullSizeContentView`），没有 Windows 那样的不可见边框；换算逻辑放 `mac_geometry.rs`（全平台编译，Linux 上跑单测）
 - **红绿灯**：所有窗口都带 `TitlebarOptions { appears_transparent: true }`，AppKit 会在左上角画系统的关闭 / 最小化 / 缩放按钮，压在自绘标题栏上。
   `windows::open_window` 建窗后**立即**（不延后，不触发回调）`Hwnd::prepare_after_open` 隐藏它们，并关掉 NSPanel（`PopUp` / `Floating` 窗口）的

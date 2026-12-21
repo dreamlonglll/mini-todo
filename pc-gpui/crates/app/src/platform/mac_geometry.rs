@@ -148,7 +148,8 @@ impl ScreenLayout {
             .collect()
     }
 
-    /// 旧版屏幕组合 ID 的输入：（各屏点尺寸 × 各自缩放, 各自缩放），与旧 Tauri 版（tao `available_monitors()`）一致
+    /// 旧版屏幕组合 ID 的输入：（各屏点尺寸 × 各自缩放, 各自缩放），与旧 Tauri 版（tao `available_monitors()`）一致（单测对照旧口径用）
+    #[cfg(test)]
     pub fn screen_config_inputs(&self) -> Vec<(u32, u32, f64)> {
         self.screens
             .iter()
