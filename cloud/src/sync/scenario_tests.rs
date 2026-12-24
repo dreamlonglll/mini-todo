@@ -18,8 +18,9 @@ use crate::model::{self, WriteMode};
 use crate::sync::doc::{placeholder_settings, CLOUD_DEVICE_ID};
 use crate::sync::mock_dav::{MockDav, XmlStyle};
 use crate::sync::push::PRECONDITION_RETRY_DELAY;
-use crate::sync::{gzip, images, pull, push, SyncCtx, SYNC_DATA_FILE};
+use crate::sync::{gunzip, gzip, images, pull, push, SyncCtx, SYNC_DATA_FILE};
 use crate::time::now_local_string;
+use mini_todo_protocol::crypto;
 
 struct Env {
     mock: MockDav,
@@ -29,7 +30,27 @@ struct Env {
 }
 
 fn env(mock: MockDav) -> Env {
-    let tmp = TempDir::new().unwrap();
+    env_with_passphrase(mock, None)
+}
+
+/// 同 `env`，`sync_passphrase` 配成 `passphrase`。
+fn env_with_passphrase(mock: MockDav, passphrase: Option<&str>) -> Env {
+    open_env(mock, TempDir::new().unwrap(), passphrase)
+}
+
+/// 停掉进程、改好 config.toml 的 `sync_passphrase` 再启动：同一个数据目录与 WebDAV。
+fn restart(e: Env, passphrase: Option<&str>) -> Env {
+    let Env {
+        mock,
+        ctx,
+        db,
+        _tmp: tmp,
+    } = e;
+    drop((ctx, db));
+    open_env(mock, tmp, passphrase)
+}
+
+fn open_env(mock: MockDav, tmp: TempDir, passphrase: Option<&str>) -> Env {
     let data_dir = tmp.path().join("data");
     let images_dir = tmp.path().join("images");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -40,6 +61,7 @@ fn env(mock: MockDav) -> Env {
         images_dir,
     );
     cfg.webdav_url = mock.base_url.clone();
+    cfg.sync_passphrase = passphrase.map(str::to_string);
     let db = Db::open(&data_dir.join("data.db")).unwrap();
     let ctx = SyncCtx::new(Arc::new(cfg), db.clone());
     Env {
@@ -2158,4 +2180,207 @@ fn list_tombstones_older_than_the_retention_are_kept_and_propagated() {
     );
     assert_eq!(remote_list_tombstone_ids(&remote), vec![5]);
     assert_stable_for_two_rounds(&e);
+}
+
+// =============================================================================
+// 端到端加密：口令与基准的绑定
+// =============================================================================
+
+const PASS: &str = "正确-passphrase";
+
+/// 像配了口令的 PC 一样写 sync-data。
+fn put_encrypted_doc(mock: &MockDav, doc: &Value, passphrase: &str) {
+    let gz = gzip(doc.to_string().as_bytes()).unwrap();
+    let sealed = crypto::encrypt(&gz, passphrase).unwrap();
+    mock.with(|s| s.write(SYNC_DATA_FILE, sealed));
+}
+
+/// 远端必须是密文，并且能用 `passphrase` 解开。
+fn encrypted_doc(mock: &MockDav, passphrase: &str) -> Value {
+    let body = mock.file(SYNC_DATA_FILE).unwrap();
+    assert!(crypto::is_encrypted(&body), "远端必须是密文");
+    let gz = crypto::decrypt(&body, passphrase).unwrap();
+    serde_json::from_str(&gunzip(&gz).unwrap()).unwrap()
+}
+
+/// PC 与 cloud 用 `PASS` 加密同步过一轮、cloud 已有基准的状态。
+fn synced_encrypted_env() -> Env {
+    let e = env_with_passphrase(MockDav::start(), Some(PASS));
+    put_encrypted_doc(
+        &e.mock,
+        &pc_doc(vec![pc_todo(1, "A", "2026-10-01 10:00:00", vec![])], vec![]),
+        PASS,
+    );
+    pull::pull_once(&e.ctx).unwrap();
+    assert_eq!(todo_title(&e.db, "1").as_deref(), Some("A"));
+    e
+}
+
+/// 口令对不上：拉取与推送都报错（错误说明怎么办），什么都不上传，本地改动保持待推送。
+fn assert_refuses_to_push(e: &Env, expected_hint: &str) {
+    let before = e.mock.file(SYNC_DATA_FILE).unwrap();
+    e.mock.clear_log();
+    let pushed = push::push_once(&e.ctx);
+    assert_eq!(e.mock.count("PUT", ""), 0, "口令不对时绝不上传");
+    assert!(pushed.is_err());
+    assert!(pull::pull_once(&e.ctx).is_err());
+    assert_eq!(e.mock.file(SYNC_DATA_FILE).unwrap(), before);
+    assert!(is_dirty(&e.db), "本地改动留着等口令改对");
+    for key in [mk::LAST_PULL_ERROR, mk::LAST_PUSH_ERROR] {
+        let err = meta(&e.db, key).unwrap();
+        assert!(
+            err.contains("sync_passphrase") && err.contains(expected_hint),
+            "{}: {}",
+            key,
+            err
+        );
+    }
+}
+
+/// 去掉口令后重启：远端没变（基准 ETag 仍匹配），但密文不能被明文覆盖。
+#[test]
+fn removed_passphrase_never_replaces_ciphertext_with_plaintext() {
+    let e = restart(synced_encrypted_env(), None);
+    api_create_todo(&e.db, 100, "from AI");
+    assert_refuses_to_push(&e, "没有配置");
+}
+
+/// 写错口令后重启：不能用错误的口令重新加密远端；改回正确口令后照常合并并推送。
+#[test]
+fn wrong_passphrase_never_reencrypts_the_remote_and_recovers_once_fixed() {
+    let e = restart(synced_encrypted_env(), Some("typo"));
+    api_create_todo(&e.db, 100, "from AI");
+    assert_refuses_to_push(&e, "解不开");
+
+    let e = restart(e, Some(PASS));
+    assert!(push::push_once(&e.ctx).unwrap().dirty_cleared);
+    assert_eq!(remote_ids(&encrypted_doc(&e.mock, PASS)), vec![1, 100]);
+    assert_eq!(meta(&e.db, mk::LAST_PUSH_ERROR), None);
+    pull::pull_once(&e.ctx).unwrap();
+    assert_eq!(meta(&e.db, mk::LAST_PULL_ERROR), None);
+}
+
+/// 新加口令而远端还是明文：不等下一次写入，拉取时就安排一次重推把远端转成密文（与 PC 一致），
+/// 之后不再重复上传。
+#[test]
+fn new_passphrase_converts_the_plaintext_remote_to_ciphertext() {
+    let e = env(MockDav::start());
+    e.mock.put_doc(&pc_doc(
+        vec![pc_todo(1, "A", "2026-10-01 10:00:00", vec![])],
+        vec![],
+    ));
+    pull::pull_once(&e.ctx).unwrap();
+    assert!(!is_dirty(&e.db));
+
+    let e = restart(e, Some(PASS));
+    assert!(pull::pull_once(&e.ctx).unwrap().repush_scheduled);
+    assert!(push::push_once(&e.ctx).unwrap().dirty_cleared);
+    assert_eq!(remote_ids(&encrypted_doc(&e.mock, PASS)), vec![1]);
+
+    e.mock.clear_log();
+    let r = pull::pull_once_with(&e.ctx, true).unwrap();
+    assert!(!r.repush_scheduled && !is_dirty(&e.db));
+    assert_eq!(sync_data_calls(&e.mock), vec![("GET".to_string(), 200)]);
+}
+
+/// 口令没变：重启后照常用基准 ETag（304），加密往返不丢内容。
+#[test]
+fn unchanged_passphrase_keeps_the_base_across_restarts() {
+    let e = restart(synced_encrypted_env(), Some(PASS));
+    api_create_todo(&e.db, 100, "from AI");
+    e.mock.clear_log();
+    push::push_once(&e.ctx).unwrap();
+    assert_eq!(
+        sync_data_calls(&e.mock),
+        vec![("GET".to_string(), 304), ("PUT".to_string(), 204)]
+    );
+    let remote = encrypted_doc(&e.mock, PASS);
+    assert_eq!(remote_ids(&remote), vec![1, 100]);
+
+    // PC 在这个版本上继续改，cloud 照常合并
+    let mut next = remote.clone();
+    for t in next["todos"].as_array_mut().unwrap() {
+        if t["id"] == json!(1) {
+            t["title"] = json!("A2");
+            t["updatedAt"] = json!("2026-10-01 11:00:00");
+        }
+    }
+    put_encrypted_doc(&e.mock, &next, PASS);
+    assert!(pull::pull_once(&e.ctx).unwrap().changed);
+    assert_eq!(todo_title(&e.db, "1").as_deref(), Some("A2"));
+
+    let e = restart(e, Some(PASS));
+    e.mock.clear_log();
+    pull::pull_once(&e.ctx).unwrap();
+    assert_eq!(sync_data_calls(&e.mock), vec![("GET".to_string(), 304)]);
+}
+
+/// 改口令之后还没成功拉取过就反复重启（WebDAV 离线）：校验值已经换成新口令的，但基准也已作废，
+/// 恢复后的第一次 GET 仍是无条件的，绕不过验证。
+#[test]
+fn restarts_while_offline_do_not_bypass_the_passphrase_check() {
+    let mut e = synced_encrypted_env();
+    for _ in 0..2 {
+        e = restart(e, None);
+        e.mock.add_fault("GET", "sync-data", 503, 1);
+        assert!(pull::pull_once(&e.ctx).is_err());
+    }
+    let e = restart(e, None);
+    api_create_todo(&e.db, 100, "from AI");
+    assert_refuses_to_push(&e, "没有配置");
+}
+
+/// 从没有口令校验值的版本升级：当作未知，作废一次基准；口令对就照常合并推送，只多一次全量 GET。
+#[test]
+fn upgrade_without_a_passphrase_check_verifies_the_remote_once() {
+    let forget_check = |e: &Env| {
+        e.db.with_conn(|c| {
+            repo::delete_meta(c, mk::PASSPHRASE_CHECK).unwrap();
+            repo::delete_meta(c, mk::BASE_ENCRYPTED).unwrap();
+        })
+    };
+    let e = synced_encrypted_env();
+    forget_check(&e);
+    let e = restart(e, Some("typo"));
+    api_create_todo(&e.db, 100, "from AI");
+    assert_refuses_to_push(&e, "解不开");
+
+    forget_check(&e);
+    let e = restart(e, Some(PASS));
+    e.mock.clear_log();
+    push::push_once(&e.ctx).unwrap();
+    pull::pull_once(&e.ctx).unwrap();
+    assert_eq!(
+        sync_data_calls(&e.mock),
+        vec![
+            ("GET".to_string(), 200),
+            ("PUT".to_string(), 204),
+            ("GET".to_string(), 304),
+        ]
+    );
+    assert_eq!(remote_ids(&encrypted_doc(&e.mock, PASS)), vec![1, 100]);
+}
+
+/// 纵深防御：就算口令变化没被发现、写前 GET 命中 304，已知基准是密文而没配口令时也拒绝推送。
+#[test]
+fn known_ciphertext_base_is_never_overwritten_with_plaintext() {
+    let e = env(MockDav::start());
+    e.mock.put_doc(&pc_doc(
+        vec![pc_todo(1, "A", "2026-10-01 10:00:00", vec![])],
+        vec![],
+    ));
+    pull::pull_once(&e.ctx).unwrap();
+    e.db.with_conn(|c| repo::set_meta(c, mk::BASE_ENCRYPTED, "true"))
+        .unwrap();
+    api_create_todo(&e.db, 100, "from AI");
+    e.mock.clear_log();
+    let err = push::push_once(&e.ctx).unwrap_err().to_string();
+    assert!(err.contains("sync_passphrase"), "{}", err);
+    assert_eq!(sync_data_calls(&e.mock), vec![("GET".to_string(), 304)]);
+    assert!(is_dirty(&e.db));
+
+    // 远端文件被删掉：没有密文要保护了，照常首次上传
+    e.mock.with(|s| s.files.remove(SYNC_DATA_FILE));
+    push::push_once(&e.ctx).unwrap();
+    assert_eq!(remote_ids(&e.mock.doc().unwrap()), vec![1, 100]);
 }

@@ -5,10 +5,12 @@
 //! - `doc`：sync-data 文档模型（远端文档解析、墓碑、要上传文档的构造）
 //! - `merge`：跨端契约 K3——把远端文档合并进本地 SQLite
 //! - `pull` / `push`：单次同步操作（都在同步锁内、阻塞线程里执行）
+//! - `e2ee`：可选端到端加密——口令与基准的绑定、远端密文的解开
 //! - `images`：K5 文件名规则、图片上传队列、远端图片镜像
 //! - `worker`：后台循环（退避 + 抖动、写入去抖、优雅停机前的补推）
 
 pub mod doc;
+pub(crate) mod e2ee;
 pub mod images;
 pub mod merge;
 pub mod pull;
@@ -72,6 +74,8 @@ pub struct SyncCtx {
     /// 阻塞上下文里做（debug 构建在 async 上下文里调用会 panic，审查 F1）。
     /// 因此懒初始化，第一次由 `spawn_blocking` 闭包里的同步代码触发。
     dav: OnceLock<WebDavClient>,
+    /// 本进程已核对过"基准是用现在的口令得到的"（见 `e2ee::bind_base_to_passphrase`）。
+    base_bound: OnceLock<()>,
     /// 图片镜像 worker 的唤醒信号（pull 拿到新文档后触发）。`Notify` 会保留一个
     /// 许可，worker 还没开始等待时发出的通知也不会丢。
     mirror_wakeup: Notify,
@@ -88,6 +92,7 @@ impl SyncCtx {
             db,
             lock: Arc::new(Mutex::new(())),
             dav: OnceLock::new(),
+            base_bound: OnceLock::new(),
             mirror_wakeup: Notify::new(),
             push_wakeup: Notify::new(),
             manual_sync_inflight: Arc::new(AtomicUsize::new(0)),

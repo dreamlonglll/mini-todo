@@ -6,6 +6,7 @@
 //!    - 写前**总是**先条件 GET（只用 `If-None-Match`）并按 K3 合并进本地 SQLite
 //!      （与 pull 同一实现，合并与记录基准同一事务）。服务端忽略前置条件
 //!      （nginx dav / Caddy webdav）时，丢更新窗口也只剩 GET→PUT 的几秒
+//!    - 远端是密文而本地没配口令 → 报错，绝不用明文覆盖（口令变化见 `sync::e2ee`）
 //!    - 用"合并后的本地状态 + 基准信封"构造文档：未知顶层键、`settings`、
 //!      `settingsUpdatedAt` 原样保留；记录、墓碑、清单与清单墓碑来自本地表
 //!    - 条件 PUT：知道基准 ETag 就发 `If-Match: "<opaque>"`（去掉 `W/`），否则不带前置
@@ -30,7 +31,7 @@ use crate::sync::doc::{self, envelope_images, TOMBSTONE_RETENTION_DAYS};
 use crate::sync::images::{self, ImagePushReport};
 use crate::sync::pull::{fetch_and_merge, load_base, load_envelope, store_base};
 use crate::sync::webdav::{etag_for_if_match, Precondition, PutOutcome, Validators, WebDavClient};
-use crate::sync::{gzip, SyncCtx, REMOTE_DIR, SYNC_DATA_FILE};
+use crate::sync::{e2ee, gzip, SyncCtx, REMOTE_DIR, SYNC_DATA_FILE};
 use crate::time::{days_ago_local_string, now_local_string};
 use crate::util::public_error_message;
 
@@ -125,6 +126,7 @@ fn push_inner(ctx: &SyncCtx) -> anyhow::Result<PushReport> {
 fn push_sync_data(ctx: &SyncCtx, g0: i64, report: &mut PushReport) -> anyhow::Result<()> {
     let dav = ctx.dav()?;
     let tz = ctx.cfg.timezone;
+    let passphrase = ctx.cfg.sync_passphrase.as_deref();
     let mut force_full = false;
 
     for attempt in 1..=MAX_PUT_ATTEMPTS {
@@ -136,10 +138,12 @@ fn push_sync_data(ctx: &SyncCtx, g0: i64, report: &mut PushReport) -> anyhow::Re
         // 2) 合并后的本地状态 + 基准信封 → 要上传的文档
         let cutoff = days_ago_local_string(tz, TOMBSTONE_RETENTION_DAYS);
         let local_images = images::list_local_images(&ctx.cfg.images_dir);
-        let (base, doc) = ctx
+        let (base, base_encrypted, doc) = ctx
             .db
             .with_conn(|c| -> rusqlite::Result<_> {
                 let base = load_base(c)?;
+                let base_encrypted =
+                    repo::get_meta(c, mk::BASE_ENCRYPTED)?.as_deref() == Some("true");
                 let envelope = load_envelope(c)?;
                 // 还在上传队列里的图片远端可能还没有，不列进清单（远端清单里已有的照列）
                 let pending: HashSet<String> = repo::dirty_image_queue(c)?.into_iter().collect();
@@ -150,17 +154,21 @@ fn push_sync_data(ctx: &SyncCtx, g0: i64, report: &mut PushReport) -> anyhow::Re
                         .chain(envelope_images(&envelope)),
                 );
                 let doc = doc::build_outgoing_doc(c, &envelope, images, tz, &cutoff)?;
-                Ok((base, doc))
+                Ok((base, base_encrypted, doc))
             })
             .context("构造 sync-data 失败")?;
+        // 纵深防御：正常情况下口令变化已经让基准作废，走到这里的 GET 一定解开过远端
+        if fetched.remote_exists && base_encrypted && passphrase.is_none() {
+            return Err(e2ee::passphrase_missing_error());
+        }
         let gzipped = gzip(&serde_json::to_vec(&doc)?)?;
-        let (payload, content_type) = match ctx.cfg.sync_passphrase.as_deref() {
-            Some(pass) if !pass.is_empty() => (
+        let (payload, content_type) = match passphrase {
+            Some(pass) => (
                 mini_todo_protocol::crypto::encrypt(&gzipped, pass)
                     .map_err(|e| anyhow::anyhow!("{}", e))?,
                 "application/octet-stream",
             ),
-            _ => (gzipped, "application/gzip"),
+            None => (gzipped, "application/gzip"),
         };
 
         // 3) 条件 PUT
@@ -185,7 +193,7 @@ fn push_sync_data(ctx: &SyncCtx, g0: i64, report: &mut PushReport) -> anyhow::Re
                     .db
                     .with_conn(|c| -> rusqlite::Result<bool> {
                         let tx = c.transaction()?;
-                        store_base(&tx, &validators, &envelope)?;
+                        store_base(&tx, &validators, &envelope, passphrase.is_some())?;
                         repo::set_meta(&tx, mk::LAST_PUSH_OK_AT, &now)?;
                         repo::delete_meta(&tx, mk::LAST_PUSH_ERROR)?;
                         // 只清 todo / subtask 墓碑：清单墓碑永不过期（契约 §13-10）

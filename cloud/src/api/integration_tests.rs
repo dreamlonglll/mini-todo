@@ -1923,6 +1923,71 @@ async fn datetimes_are_normalized_and_notify_change_resets_notified() {
     assert_eq!(v["notified"], false, "新的提醒时间要重新提醒（与 PC 一致）");
 }
 
+async fn patch_todo(fx: &Fixture, id: &str, patch: Value) -> Value {
+    let (status, _, raw) = send(
+        &fx.router,
+        req(Method::PATCH, &format!("/todos/{}", id), Some(patch)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    json_body(&raw)
+}
+
+/// 配置时区的"现在 + offset 分钟"（规范格式）。
+fn local_time(offset_minutes: i64) -> String {
+    let tz: chrono_tz::Tz = "Asia/Shanghai".parse().unwrap();
+    (chrono::Utc::now() + chrono::TimeDelta::minutes(offset_minutes))
+        .with_timezone(&tz)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// 已经提前提醒过的待办把提前量改小：新的触发时刻还没到就要再提醒一次，已经过了就不动
+/// （与 PC `todo::update` 同一条规则）。
+#[tokio::test]
+async fn changing_notify_before_rearms_only_a_future_reminder() {
+    let fx = fixture();
+    let t = create_todo(
+        &fx,
+        json!({"title": "x", "notifyAt": local_time(60), "notifyBefore": 120, "notified": true}),
+    )
+    .await;
+    let id = todo_id_path(&t);
+    let v = patch_todo(&fx, &id, json!({"notifyBefore": 90})).await;
+    assert_eq!(v["notified"], true, "新的触发时刻也已经过了");
+    let v = patch_todo(&fx, &id, json!({"notifyBefore": 15})).await;
+    assert_eq!(v["notified"], false, "45 分钟后要再提醒");
+}
+
+/// SKILL.md 承诺"读出来改几个字段后整包写回是安全的"：对象里原样带回的 `notified: true`
+/// 不算显式指定，改了提醒时间 / 提前量照样重新提醒。
+#[tokio::test]
+async fn whole_object_write_back_does_not_swallow_the_reminder() {
+    let fx = fixture();
+    let t = create_todo(
+        &fx,
+        json!({"title": "x", "notifyAt": local_time(60), "notifyBefore": 120, "notified": true}),
+    )
+    .await;
+    let id = todo_id_path(&t);
+
+    let mut whole = t.clone();
+    whole["title"] = json!("y");
+    let v = patch_todo(&fx, &id, whole).await;
+    assert_eq!(v["notified"], true, "提醒没变就不动");
+
+    let mut whole = v.clone();
+    whole["notifyBefore"] = json!(0);
+    let v = patch_todo(&fx, &id, whole).await;
+    assert_eq!(v["notified"], false);
+
+    let v = patch_todo(&fx, &id, json!({"notified": true})).await;
+    let mut whole = v.clone();
+    whole["notifyAt"] = json!(local_time(600));
+    let v = patch_todo(&fx, &id, whole).await;
+    assert_eq!(v["notified"], false);
+}
+
 #[tokio::test]
 async fn subtask_writes_are_validated_and_parent_is_fixed() {
     let fx = fixture();

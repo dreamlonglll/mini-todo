@@ -38,6 +38,10 @@ pub mod meta_keys {
     /// 基准版本文档里除 `todos` / `tombstones` 以外的全部顶层键（JSON 对象），
     /// 远端 304 时用它重建要上传的文档，保证 `settings` / 未知顶层键原样保留。
     pub const REMOTE_ENVELOPE: &str = "remote_envelope";
+    /// 基准版本在远端是否是密文（`"true"` / `"false"`）。没配口令时据此拒绝用明文覆盖它。
+    pub const BASE_ENCRYPTED: &str = "base_encrypted";
+    /// 得到基准时所用口令的校验值（不是口令本身，见 `sync::e2ee`）。
+    pub const PASSPHRASE_CHECK: &str = "passphrase_check";
     /// 存量记录的 K6 一次性归一化已完成（见 `db::normalize`）。
     pub const CACHE_NORMALIZED: &str = "cache_normalized_v1";
 }

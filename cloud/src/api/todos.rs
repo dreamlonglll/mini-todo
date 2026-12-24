@@ -294,7 +294,7 @@ pub async fn patch_todo(
             let mut patch = patch.clone();
             model::apply_shadowed_aliases(&mut patch, &body, &base, tz);
             let mut next = base.clone();
-            model::apply_todo_patch(&mut next, &patch);
+            model::apply_todo_patch(&mut next, &patch, &now, tz);
             // 显式设置了清单且值变了（含未知 → 已知）→ 刷新归属版本（契约 §13-2；原样写回不刷新）
             if let Some(list_id) = patch.get("listId").and_then(Value::as_i64) {
                 if model::list_id_state(&base) != model::ListIdState::Known(list_id) {

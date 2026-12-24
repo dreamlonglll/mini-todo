@@ -155,6 +155,7 @@ PC 端与 cloud 同时填写 `https://yourhost:8443`、`webdavuser`、原始密�
 | `webdav_username` | ✓ | — | WebDAV 账号 |
 | `webdav_password` | ✓ | — | WebDAV 密码 |
 | `webdav_ca_file` | × | — | 额外信任的 CA 证书（PEM），用于自签证书的 WebDAV |
+| `sync_passphrase` | × | — | 端到端加密口令，**必须与 PC / 手机一致**；留空或不写 = 不加密，见下 |
 | `api_key` | ✓ | — | Bearer Token；< 16 字符拒绝启动，< 32 字符启动时 warn |
 | `bind` | × | `127.0.0.1:8787` | HTTP 监听地址 |
 | `timezone` | × | `Asia/Shanghai` | IANA 时区，**必须与 PC 端一致** |
@@ -163,6 +164,21 @@ PC 端与 cloud 同时填写 `https://yourhost:8443`、`webdavuser`、原始密�
 | `images_dir` | × | `/var/lib/minitodo/images` | 镜像图片目录 |
 
 缺任意必填字段或值不合法 → 进程启动直接退出并打印清晰错误；非本机的明文 `http://` WebDAV 启动时打 warn。
+
+### 端到端加密（`sync_passphrase`）
+
+与 PC / 手机设置里的「端到端同步加密口令」是同一个口令：`sync-data.json.gz` 在本机加密后再上传，WebDAV 服务端只看得到密文
+（图片不加密）。没配时按明文 gzip 上传；配上以后远端还是明文的话，下一次拉取就会把它转成密文，不必等有新写入。
+
+口令改错、漏配或去掉后重启，服务会先下载远端并用现在的口令验证。解不开就拒绝推送、绝不覆盖远端：API 照常读写，
+写入留在本地排队（`dirty: true`），`/health` 的 `lastPullError` / `lastPushError` 与日志说明原因，持续几分钟后 `X-Sync-Status`
+变成 `stale` / `offline`、`/health` 返回 503。
+
+* **填错了或漏配**：改成与 PC / 手机相同的口令，重启服务；积压的写入会自动合并并推送
+* **要换口令或关闭加密**：先让各端都同步完，再把所有设备与本服务都改成新口令（或都清空）并重启本服务——这时各端都会报错并
+  停止上传——最后在数据最新的一台 PC 上点「用本地覆盖云端」，其它设备与本服务随后自动恢复
+  （本服务按失败退避重试，最长要等 5 分钟；想立刻恢复就重启）。换口令时漏改的一端只会报错，改对即可；关闭加密时漏清的一端会把远端
+  重新加密回去，清掉它的口令后要再点一次「用本地覆盖云端」
 
 ## 当前能力
 
@@ -233,7 +249,7 @@ todo 字段契约（以 `src/model.rs` 的 `TODO_FIELDS` 为准，与 PC 端模�
 | `quadrant` | 1–4，或 `urgent_important` / `important_not_urgent` / `urgent_not_important` / `not_urgent_not_important` |
 | `notifyAt` / `startTime` / `endTime` | `YYYY-MM-DD HH:MM:SS` \| null；也接受 `T`、无秒、时区后缀、仅日期 |
 | `notifyBefore` | ≥ 0 的整数（分钟） |
-| `notified` / `completed` | bool |
+| `notified` / `completed` | bool（改了提醒时间 / 提前量时 `notified` 会自动复位，见下） |
 | `sortOrder` | 整数 |
 | `repeatEnabled` / `repeatType` / `repeatInterval` / `repeatWeekdays` / `repeatMonthDay` | bool / `daily`\|`weekly`\|`monthly` / ≥ 1 / 如 `"1,3,5"` / 1–31 |
 | `listId` | 所属清单的 id（整数 ≥ 1，必须是未删除的清单，否则 400 `清单不存在`）；`POST` 不带时为 1（默认清单）。PATCH 原样写回当前值时不校验，不带时清单不变。旧版本设备写的记录没有 `listId`（未知），响应里也不带 |
@@ -246,6 +262,10 @@ todo 字段契约（以 `src/model.rs` 的 `TODO_FIELDS` 为准，与 PC 端模�
 `PATCH` 带了 `listId` 且值变了（含未知 → 已知）时 = `max(now, 旧值 + 1 秒)`；`DELETE /lists/:id` 把待办移进默认清单时同样刷新。
 只改其它字段、原样写回 `listId` 时不动；存量"已知但没有 `listUpdatedAt`"的记录不补时间。同步合并时用它比较归属的新旧（见上文）。
 响应附派生字段 `priority`（自定义颜色时为 null），派生字段不入库。
+
+`PATCH` 时 `notified` 按与 PC 相同的规则自动复位为 `false`（要重新提醒）：`notifyAt` 变了；或者只改了 `notifyBefore`、
+不是重复提醒，且新的触发时刻（`notifyAt` − 提前量）还没到。body 里的 `notified` 只有**与当前值不同**才算显式指定、以它为准；
+与当前值相同视为整包写回时原样带回的，照样复位。
 
 排序字段白名单：`dueDate`/`startTime`/`priority`/`quadrant`/`sortOrder`/`updatedAt`/`createdAt`/`title`，
 其他字段 fallback 到 `sortOrder asc`。

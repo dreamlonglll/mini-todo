@@ -22,7 +22,9 @@ webdav_password = "your-webdav-pass"
 # webdav_ca_file = "/etc/minitodo/webdav-ca.pem"
 
 # 可选：WebDAV sync-data.json.gz 端到端加密口令（客户端 PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305）。
-# 留空或注释掉表示保持传统明文 gzip；开启后，所有同步同一 WebDAV 的 PC 客户端也必须配置相同口令。
+# 留空或注释掉表示保持传统明文 gzip；开启后，所有同步同一 WebDAV 的 PC / 手机也必须配置相同口令。
+# 口令写错、漏配或去掉时服务会拒绝推送并在日志与 /health 报错（不会覆盖远端），改对后重启即可恢复；
+# 换口令 / 关闭加密的步骤见 README「端到端加密」。
 # sync_passphrase = ""
 
 # ============================================================

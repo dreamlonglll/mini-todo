@@ -192,9 +192,9 @@ body 是 JSON（`Content-Type: application/json`）。
 | `completed` | bool | 完成态 |
 | `startTime` | 时间 / null | 开始时间 |
 | `endTime` | 时间 / null | 截止时间。别名 `dueDate`（旧版字段名，只在没给 `endTime` 时生效） |
-| `notifyAt` | 时间 / null | 下一次提醒时间。**重复任务每次触发后只更新这个字段**，`endTime` 不变。改了它而没显式给 `notified` 时，`notified` 自动重置为 `false`（与 PC 一致） |
-| `notifyBefore` | 整数 ≥ 0 | 提前多少分钟提醒 |
-| `notified` | bool | 本次提醒是否已触发 |
+| `notifyAt` | 时间 / null | 下一次提醒时间。**重复任务每次触发后只更新这个字段**，`endTime` 不变。改了它，`notified` 自动重置为 `false`（与 PC 一致） |
+| `notifyBefore` | 整数 ≥ 0 | 提前多少分钟提醒。只改它（非重复任务）且新的触发时刻（`notifyAt` 减提前量）还没到时，`notified` 也自动重置为 `false`；已经过了就不动 |
+| `notified` | bool | 本次提醒是否已触发。改 `notifyAt` / `notifyBefore` 时一起给出**与当前值不同**的 `notified` 才算指定、以它为准；与当前值相同视为原样带回，照样自动重置。要改时间又保持"已提醒"，改完再单独 PATCH `{"notified": true}` |
 | `sortOrder` | 整数 | 列表排序 |
 | `repeatEnabled` | bool | 是否开启重复（开启且没给 `notifyBefore` 时，`notifyBefore` 置 0，与 PC 一致） |
 | `repeatType` | `"daily"` / `"weekly"` / `"monthly"` / null | 重复类型 |
@@ -207,7 +207,8 @@ body 是 JSON（`Content-Type: application/json`）。
 被设置时刷新：新建、改了 `listId`、删除清单把它移进默认清单；清单未知时不返回）、`seq`（cloud 短码）、`subtasks`、
 `subtaskCount`（列表不嵌套时附带）。写入时这些字段会被**忽略**，所以把读到的对象改几个字段
 后整包写回是安全的；对象里原样带回的 `color` / `endTime` / `description` 不会盖掉你对
-`priority` / `dueDate` / `notes` 的修改（规范字段只有真的改了才优先于别名）。
+`priority` / `dueDate` / `notes` 的修改（规范字段只有真的改了才优先于别名），原样带回的 `notified: true` 也不会
+让新的提醒时间不再提醒。
 
 **其它任何字段一律 400**（PC 端是强类型模型，不认识的字段会被静默丢掉）；类型不对同样 400。
 错误体是 JSON：

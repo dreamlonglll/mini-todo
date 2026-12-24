@@ -13,6 +13,7 @@
 //!
 //! 合并之后若发现远端**缺少**本地已有的记录 / 墓碑（例如别的写入方在忽略前置条件的
 //! 服务端上用旧快照整包覆盖了），pull 会标脏，让 push 把并集重新写回去（与 PC 一致）。
+//! 配了 `sync_passphrase` 而远端还是明文时同样标脏，把远端转成密文，不等下一次写入。
 //!
 //! - `fetch_and_merge`：pull 与 push 共用的"条件 GET + 合并"一步
 //! - `pull_once` / `pull_once_with`：一次 pull（含 seq 回填、远端落后检测、错误记录）
@@ -27,7 +28,7 @@ use crate::db::{normalize, Db};
 use crate::sync::doc::{RemoteDoc, TOMBSTONE_RETENTION_DAYS};
 use crate::sync::merge::{self, MergeStats};
 use crate::sync::webdav::{GetOutcome, Validators};
-use crate::sync::{gunzip, SyncCtx, SYNC_DATA_FILE};
+use crate::sync::{e2ee, gunzip, SyncCtx, SYNC_DATA_FILE};
 use crate::time::{days_ago_local_string, now_local_string};
 use crate::util::public_error_message;
 
@@ -73,13 +74,16 @@ pub(crate) fn store_validators(
     Ok(())
 }
 
-/// 写入基准（校验器 + 信封）。
+/// 写入基准（校验器 + 信封 + 远端是否密文）。
 pub(crate) fn store_base(
     conn: &rusqlite::Connection,
     v: &Validators,
     envelope: &Map<String, Value>,
+    encrypted: bool,
 ) -> rusqlite::Result<()> {
     store_validators(conn, v)?;
+    let encrypted = if encrypted { "true" } else { "false" };
+    repo::set_meta(conn, mk::BASE_ENCRYPTED, encrypted)?;
     let raw = serde_json::to_string(envelope).unwrap_or_else(|_| "{}".to_string());
     repo::set_meta(conn, mk::REMOTE_ENVELOPE, &raw)
 }
@@ -94,6 +98,8 @@ pub(crate) struct Fetched {
     /// 合并之后远端仍缺少本地已有的内容（记录、较新的版本或墓碑），需要重新推送。
     /// 远端 404 而本地有数据时同样为真。304 时为假（远端就是已合并 / 已写入的基准）。
     pub remote_behind: bool,
+    /// 配了口令而刚合并的远端还是明文，需要重新推送把它转成密文（与 PC 的 `format_changed` 一致）。
+    pub needs_encryption: bool,
     pub stats: MergeStats,
 }
 
@@ -102,10 +108,14 @@ pub(crate) struct Fetched {
 ///
 /// - 304：远端仍是基准版本；响应若带新的校验器（Apache 的弱 ETag 一秒后变强）就刷新基准
 /// - 404：远端不存在；清空基准校验器（信封保留，重建文档时还能带上 settings）
-/// - 200：解析失败直接报错（绝不上传覆盖读不懂的远端）；合并 + 记录基准在同一事务里提交
+/// - 200：解密 / 解析失败直接报错（绝不上传覆盖读不懂的远端）；合并 + 记录基准在同一事务里提交
+///
+/// 口令与上次得到基准时不同的话，基准先作废（`e2ee::bind_base_to_passphrase`），不会走 304。
 pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result<Fetched> {
     let dav = ctx.dav()?;
     let tz = ctx.cfg.timezone;
+    let passphrase = ctx.cfg.sync_passphrase.as_deref();
+    e2ee::bind_base_to_passphrase(ctx)?;
     let base = ctx
         .db
         .with_conn(|c| load_base(c))
@@ -142,6 +152,8 @@ pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result
                 .db
                 .with_conn(|c| -> rusqlite::Result<bool> {
                     store_validators(c, &Validators::default())?;
+                    // 远端已经没有密文需要保护（例如用户删掉文件重新开始）
+                    repo::delete_meta(c, mk::BASE_ENCRYPTED)?;
                     mark_pull_ok(c, &now)?;
                     repo::has_any_sync_state(c)
                 })
@@ -153,13 +165,7 @@ pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result
             })
         }
         GetOutcome::Fetched { body, validators } => {
-            let raw = if mini_todo_protocol::crypto::is_encrypted(&body) {
-                let pass = ctx.cfg.sync_passphrase.as_deref().unwrap_or("");
-                mini_todo_protocol::crypto::decrypt(&body, pass)
-                    .map_err(|e| anyhow::anyhow!("{}", e))?
-            } else {
-                body
-            };
+            let (raw, encrypted) = e2ee::open_remote_body(body, passphrase)?;
             let json = gunzip(&raw)?;
             let doc = RemoteDoc::parse(&json)?;
             let cutoff = days_ago_local_string(tz, TOMBSTONE_RETENTION_DAYS);
@@ -172,7 +178,7 @@ pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result
                     let tx = c.transaction()?;
                     let stats = merge::apply_remote_doc(&tx, &doc, tz, &cutoff)?;
                     let behind = merge::remote_lacks_local_state(&tx, &doc, tz, &recheck_cutoff)?;
-                    store_base(&tx, &validators, &doc.envelope())?;
+                    store_base(&tx, &validators, &doc.envelope(), encrypted)?;
                     // settings 整 JSON 存一行，只作调试快照（上传时用的是信封里的 settings）
                     repo::set_setting(&tx, "all", &settings_snapshot)?;
                     mark_pull_ok(&tx, &now)?;
@@ -201,6 +207,7 @@ pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result
                 remote_exists: true,
                 changed: true,
                 remote_behind,
+                needs_encryption: passphrase.is_some() && !encrypted,
                 stats,
             })
         }
@@ -217,7 +224,7 @@ fn mark_pull_ok(conn: &rusqlite::Connection, now: &str) -> rusqlite::Result<()> 
 pub struct PullReport {
     pub remote_exists: bool,
     pub changed: bool,
-    /// 远端缺少本地内容，已标脏安排重新推送。
+    /// 远端缺少本地内容（或该加密而还是明文），已标脏安排重新推送。
     pub repush_scheduled: bool,
     pub stats: MergeStats,
 }
@@ -257,7 +264,7 @@ pub fn pull_once_with(ctx: &SyncCtx, force_full: bool) -> anyhow::Result<PullRep
             Err(e) => warn!(target: "minitodo_cloud::pull", "归一化存量记录失败，下次 pull 重试: {}", e),
         }
         let mut repush_scheduled = false;
-        if f.remote_behind {
+        if f.remote_behind || f.needs_encryption {
             // 只在 pull 里标脏：push 自己合并时远端落后是常态（本地正有待推送的写入），
             // 而它马上就会把并集写回去
             let newly = ctx
@@ -273,7 +280,12 @@ pub fn pull_once_with(ctx: &SyncCtx, force_full: bool) -> anyhow::Result<PullRep
             if newly {
                 info!(
                     target: "minitodo_cloud::pull",
-                    "remote sync-data is missing local records / tombstones; scheduling a re-push"
+                    "remote sync-data {}; scheduling a re-push",
+                    if f.remote_behind {
+                        "is missing local records / tombstones"
+                    } else {
+                        "is not encrypted yet"
+                    }
                 );
             }
             ctx.request_push();

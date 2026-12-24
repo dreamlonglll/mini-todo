@@ -15,11 +15,11 @@
 //! 读取响应由 `todo_view` 附加派生字段 `priority`（由 color 映射，自定义颜色为 null）
 //! 与 `seq`；派生字段永不入库。
 
-use chrono::NaiveTime;
+use chrono::{NaiveTime, TimeDelta};
 use chrono_tz::Tz;
 use serde_json::{json, Map, Value};
 
-use crate::time::{normalize_datetime, CANONICAL_FORMAT};
+use crate::time::{normalize_datetime, parse_datetime, CANONICAL_FORMAT};
 
 /// 高 / 中 / 低优先级在 PC 端对应的颜色（PC 编辑窗口的预设色，`pc-gpui/crates/app/src/windows/editor/mod.rs`
 /// 的 `PRESET_COLORS`）。
@@ -840,21 +840,56 @@ pub fn new_subtask_record(
     obj
 }
 
-/// 把已校验的补丁应用到现有 todo 上，并按 PC 的规则联动：
-/// - `notifyAt` 改了而客户端没显式给 `notified` → `notified = false`（新时间要重新提醒，
-///   与 PC `update_todo` 一致）
+/// 把已校验的补丁应用到现有 todo 上，并按 PC 的规则联动（`now` 是 `tz` 下的本地墙钟）：
+/// - `notifyAt` 改了 → `notified = false`（新时间要重新提醒，与 PC `todo::update` 一致）
+/// - 只改了 `notifyBefore`、不是重复提醒，且新的触发时刻还没到 → `notified = false`
+///   （已经过了就不动，免得改完立刻补弹一次；与 PC 同一条规则）
+/// - 以上两条在客户端把 `notified` 改成**与原值不同**的值时不生效，以客户端为准。与原值相同
+///   只是"读出来改几个字段后整包写回"原样带回来的，不算指定，否则提醒会被静默吞掉
 /// - 开启重复（`repeatEnabled: true`）而没显式给 `notifyBefore` → `notifyBefore = 0`
 ///   （重复提醒按 notifyAt 准点触发，与 PC 一致）
-pub fn apply_todo_patch(obj: &mut Map<String, Value>, patch: &Map<String, Value>) {
+pub fn apply_todo_patch(
+    obj: &mut Map<String, Value>,
+    patch: &Map<String, Value>,
+    now: &str,
+    tz: Tz,
+) {
     let notify_changed = patch
         .get("notifyAt")
         .is_some_and(|new| obj.get("notifyAt").unwrap_or(&Value::Null) != new);
+    let notify_before_changed =
+        patch.contains_key("notifyBefore") && notify_before(patch) != notify_before(obj);
+    let notified = |o: &Map<String, Value>| o.get("notified") == Some(&json!(true));
+    let notified_by_client = patch.contains_key("notified") && notified(patch) != notified(obj);
     crate::util::merge_json_shallow(obj, patch);
-    if notify_changed && !patch.contains_key("notified") {
+    let rearm = notify_changed || (notify_before_changed && reminder_is_ahead(obj, now, tz));
+    if rearm && !notified_by_client {
         obj.insert("notified".into(), json!(false));
     }
     if patch.get("repeatEnabled") == Some(&json!(true)) && !patch.contains_key("notifyBefore") {
         obj.insert("notifyBefore".into(), json!(0));
+    }
+}
+
+/// 提前量（分钟）；缺失 / null 按 0。
+fn notify_before(obj: &Map<String, Value>) -> i64 {
+    obj.get("notifyBefore").and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// 非重复提醒的触发时刻（`notifyAt` 减提前量）是否严格晚于 `now`。没有合法的 `notifyAt`
+/// 或开启了重复都返回 `false`。
+fn reminder_is_ahead(obj: &Map<String, Value>, now: &str, tz: Tz) -> bool {
+    if obj.get("repeatEnabled") == Some(&json!(true)) {
+        return false;
+    }
+    let fire_at = obj
+        .get("notifyAt")
+        .and_then(Value::as_str)
+        .and_then(|s| parse_datetime(s, tz, TimeField::NotifyAt.default_time()))
+        .and_then(|at| at.checked_sub_signed(TimeDelta::try_minutes(notify_before(obj))?));
+    match (fire_at, parse_datetime(now, tz, NaiveTime::MIN)) {
+        (Some(fire_at), Some(now)) => fire_at > now,
+        _ => false,
     }
 }
 
@@ -1685,22 +1720,92 @@ mod tests {
         assert_eq!(s.len(), 8);
     }
 
+    /// 现在 = 2026-05-20 08:00:00 时应用补丁。
+    fn patched(base: Value, patch: Value) -> Map<String, Value> {
+        let mut t = obj(base);
+        apply_todo_patch(&mut t, &obj(patch), "2026-05-20 08:00:00", tz());
+        t
+    }
+
     #[test]
-    fn patch_resets_notified_only_when_notify_time_changes() {
-        let mut t =
-            obj(json!({"notifyAt": "2026-05-20 09:00:00", "notified": true, "notifyBefore": 15}));
-        apply_todo_patch(&mut t, &obj(json!({"notifyAt": "2026-05-20 09:00:00"})));
+    fn patch_resets_notified_when_notify_time_changes() {
+        let base = json!({"notifyAt": "2026-05-20 09:00:00", "notified": true, "notifyBefore": 15});
+        let t = patched(base.clone(), json!({"notifyAt": "2026-05-20 09:00:00"}));
         assert_eq!(t["notified"], true, "同一时间原样写回不重置");
-        apply_todo_patch(&mut t, &obj(json!({"notifyAt": "2026-05-21 09:00:00"})));
+        let t = patched(base.clone(), json!({"notifyAt": "2026-05-21 09:00:00"}));
         assert_eq!(t["notified"], false);
-        t.insert("notified".into(), json!(true));
-        apply_todo_patch(
-            &mut t,
-            &obj(json!({"notifyAt": "2026-05-22 09:00:00", "notified": true})),
+        let t = patched(base.clone(), json!({"notifyAt": null}));
+        assert_eq!(t["notified"], false);
+        let t = patched(
+            base.clone(),
+            json!({"notifyAt": "2026-05-22 09:00:00", "notified": true}),
         );
-        assert_eq!(t["notified"], true, "显式给出的 notified 优先");
-        apply_todo_patch(&mut t, &obj(json!({"repeatEnabled": true})));
+        assert_eq!(t["notified"], false, "与原值相同的 notified 是原样带回的");
+        let mut unnotified = base.clone();
+        unnotified["notified"] = json!(false);
+        let t = patched(
+            unnotified,
+            json!({"notifyAt": "2026-05-22 09:00:00", "notified": true}),
+        );
+        assert_eq!(t["notified"], true, "显式改了的 notified 优先");
+        let t = patched(base, json!({"repeatEnabled": true}));
         assert_eq!(t["notifyBefore"], 0, "开启重复 → 准点提醒");
+        assert_eq!(t["notified"], true);
+    }
+
+    #[test]
+    fn patch_resets_notified_when_notify_before_moves_the_reminder_ahead_of_now() {
+        // 09:00 的提醒提前 120 分钟，07:00 已经提醒过；现在 08:00
+        let base =
+            json!({"notifyAt": "2026-05-20 09:00:00", "notified": true, "notifyBefore": 120});
+        let notified =
+            |base: &Value, patch: Value| patched(base.clone(), patch)["notified"].clone();
+
+        assert_eq!(notified(&base, json!({"notifyBefore": 59})), false);
+        assert_eq!(
+            notified(&base, json!({"notifyBefore": 60})),
+            true,
+            "触发时刻正好是现在：不算晚于现在"
+        );
+        assert_eq!(notified(&base, json!({"notifyBefore": 180})), true);
+        assert_eq!(
+            notified(&base, json!({"notifyBefore": 120, "title": "x"})),
+            true,
+            "提前量没变"
+        );
+        assert_eq!(
+            notified(&base, json!({"notifyBefore": 5, "notified": true})),
+            false,
+            "整包写回带回的原值不算显式指定"
+        );
+        assert_eq!(
+            notified(&base, json!({"notifyBefore": 5, "repeatEnabled": true})),
+            true,
+            "重复提醒由 PC 自己推进，不在这里复位"
+        );
+
+        let mut unnotified = base.clone();
+        unnotified["notified"] = json!(false);
+        assert_eq!(
+            notified(&unnotified, json!({"notifyBefore": 5, "notified": true})),
+            true,
+            "显式改了的 notified 优先"
+        );
+
+        // 缺失 / null 的提前量按 0：改成 0 不算改动，改成 5 才算
+        for missing in [
+            json!({"notifyAt": "2026-05-20 09:00:00", "notified": true}),
+            json!({"notifyAt": "2026-05-20 09:00:00", "notified": true, "notifyBefore": null}),
+        ] {
+            assert_eq!(notified(&missing, json!({"notifyBefore": 0})), true);
+            assert_eq!(notified(&missing, json!({"notifyBefore": 5})), false);
+        }
+
+        // 没有合法的提醒时间
+        for bad in [json!(null), json!("someday")] {
+            let t = json!({"notifyAt": bad, "notified": true, "notifyBefore": 120});
+            assert_eq!(notified(&t, json!({"notifyBefore": 5})), true);
+        }
     }
 
     // ------------------------------------------------------------------ 存量归一化
