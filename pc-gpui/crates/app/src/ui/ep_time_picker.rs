@@ -3,12 +3,13 @@
 //! 外观：`el-input`（前缀 Clock 图标、可清空、可直接输入 `HH:mm`）。面板宽 180（+边框）：时 / 分两列滚轮
 //! （各占 50%、可视高 192、每项 32px、12px 字；选中项居中加粗 `#303133`，中间一条上下 1px `#E4E7ED` 的选中带，
 //! 左右各缩 12%），底部 36px 按钮行：`Cancel`（12px `#303133`）、`OK`（`#409EFF`、800）。
-//! 滚轮在列上逐项调整、点某项直接选中；面板打开期间输入框跟着显示，OK / 点外面提交，Cancel 还原。
+//! 滚轮在列上逐项调整、点某项直接选中；面板打开期间输入框与面板互相跟着变（键入合法时间时面板跳过去），OK / 点外面 / 失焦
+//! 提交，Cancel / Esc 还原。
 
 use chrono::{Local, NaiveTime, Timelike};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollDelta,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Window, div, prelude::FluentBuilder as _, px, relative,
@@ -47,6 +48,15 @@ pub fn format_time((h, m): (u32, u32)) -> String {
     format!("{h:02}:{m:02}")
 }
 
+/// 离开输入框时要提交的值：合法时间 → 键入的；清空 → 清掉（面板开没开都一样，与点清空图标相同）；没打完 / 不合法 →
+/// `fallback`（面板开着时是面板上选的，关着时是原值）
+fn value_on_leave(text: &str, fallback: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    parse_time(text).or(fallback)
+}
+
 pub struct EpTimePicker {
     id: SharedString,
     input: Entity<InputState>,
@@ -79,18 +89,20 @@ impl EpTimePicker {
                             }
                         }
                         InputEvent::PressEnter { .. } => {
-                            this.commit_text(window, cx);
-                            this.open = false;
-                            cx.notify();
+                            let value = value_on_leave(&this.text(cx), this.value);
+                            this.commit(value, window, cx);
                         }
-                        InputEvent::Blur => {
-                            if this.open {
-                                this.confirm(window, cx);
-                            } else {
-                                this.commit_text(window, cx);
+                        InputEvent::Blur => this.commit_typed(window, cx),
+                        InputEvent::Change => {
+                            // 键入了合法时间：面板跟着变（只改选择，不动正在编辑的文字）；没打完时面板停在原处。
+                            // 程序赋值（`set_value`）不发 Change，不会绕回来
+                            if let Some(draft) = parse_time(&this.text(cx))
+                                && draft != this.draft
+                            {
+                                this.draft = draft;
+                                cx.notify();
                             }
                         }
-                        InputEvent::Change => {}
                     }
                 }),
             ];
@@ -143,7 +155,10 @@ impl EpTimePicker {
             return;
         }
         let now = Local::now();
-        self.draft = self.value.unwrap_or((now.hour(), now.minute()));
+        // 面板关着时键入、还没提交的时间也算（回车收起面板后接着改，再点回来）
+        self.draft = parse_time(&self.text(cx))
+            .or(self.value)
+            .unwrap_or((now.hour(), now.minute()));
         self.open = true;
         self.sync_text(Some(self.draft), window, cx);
         cx.notify();
@@ -160,31 +175,30 @@ impl EpTimePicker {
             .update(cx, |state, cx| state.set_value(text, window, cx));
     }
 
-    fn commit_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            if self.value.is_some() {
-                self.value = None;
-                cx.emit(EpTimePickerEvent::Change(None));
-            }
-            return;
-        }
-        match parse_time(&text) {
-            Some(t) if Some(t) != self.value => {
-                self.value = Some(t);
-                self.sync_text(self.value, window, cx);
-                cx.emit(EpTimePickerEvent::Change(self.value()));
-            }
-            Some(_) => {}
-            None => self.sync_text(self.value, window, cx),
-        }
+    fn text(&self, cx: &App) -> SharedString {
+        self.input.read(cx).value()
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 按离开输入框提交键入的时间（失焦、点面板外）。保存表单前也要调一次：按 Ctrl+Enter 时输入框没有失焦；点按钮时失焦要等
+    /// 按下之后的下一帧，按下与松开挨得很近（触摸板轻点）就先到了点击
+    pub fn commit_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fallback = if self.open {
+            Some(self.draft)
+        } else {
+            self.value
+        };
+        let value = value_on_leave(&self.text(cx), fallback);
+        self.commit(value, window, cx);
+    }
+
+    /// 收起面板、提交 `value`，输入框写成规范形式
+    fn commit(&mut self, value: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
-        let changed = self.value != Some(self.draft);
-        self.value = Some(self.draft);
-        self.sync_text(self.value, window, cx);
+        let changed = self.value != value;
+        self.value = value;
+        if self.text(cx) != value.map(format_time).unwrap_or_default() {
+            self.sync_text(value, window, cx);
+        }
         if changed {
             cx.emit(EpTimePickerEvent::Change(self.value()));
         }
@@ -314,7 +328,8 @@ impl EpTimePicker {
                     .when(confirm, |this| this.font_weight(FontWeight::EXTRA_BOLD))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if confirm {
-                            this.confirm(window, cx);
+                            // 确认面板上选的（键入的合法时间已经在面板上）
+                            this.commit(Some(this.draft), window, cx);
                         } else {
                             this.cancel(window, cx);
                         }
@@ -398,7 +413,7 @@ impl Render for EpTimePicker {
                 },
                 self.render_panel(cx),
                 move |window, cx| {
-                    let _ = entity.update(cx, |this, cx| this.confirm(window, cx));
+                    let _ = entity.update(cx, |this, cx| this.commit_typed(window, cx));
                 },
             )
         } else {
@@ -435,5 +450,23 @@ mod tests {
         assert_eq!(parse_time("24:00"), None);
         assert_eq!(parse_time(""), None);
         assert_eq!(format_time((7, 3)), "07:03");
+    }
+
+    #[test]
+    fn leaving_commits_the_typed_time() {
+        let draft = Some((9, 0));
+        // 键入了合法时间：不按回车就离开也算数
+        assert_eq!(value_on_leave("14:30", draft), Some((14, 30)));
+        assert_eq!(value_on_leave(" 14:30:20 ", draft), Some((14, 30)));
+        assert_eq!(value_on_leave("14:30", None), Some((14, 30)));
+        // 没打完 / 不合法：退回面板上选的（面板关着时是原值）
+        for text in ["14:3", "14:", "1430", "25:00", "14：30", "abc"] {
+            assert_eq!(value_on_leave(text, draft), draft, "{text:?}");
+            assert_eq!(value_on_leave(text, None), None, "{text:?}");
+        }
+        // 清空后离开：清掉，不退回面板上选的
+        assert_eq!(value_on_leave("", draft), None);
+        assert_eq!(value_on_leave("  ", draft), None);
+        assert_eq!(value_on_leave("", None), None);
     }
 }

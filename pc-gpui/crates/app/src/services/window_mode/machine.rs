@@ -97,6 +97,24 @@ pub struct TickPlan {
     pub auto_hide: Option<AutoHideMove>,
 }
 
+/// 窗口边界变化（系统 / 程序挪窗、最小化、还原）后要做的事（[`ModeState::bounds_changed`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundsChange {
+    /// 最小化着：没有可保存的几何
+    Ignore,
+    /// 刚还原，还欠一次摆窗（[`ModeState::take_placement`]）；摆好之前的位置不保存
+    Place,
+    /// 防抖保存
+    Save,
+}
+
+/// 最小化期间没法摆的位置（[`ModeState::place_when_restored`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPlacement {
+    /// 要摆到的客户区；`None`：这个屏幕组合没有记录，还原后只在落到屏外时夹回工作区
+    rect: Option<PhysRect>,
+}
+
 /// 托盘 / 单实例 / Dock 唤起一个窗口时要做的事
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wake {
@@ -127,6 +145,8 @@ pub struct ModeState {
     pub desired_topmost: bool,
     /// 偏好被关掉后欠一次窗口收尾（拉回藏起的窗口、撤置顶），下个 tick 处理
     pending_release: bool,
+    /// 窗口最小化时定下的位置，还原后再摆
+    pending_placement: Option<PendingPlacement>,
 }
 
 impl ModeState {
@@ -140,6 +160,7 @@ impl ModeState {
             top_on_wake: AtomicBool::new(top_on_wake),
             desired_topmost: false,
             pending_release: false,
+            pending_placement: None,
         }
     }
 
@@ -346,6 +367,42 @@ impl ModeState {
         self.auto_hide.clear_runtime();
         self.desired_topmost = false;
     }
+
+    /// 窗口正最小化，现在摆不了（Windows 上只挪得动图标，与还原后的位置无关）：记下来，等还原后再摆，替换上一次记下的。
+    /// `rect`：要摆到的客户区；`None` = 没有记录，还原后只在落到屏外时夹回工作区
+    pub fn place_when_restored(&mut self, rect: Option<PhysRect>) {
+        self.pending_placement = Some(PendingPlacement { rect });
+    }
+
+    /// 位置已经另外定下（没最小化时切屏 / 重置位置直接摆好，用户拖动后保存）：不再补摆
+    pub fn forget_placement(&mut self) {
+        self.pending_placement = None;
+    }
+
+    /// 窗口边界变了：最小化着不理会，刚还原且有记下的位置就先摆窗，其余防抖保存
+    pub fn bounds_changed(&self, minimized: bool) -> BoundsChange {
+        if minimized {
+            BoundsChange::Ignore
+        } else if self.pending_placement.is_some() {
+            BoundsChange::Place
+        } else {
+            BoundsChange::Save
+        }
+    }
+
+    /// 还原后要补摆到的客户区（取走记下的位置；规则同直接切屏的 [`screen_switch_rect`]）。又被最小化了：不取，等下一次还原
+    pub fn take_placement(
+        &mut self,
+        minimized: bool,
+        current: Option<PhysRect>,
+        works: &[PhysRect],
+    ) -> Option<PhysRect> {
+        if minimized {
+            return None;
+        }
+        let pending = self.pending_placement.take()?;
+        screen_switch_rect(pending.rect, current, works)
+    }
 }
 
 /// 「重置位置」时相邻两个窗口错开的距离（逻辑像素）
@@ -391,6 +448,11 @@ pub fn reset_plan(
         .enumerate()
         .map(|(index, key)| (*key, reset_rect(monitor, scale, index, reset_size(*key))))
         .collect()
+}
+
+/// 读到的客户区能不能当作窗口的几何存下来：最小化时（Windows）读到的是图标的位置与 0×0，存进库就丢了原来的位置与尺寸
+pub fn can_save_geometry(minimized: bool, rect: PhysRect) -> bool {
+    !minimized && rect.width > 0 && rect.height > 0
 }
 
 /// 屏幕组合变化后，单个窗口应采用的新几何（客户区物理像素）；无需移动时返回 `None`。
@@ -519,6 +581,88 @@ mod tests {
             screen_switch_rect(None, Some(PhysRect::new(100, 100, 380, 600)), &office_works),
             None
         );
+    }
+
+    #[test]
+    fn geometry_of_a_minimized_window_is_never_saved() {
+        let rect = PhysRect::new(300, 200, 380, 600);
+        assert!(can_save_geometry(false, rect));
+        // 贴着负坐标的显示器照常保存
+        assert!(can_save_geometry(
+            false,
+            PhysRect::new(-1720, -40, 380, 600)
+        ));
+        // 最小化：Windows 上读到的是图标位置与 0×0
+        assert!(!can_save_geometry(
+            true,
+            PhysRect::new(-32000, -32000, 0, 0)
+        ));
+        assert!(!can_save_geometry(true, rect));
+        // 刚开始 / 刚结束最小化时查询可能对不上：只看尺寸也要拦住
+        for (width, height) in [(0, 0), (380, 0), (0, 600), (-1, 600)] {
+            assert!(!can_save_geometry(
+                false,
+                PhysRect::new(300, 200, width, height)
+            ));
+        }
+    }
+
+    /// 切屏 / 重置时最小化着的窗口：还原后先摆到新组合的位置再保存，不把旧位置存进新组合
+    #[test]
+    fn placement_of_a_minimized_window_waits_until_it_is_restored() {
+        let works = [PhysRect::new(0, 0, 1920, 1040)];
+        let saved = PhysRect::new(1200, 80, 380, 600);
+        let old = Some(PhysRect::new(300, 200, 380, 600));
+        let mut state = ModeState::new(false, true);
+        assert_eq!(state.bounds_changed(false), BoundsChange::Save);
+        assert_eq!(state.bounds_changed(true), BoundsChange::Ignore);
+
+        state.place_when_restored(Some(saved));
+        // 最小化期间（系统挪图标、又一次最小化）不摆也不存，记下的位置还在
+        assert_eq!(state.bounds_changed(true), BoundsChange::Ignore);
+        assert_eq!(state.take_placement(true, old, &works), None);
+        assert_eq!(state.bounds_changed(false), BoundsChange::Place);
+        assert_eq!(state.take_placement(false, old, &works), Some(saved));
+        // 摆好之后的边界变化照常保存（存的是新位置）
+        assert_eq!(state.bounds_changed(false), BoundsChange::Save);
+        assert_eq!(state.take_placement(false, old, &works), None);
+    }
+
+    #[test]
+    fn a_restored_window_without_a_record_is_only_pulled_back_on_screen() {
+        let works = [PhysRect::new(0, 0, 1920, 1040)];
+        // 还原后在屏内：不动
+        let mut state = ModeState::new(false, true);
+        state.place_when_restored(None);
+        assert_eq!(state.bounds_changed(false), BoundsChange::Place);
+        assert_eq!(
+            state.take_placement(false, Some(PhysRect::new(300, 200, 380, 600)), &works),
+            None
+        );
+        assert_eq!(state.bounds_changed(false), BoundsChange::Save);
+        // 还停在拔掉的那块屏上：夹回工作区
+        state.place_when_restored(None);
+        assert_eq!(
+            state.take_placement(false, Some(PhysRect::new(2600, 200, 380, 600)), &works),
+            Some(PhysRect::new(1540, 200, 380, 600))
+        );
+    }
+
+    #[test]
+    fn a_later_switch_or_a_saved_position_replaces_the_pending_placement() {
+        let works = [PhysRect::new(0, 0, 1920, 1040)];
+        let first = PhysRect::new(1200, 80, 380, 600);
+        let second = PhysRect::new(40, 40, 400, 640);
+        let mut state = ModeState::new(false, true);
+        // 最小化着又切了一次屏：以最后一次为准
+        state.place_when_restored(Some(first));
+        state.place_when_restored(Some(second));
+        assert_eq!(state.take_placement(false, None, &works), Some(second));
+        // 位置已经另外定下：不再补摆
+        state.place_when_restored(Some(first));
+        state.forget_placement();
+        assert_eq!(state.bounds_changed(false), BoundsChange::Save);
+        assert_eq!(state.take_placement(false, None, &works), None);
     }
 
     #[test]

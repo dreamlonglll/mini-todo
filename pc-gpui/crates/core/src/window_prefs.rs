@@ -288,13 +288,13 @@ pub fn set_calendar_filter(
 }
 
 /// 保存一个窗口在某个屏幕组合下的布局（upsert；窗口没有属性记录时按默认值补建）。
-/// 清单不存在时什么都不写，返回 `false`
+/// 清单不存在、或宽高不为正（最小化的窗口读到的客户区是 0×0）时什么都不写、保留已有记录，返回 `false`
 pub fn save_layout(db: &Database, layout: &WindowLayout) -> Result<bool, String> {
     db.with_transaction(|tx| save_layout_row(tx, layout))
         .map_err(|e: rusqlite::Error| e.to_string())
 }
 
-/// 一个事务里保存多个布局（托盘「重置位置」等）：清单已不存在的跳过，返回实际保存的条数
+/// 一个事务里保存多个布局（托盘「重置位置」等）：清单已不存在、宽高不为正的跳过，返回实际保存的条数
 pub fn save_layouts(db: &Database, layouts: &[WindowLayout]) -> Result<usize, String> {
     db.with_transaction(|tx| -> rusqlite::Result<usize> {
         let mut saved = 0;
@@ -424,6 +424,15 @@ fn ensure_row(conn: &Connection, key: WindowKey) -> rusqlite::Result<()> {
 }
 
 fn save_layout_row(conn: &Connection, layout: &WindowLayout) -> rusqlite::Result<bool> {
+    if layout.width <= 0 || layout.height <= 0 {
+        log::warn!(
+            "[window-prefs] 忽略没有有效尺寸的窗口布局写入: {}（{}×{}）",
+            layout.key,
+            layout.width,
+            layout.height
+        );
+        return Ok(false);
+    }
     if !window_exists(conn, layout.key)? {
         log::warn!(
             "[window-prefs] 忽略不存在的清单的窗口布局写入: {}",
@@ -711,6 +720,50 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(layouts_for_screen(&db, "1_1920x1080@100").unwrap().len(), 1);
+    }
+
+    /// 最小化的窗口读到的客户区是 0×0：不能盖掉原来的记录，也不留没有尺寸的新记录
+    #[test]
+    fn layouts_without_a_size_never_replace_a_record() {
+        let db = db();
+        let key = WindowKey::List(1);
+        let good = layout(key, "1_1920x1080@100", 10, true);
+        assert!(save_layout(&db, &good).unwrap());
+        for (width, height) in [(0, 0), (380, 0), (0, 600), (-1, 600)] {
+            let minimized = WindowLayout {
+                x: -32000,
+                y: -32000,
+                width,
+                height,
+                is_fixed: false,
+                ..good.clone()
+            };
+            assert!(!save_layout(&db, &minimized).unwrap(), "{width}×{height}");
+            assert_eq!(
+                get_layout(&db, key, "1_1920x1080@100").unwrap(),
+                Some(good.clone()),
+                "{width}×{height}"
+            );
+            // 没有记录的组合同样不写
+            let other = WindowLayout {
+                screen_config_id: "1_2560x1440@125".to_string(),
+                ..minimized
+            };
+            assert!(!save_layout(&db, &other).unwrap());
+            assert_eq!(get_layout(&db, key, "1_2560x1440@125").unwrap(), None);
+            assert_eq!(
+                save_layouts(
+                    &db,
+                    &[
+                        other,
+                        layout(WindowKey::Calendar, "1_1920x1080@100", 400, false)
+                    ]
+                )
+                .unwrap(),
+                1,
+                "批量保存只跳过没有尺寸的那条"
+            );
+        }
     }
 
     #[test]

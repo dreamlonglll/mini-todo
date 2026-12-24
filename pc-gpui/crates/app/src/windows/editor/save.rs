@@ -160,6 +160,13 @@ impl EditorWindow {
         if self.title.read(cx).value().trim().is_empty() {
             return;
         }
+        // 日期 / 时间框里刚键入、还没失焦的内容也要存进去（面板随之收起）
+        for picker in [&self.notify_date, &self.start_date, &self.end_date] {
+            picker.update(cx, |p, cx| p.commit_typed(window, cx));
+        }
+        for picker in [&self.notify_time, &self.start_time, &self.end_time] {
+            picker.update(cx, |p, cx| p.commit_typed(window, cx));
+        }
         if self.is_custom_notify_before {
             self.notify_before = self.custom_before(cx);
         }

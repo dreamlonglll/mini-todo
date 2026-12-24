@@ -53,10 +53,13 @@ pub(crate) fn format_last_sync(value: &str) -> String {
     }
 }
 
-/// 地址是否为明文 http://（`/^http:\/\//i`，去首尾空白）
+/// 地址是否为明文 http://（`/^http:\/\//i`，去首尾空白）。用 `get` 取前缀：地址框里可能是中文 / 全角字符，按字节下标切会
+/// 落在字符中间而 panic
 pub(crate) fn is_plain_http(url: &str) -> bool {
-    let url = url.trim();
-    url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://")
+    const PREFIX: &str = "http://";
+    url.trim()
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
@@ -1024,6 +1027,25 @@ mod tests {
         assert!(!is_plain_http("https://dav.example.com"));
         assert!(!is_plain_http("http:/x"));
         assert!(!is_plain_http(""));
+    }
+
+    /// 地址框每次重绘都会判断：输入到一半的中文 / 全角字符不能让切片落在字符中间
+    #[test]
+    fn plain_http_detection_accepts_any_typed_text() {
+        for typed in [
+            "坚果云",
+            "https：//dav.jianguoyun.com",
+            "http：//dav.jianguoyun.com",
+            "ｈｔｔｐ",
+            "ｈｔｔｐ：／／ｄａｖ",
+            "http:／／dav.com",
+            "http:/云",
+            "",
+        ] {
+            assert!(!is_plain_http(typed), "{typed:?}");
+        }
+        assert!(is_plain_http("HTTP://x"));
+        assert!(is_plain_http("http://坚果云"));
     }
 
     #[test]

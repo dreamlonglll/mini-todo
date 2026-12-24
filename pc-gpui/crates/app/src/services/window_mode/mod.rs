@@ -44,7 +44,7 @@ use mini_todo_core::settings::{self, RuntimePrefs};
 use mini_todo_core::window_logic::{self, MonitorBounds, WindowPersistState};
 
 pub use self::machine::TargetMode;
-use self::machine::{AutoHideMove, ModeState, Op, Ops, TickFacts, TickPlan};
+use self::machine::{AutoHideMove, BoundsChange, ModeState, Op, Ops, TickFacts, TickPlan};
 use crate::db::{Db, spawn_db};
 use crate::platform::{self, Hwnd, MonitorInfo, PhysRect};
 use crate::services::snap;
@@ -200,6 +200,12 @@ pub fn registered(cx: &App) -> Vec<BlockKey> {
 
 fn handle_of(cx: &App, key: BlockKey) -> Option<AnyWindowHandle> {
     block(cx, key)?.handle
+}
+
+/// 窗口最小化着、几何既读不到也摆不了：Windows 上这时客户区是 0×0、位置是图标的位置，摆窗也只挪图标。
+/// macOS 不算：最小化到程序坞的窗口按文档 frame 不变，照常读写（没有在 Mac 上验证过，保持原来的处理）；Linux 没有原生句柄
+fn is_iconic(hwnd: Option<Hwnd>) -> bool {
+    cfg!(windows) && hwnd.is_some_and(Hwnd::is_minimized)
 }
 
 /// 只通知这个窗口的根视图重绘（锁定状态不在 `AppState` 里，窗口观察不到它的变化）
@@ -613,10 +619,14 @@ pub fn bring_to_front(cx: &mut App, key: BlockKey) {
     }
 }
 
-/// 窗口 `key` 现在的客户区（物理像素；没登记 / 取不到时 `None`）。Windows / macOS 读原生窗口（只读，不发窗口消息，随时可调）；
-/// Linux 没有原生句柄，读 GPUI 窗口（窗口正被借用时取不到）
+/// 窗口 `key` 现在的客户区（物理像素；没登记 / 最小化着 / 取不到时 `None`）。Windows / macOS 读原生窗口（只读，不发窗口消息，
+/// 随时可调）；Linux 没有原生句柄，读 GPUI 窗口（窗口正被借用时取不到）
 pub fn client_rect(cx: &mut App, key: BlockKey) -> Option<PhysRect> {
     let (handle, hwnd) = block(cx, key).map(|b| (b.handle, b.hwnd))?;
+    if is_iconic(hwnd) {
+        // 读到的是图标的位置：日历第一次显示时会贴着它开到屏外，还存进库
+        return None;
+    }
     if let Some(rect) = hwnd.and_then(Hwnd::client_rect) {
         return Some(rect);
     }
@@ -763,6 +773,12 @@ pub fn reset_all(cx: &mut App) {
                     let show = crate::services::block_windows::should_wake(cx, key);
                     let block = block_mut(cx, key)?;
                     block.state.reset_runtime();
+                    if !show && is_iconic(block.hwnd) {
+                        // 最小化后被隐藏的日历窗口：下面摆的只是图标，下次显示（还原）时再摆
+                        block.state.place_when_restored(Some(rect));
+                    } else {
+                        block.state.forget_placement();
+                    }
                     Some(ResetJob {
                         key,
                         handle: block.handle?,
@@ -919,6 +935,20 @@ fn schedule_screen_switch(cx: &mut App, candidate: String) {
     .detach();
 }
 
+/// 各显示器的工作区（取不到时用整块显示器；物理像素）
+fn work_areas(cx: &App) -> Vec<PhysRect> {
+    platform::monitors(cx)
+        .into_iter()
+        .map(|m| {
+            if m.work.width > 0 && m.work.height > 0 {
+                m.work
+            } else {
+                m.rect
+            }
+        })
+        .collect()
+}
+
 /// 切屏时单个窗口要执行的摆窗与模式操作
 struct SwitchJob {
     handle: AnyWindowHandle,
@@ -930,7 +960,8 @@ struct SwitchJob {
 /// 切换到稳定后的新屏幕组合：
 /// 1. 屏蔽自动防抖保存并更新 `AppState.current_screen_config_id`；
 /// 2. 后台尝试认领旧无序多屏配置、登记新组合（让设置页立即可见 / 可重命名）、读取该组合的 `window_layouts`；
-/// 3. 对每个已登记窗口恢复保存的位置与锁定状态（没有记录的仅在落到屏外时夹回工作区，不落库、不显示隐藏窗口）。
+/// 3. 对每个已登记窗口恢复保存的位置与锁定状态（没有记录的仅在落到屏外时夹回工作区，不落库、不显示隐藏窗口）；
+///    正最小化的窗口（Windows）现在摆不了，等它还原时再摆（[`place_restored`]）。
 fn apply_screen_switch(cx: &mut App, resolution: platform::ScreenResolution) {
     let new_id = resolution.current_id.clone();
     let previous = AppState::global(cx)
@@ -953,16 +984,7 @@ fn apply_screen_switch(cx: &mut App, resolution: platform::ScreenResolution) {
         cx.notify();
     });
 
-    let works: Vec<PhysRect> = platform::monitors(cx)
-        .into_iter()
-        .map(|m| {
-            if m.work.width > 0 && m.work.height > 0 {
-                m.work
-            } else {
-                m.rect
-            }
-        })
-        .collect();
+    let works = work_areas(cx);
     let fallback_scale = platform::primary_monitor(cx).map_or(1., |m| m.scale);
     let legacy_id = resolution.legacy_id;
     let monitor_rects = resolution.monitor_rects;
@@ -1052,6 +1074,13 @@ fn apply_screen_switch(cx: &mut App, resolution: platform::ScreenResolution) {
                 let Some(block) = block_mut(cx, key) else {
                     continue;
                 };
+                if is_iconic(hwnd) {
+                    // 上面按图标位置算出的 `target_rect` 没有意义；没有记录的也等还原后再看要不要夹回工作区
+                    block.state.place_when_restored(saved.and_then(|p| p.rect));
+                    target_rect = None;
+                } else {
+                    block.state.forget_placement();
+                }
                 let target_fixed = saved.map_or(block.state.fixed, |p| p.fixed);
                 let fixed_changed = block.state.fixed != target_fixed;
                 let mut ops = Ops::default();
@@ -1110,6 +1139,28 @@ fn apply_screen_switch(cx: &mut App, resolution: platform::ScreenResolution) {
     .detach();
 }
 
+/// 切屏（或「重置位置」）时最小化着的窗口还原了：补上当时没法摆的位置，再照常防抖保存（存的是新位置）
+fn place_restored(cx: &mut App, key: BlockKey) {
+    cx.spawn(async move |cx| {
+        let target = cx.update(|cx| {
+            let works = work_areas(cx);
+            let block = block_mut(cx, key)?;
+            let hwnd = block.hwnd?;
+            let rect =
+                block
+                    .state
+                    .take_placement(is_iconic(Some(hwnd)), hwnd.client_rect(), &works)?;
+            Some((hwnd, rect))
+        });
+        if let Some((hwnd, rect)) = target {
+            log::info!("[window] {key} 已还原，摆到当前屏幕组合的位置 {rect:?}");
+            hwnd.set_client_rect(rect);
+        }
+        cx.update(|cx| schedule_save(cx, key));
+    })
+    .detach();
+}
+
 fn auto_save_suppressed(cx: &App) -> bool {
     cx.try_global::<WindowMode>()
         .and_then(|m| m.suppress_auto_save_until)
@@ -1122,8 +1173,12 @@ fn auto_save_suppressed(cx: &App) -> bool {
 
 /// 窗口被系统 / 程序挪动、改尺寸后防抖 500ms 保存（旧 `debouncedSaveState`）；用户自绘拖动 / 缩放中不调（松手直接保存）。
 /// 若此刻屏幕组合已变化或正处于切屏摆窗屏蔽期，直接跳过保存（并触发切屏），绝不把系统重排后的位置写回旧组合。
+/// 最小化也会走到这里（Windows 发 `WM_MOVE`），不保存；还原时若欠着切屏的摆窗，先摆好再存（屏蔽期内也要摆）。
 pub fn schedule_save(cx: &mut App, key: BlockKey) {
-    if auto_save_suppressed(cx) {
+    let Some(change) = block(cx, key).map(|b| b.state.bounds_changed(is_iconic(b.hwnd))) else {
+        return;
+    };
+    if change != BoundsChange::Place && auto_save_suppressed(cx) {
         return;
     }
     let live = platform::screen_config_id(cx);
@@ -1136,6 +1191,14 @@ pub fn schedule_save(cx: &mut App, key: BlockKey) {
             schedule_screen_switch(cx, live);
         }
         return;
+    }
+    match change {
+        BoundsChange::Ignore => return,
+        BoundsChange::Place => {
+            place_restored(cx, key);
+            return;
+        }
+        BoundsChange::Save => {}
     }
     let Some(generation) = block_mut(cx, key).map(|b| {
         b.save_generation += 1;
@@ -1199,9 +1262,18 @@ pub fn save_window_state(cx: &mut App, key: BlockKey) {
 /// [`store`] 落库（贴边隐藏中存锚点，不把屏幕外的隐藏位置存进库）。只写窗口布局（默认清单窗口另外登记屏幕组合），
 /// 不再写旧的全局设置键（`is_fixed` / `window_position` / `window_size` / 主题…，见 [`store`] 模块文档）。
 ///
-/// 几何与锁定在调用时就取好（贴边状态、锁定此刻的值；窗口随后关掉、注销也照样保存）
+/// 几何与锁定在调用时就取好（贴边状态、锁定此刻的值；窗口随后关掉、注销也照样保存）。
+///
+/// 所有保存都经过这里：最小化着、或没有有效尺寸时整条不写，保留上次的记录（[`machine::can_save_geometry`]）。锁定不用单独补写：
+/// 锁按钮只有窗口显示着才点得到，「重置位置」与切屏的锁定本来就是库里的值，最小化期间没有别的途径改它
 pub fn save_window_state_with(cx: &mut App, key: BlockKey, rect: PhysRect) {
-    let Some((persist, fixed)) = block(cx, key).map(|b| {
+    let Some((persist, fixed)) = block_mut(cx, key).and_then(|b| {
+        if !machine::can_save_geometry(is_iconic(b.hwnd), rect) {
+            log::debug!("[window] {key} 最小化着或没有有效尺寸（{rect:?}），保留上次的记录");
+            return None;
+        }
+        // 这就是用户（或系统）现在定下的位置：之前欠着的摆窗作废
+        b.state.forget_placement();
         let persist = b.state.auto_hide.persist_state(
             WindowPosition {
                 x: rect.x,
@@ -1212,7 +1284,7 @@ pub fn save_window_state_with(cx: &mut App, key: BlockKey, rect: PhysRect) {
                 height: rect.height.max(0) as u32,
             },
         );
-        (persist, b.state.fixed)
+        Some((persist, b.state.fixed))
     }) else {
         return;
     };

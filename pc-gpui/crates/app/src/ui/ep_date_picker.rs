@@ -109,15 +109,8 @@ impl EpDatePicker {
                                 this.open_panel(cx);
                             }
                         }
-                        InputEvent::PressEnter { .. } => {
-                            this.commit_text(window, cx);
-                            this.open = false;
-                            cx.notify();
-                        }
-                        InputEvent::Blur => {
-                            this.commit_text(window, cx);
-                            this.open = false;
-                            cx.notify();
+                        InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                            this.commit_typed(window, cx);
                         }
                         InputEvent::Change => {
                             // 输入了合法日期：面板跟着跳到那个月
@@ -198,7 +191,14 @@ impl EpDatePicker {
             .update(cx, |state, cx| state.set_value(text, window, cx));
     }
 
-    /// 回车 / 失焦：输入框里的文字合法则提交，否则还原
+    /// 收起面板、提交键入的日期（回车、失焦、点面板外）。保存表单前也要调一次，理由同 `EpTimePicker::commit_typed`
+    pub fn commit_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_text(window, cx);
+        self.open = false;
+        cx.notify();
+    }
+
+    /// 输入框里的文字合法则提交，清空则清掉，否则还原
     fn commit_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         if text.trim().is_empty() {
@@ -591,11 +591,7 @@ impl Render for EpDatePicker {
                 },
                 self.render_panel(cx),
                 move |window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.commit_text(window, cx);
-                        this.open = false;
-                        cx.notify();
-                    });
+                    let _ = entity.update(cx, |this, cx| this.commit_typed(window, cx));
                 },
             )
         } else {

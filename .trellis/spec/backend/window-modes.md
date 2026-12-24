@@ -195,6 +195,11 @@ There is **no** `is_desktop` column or key: "embedded" is not a third mode, it i
 `window_size` / `text_theme` …）。运行中每 ~2 秒与 `schedule_save` 时实时检测屏幕组合变化（跳过 `unknown`）：一旦变化立刻取消待执行的防抖保存，
 400ms 防抖确认拓扑稳定后尝试认领旧无序多屏配置、登记新组合并恢复各窗口布局（没有记录的窗口仅在落到屏外时夹回工作区，不落库、不显示隐藏窗口），
 切屏摆窗期间屏蔽自动保存，绝不把系统重排后的位置写回旧组合。
+**最小化着的窗口（Windows）既读不到也摆不了几何**（客户区是 0×0，摆窗只挪图标）：最小化、或宽高不为正时整条不保存、保留上次的记录
+（`save_window_state_with` 里的 `machine::can_save_geometry`，所有保存都经过它；core `save_layout_row` 对宽高 <= 0 再兜底一次；库里已有的 0×0
+旧记录当作没有几何）。切屏时正最小化的窗口（以及「重置位置」时最小化后被隐藏的日历窗口）由 `ModeState::place_when_restored` 记下要摆的位置，
+还原触发的边界变化里先摆窗（`place_restored`，没有记录的只在落到屏外时夹回）、再保存，不把旧位置存进新组合；再次切屏替换它，用户拖动后保存、
+重置位置作废它。macOS 最小化的窗口照原来的方式直接读写（未在 Mac 上验证）。
 
 ### 3.1 清单 / 日历窗口的生命周期（`services/block_windows.rs`）
 
@@ -219,7 +224,7 @@ There is **no** `is_desktop` column or key: "embedded" is not a third mode, it i
 |---|---|
 | 窗口没登记 | `apply_mode` → `Err("{key} 不存在")`（如 `清单窗口 #1 不存在`）；`set_fixed` / `toggle_fixed` 对没登记的窗口只记 warn、什么都不改 |
 | 关闭有模态子窗口的清单 / 日历窗口 | 不关，把子窗口带到前台 |
-| 清单已被删除、窗口还没关（同步 / 本机删除后）时保存几何 | core `save_layout` 跳过（返回 false），不报错 |
+| 清单已被删除、窗口还没关（同步 / 本机删除后）时保存几何；宽高 <= 0 | core `save_layout` 跳过（返回 false，已有记录不动），不报错；默认清单窗口也不登记 `screen_configs` |
 | 非 Windows 且 `fixed_embed_desktop = true`（如同步来的） | `TargetMode::for_state` 只在 Windows 上选 `Desktop`，其它平台回退为经典固定；`on_embed_preference_changed` 不做事；固定不会因此失败 |
 | `GetShellWindow()` 为空（Explorer 未运行） | `desktop_host()` → `None`，`attach_to_desktop` 返回 false、不挂；`shell_now == 0` 时 `needs_reattach` 为 false，轮询等 Explorer 回来再挂 |
 | shell 窗口类名不是 `Progman`（Win10 / Win11 ≤ 23H2 / 第三方 shell） | 记一次 warn，**仍然挂上**——不最小化、不进任务栏、在所有应用窗口之下；Win+D 可能盖住它（已知限制） |
@@ -253,7 +258,10 @@ Unit（`cargo test`，均已存在）：
   `embed_preference_switches_only_locked_windows_on_windows`、`tick_guards_each_mode_independently`、`edge_hiding_runs_per_window`、
   `turning_a_preference_off_releases_every_window`、`tray_wake_pulls_hidden_windows_back_and_releases_the_topmost_later`、
   `reset_keeps_the_first_window_where_the_main_window_used_to_go`、`reset_wraps_around_instead_of_leaving_the_monitor`、
-  `reset_plan_cascades_lists_then_the_calendar`；`store.rs`：`reset_writes_every_window_including_ones_never_opened` 等；
+  `reset_plan_cascades_lists_then_the_calendar`、`geometry_of_a_minimized_window_is_never_saved`、
+  `placement_of_a_minimized_window_waits_until_it_is_restored`、`a_restored_window_without_a_record_is_only_pulled_back_on_screen`、
+  `a_later_switch_or_a_saved_position_replaces_the_pending_placement`；`store.rs`：`reset_writes_every_window_including_ones_never_opened`、
+  `a_rect_without_a_size_keeps_the_previous_record` 等；
   `windows/block.rs`：`keys_order_the_default_list_first_and_the_calendar_last`、`minimum_size_follows_the_physical_scale`；
   `services/block_windows.rs` 的 `plan_reconcile` / `new_list_rect`；`platform/subclass.rs`：`geometry_hits_cover_resize_and_drag`。
 - core `window_prefs.rs`、`db/migrations.rs` 的 v31 种子（`v31_seeds_the_default_list_window_from_the_main_window`、

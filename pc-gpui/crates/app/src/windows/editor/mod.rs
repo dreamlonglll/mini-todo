@@ -1022,14 +1022,10 @@ impl EditorWindow {
         closed
     }
 
-    fn any_popup_open(&self, cx: &App) -> bool {
+    /// 有弹出层挡着、不响应 Ctrl+Enter：下拉、颜色面板、导入菜单打开时还没选定。日期 / 时间面板不算：点进输入框就会自动打开，
+    /// 算上的话键入之后按 Ctrl+Enter 永远没有反应；`handle_save` 会先提交键入的内容并收起它们
+    fn popup_blocks_submit(&self, cx: &App) -> bool {
         self.import_menu_open
-            || self.notify_date.read(cx).is_open()
-            || self.start_date.read(cx).is_open()
-            || self.end_date.read(cx).is_open()
-            || self.notify_time.read(cx).is_open()
-            || self.start_time.read(cx).is_open()
-            || self.end_time.read(cx).is_open()
             || self.notify_before_select.read(cx).is_open()
             || self.repeat_type_select.read(cx).is_open()
             || self.list_select.read(cx).is_open()
@@ -1073,7 +1069,7 @@ impl EditorWindow {
             || self.desc_dialog.is_some()
             || self.image_viewer.is_some()
             || message_box::is_open(window, cx)
-            || self.any_popup_open(cx)
+            || self.popup_blocks_submit(cx)
         {
             return;
         }

@@ -62,8 +62,9 @@ pub fn load(
         .map(placement_of))
 }
 
-/// 写 `key` 在屏幕组合 `screen_id` 下的几何（贴边隐藏中由调用方换成锚点）与锁定。清单已被删除（同步 / 本机删除后窗口还没关）
-/// 时 core 忽略这次写入，这里也不报错。默认清单窗口另外登记屏幕组合（见模块文档）
+/// 写 `key` 在屏幕组合 `screen_id` 下的几何（贴边隐藏中由调用方换成锚点）与锁定。清单已被删除（同步 / 本机删除后窗口还没关）、
+/// 或尺寸无效（调用方已先拦下最小化的窗口，这是兜底）时 core 忽略这次写入并记下原因，这里也不报错。默认清单窗口另外登记
+/// 屏幕组合（见模块文档；几何没写时也不登记）
 pub fn save(
     db: &Database,
     key: BlockKey,
@@ -72,7 +73,7 @@ pub fn save(
     fixed: bool,
 ) -> Result<(), String> {
     if !window_prefs::save_layout(db, &layout_of(key, screen_id, rect, fixed))? {
-        log::debug!("[window] {key} 对应的清单已不存在，跳过保存几何");
+        log::debug!("[window] {key} 的几何没有写入（清单已不存在或尺寸无效）");
         return Ok(());
     }
     if key == BlockKey::DEFAULT_LIST {
@@ -222,13 +223,14 @@ mod tests {
     #[test]
     fn a_record_without_a_size_keeps_only_the_lock() {
         let db = Database::new_in_memory().unwrap();
-        save(
-            &db,
-            BlockKey::DEFAULT_LIST,
-            SCREEN,
-            PhysRect::new(10, 20, 0, 600),
-            true,
-        )
+        // 3.3.3 及以前会把最小化窗口的 0×0 写进库：这样的旧记录当作没有几何
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO window_layouts
+                     (window_key, screen_config_id, x, y, width, height, is_fixed, updated_at)
+                 VALUES ('list:1', '{SCREEN}', -32000, -32000, 0, 0, 1, '')"
+            ))
+        })
         .unwrap();
         assert_eq!(
             load(&db, BlockKey::DEFAULT_LIST, SCREEN).unwrap(),
@@ -236,6 +238,39 @@ mod tests {
                 rect: None,
                 fixed: true
             })
+        );
+    }
+
+    /// 没有尺寸的几何不落库：窗口布局与屏幕组合的登记都留着原来的
+    #[test]
+    fn a_rect_without_a_size_keeps_the_previous_record() {
+        let db = Database::new_in_memory().unwrap();
+        let rect = PhysRect::new(300, 200, 380, 600);
+        save(&db, BlockKey::DEFAULT_LIST, SCREEN, rect, true).unwrap();
+        save(
+            &db,
+            BlockKey::DEFAULT_LIST,
+            SCREEN,
+            PhysRect::new(-32000, -32000, 0, 0),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            load(&db, BlockKey::DEFAULT_LIST, SCREEN).unwrap(),
+            Some(BlockPlacement {
+                rect: Some(rect),
+                fixed: true
+            })
+        );
+        let row = settings::get_screen_config(&db, SCREEN).unwrap().unwrap();
+        assert_eq!(
+            (
+                row.window_x,
+                row.window_y,
+                row.window_width,
+                row.window_height
+            ),
+            (300, 200, 380, 600)
         );
     }
 
