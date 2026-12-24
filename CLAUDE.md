@@ -91,6 +91,7 @@ mini-todo/
 │   │           │                           # 列表、四象限、行右键 row_menu）、calendar_window/（日历窗口：网格、清单筛选 filter）、
 │   │           │                           # block.rs（BlockKey、清单 / 日历窗口的自绘移动与缩放 BlockDrag）、drag.rs（与收纳箱共用的自绘拖动）、
 │   │           │                           # snap.rs（吸附纯逻辑）、editor/、subtask、completed、changelog（更新日志）、notification、settings/、fence/、
+│   │           │                           # unsaved.rs（未保存的修改：关窗、退出、更新重启前先问）、
 │   │           │                           # gallery（控件样例，仅调试）
 │   │           ├── ui/                     # Element Plus 风格共享控件（button、input、ep_*、message、message_box、markdown*…）
 │   │           ├── services/               # 托盘 / 菜单栏图标、单实例、开机自启、同步编排、自动同步、提醒调度、系统通知、
@@ -148,7 +149,12 @@ mini-todo/
   引用式图片与表格 / 链接里的图片没有手柄
 - 链接点击走协议白名单（`util/file_link.rs`）：http/https/mailto 交给系统程序，`file:///` 在资源管理器（macOS 访达）定位（拒绝 UNC），
   其余（javascript:/data: 等）一律拦截；只读排版普通单击即打开，编辑排版下 Ctrl/Cmd+单击
-- 编辑类窗口支持 Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存；保存有防重入
+- 编辑类窗口支持 Esc 关闭、Ctrl/Cmd+Enter 保存；保存有防重入
+- **未保存的修改不直接丢**（`windows/unsaved.rs`，编辑 / 子任务窗口构造时 `unsaved::guard` 登记一次，新加会丢输入的窗口照样登记）：标题栏 X、「取消」、
+  Esc、Alt+F4 / ⌘W 都先确认「放弃修改」，没改过直接关，保存进行中不关；放大编辑弹窗的草稿改过同样先确认。编辑中点「完成任务」/「重新打开」先按
+  「保存」的同一条路径存下来再改完成状态（手机版同一条规则），任何一步失败都留在窗口里、不改完成状态。托盘「退出」/ ⌘Q /「重启并更新」先经
+  `unsaved::confirm_leave` 在最上面那个窗口里问一次（正在保存的先等它存完）。所属清单被别处删除时，子窗口里有未保存的修改就等它关掉再关清单窗口。
+  拦不住的：系统关机 / 注销，macOS 程序坞右键「退出」
 - 保存只提交真的改过的字段（core `todo_form::changes`：与加载时的整张表单比较，没改过就不写库、直接关窗；子任务窗口同理），窗口开着期间
   同步 / 提醒到点 / 别的窗口改了其它字段时不会被打开时的旧值盖掉。只读详情与子任务查看会跟着外部修改刷新，点「编辑」先重读最新内容；
   编辑中只刷新子任务面板与完成状态，不动表单
@@ -338,7 +344,8 @@ mini-todo/
 - 单实例：再次启动时把参数转交给已运行的实例并唤起所有清单窗口（同托盘左键；开机自启拉起的不唤起）；Windows 命名互斥量 + `WM_COPYDATA`，macOS Unix socket
 - 开机自启（Windows 注册表 Run 项 / macOS LaunchAgent）、版本更新检查（GitHub `releases/latest`，默认清单窗口标题栏版本号旁红点；不会提示预发布版；
   手机版的 `mobile-v*` release 一律不标 Latest，不影响 PC 的检查）
-- 运行日志落盘（2MB 轮转，保留 1 份旧日志）
+- 运行日志落盘（2MB 轮转，保留 1 份旧日志）；panic 也记一条（`services/logging.rs` 的 panic hook：版本、线程、源码位置、消息，首行含 `panicked at`；
+  不写回溯，release 没有符号）。访问违例、栈溢出这类原生崩溃不经过它，日志里没有
 
 ### 更新日志
 - 内容是随程序嵌入的 `pc-gpui/crates/app/assets/changelog.md`（`include_str!`）：每个版本一个二级标题 `## <版本号>（YYYY-MM-DD）`，下面是面向普通用户的
@@ -700,7 +707,8 @@ services::scheduler（后台线程）
   └── 点击待办 → editor::open(.., Some(id), EditorMode::View)（新建：FAB / Ctrl+N / 双击空白 → editor::open_new(.., 本清单 [+ 象限])；
        日历双击某天 → open_new(.., 筛选定的清单 + 开始时间)；托盘「添加待办项」→ None = 默认清单，直接编辑）
        └── 编辑窗口：只读详情（标题 + MD 渲染 + 通知状态 + 优先级 + 所属清单）⇄ [编辑] 原地切换表单（含「清单」下拉）
-            ├── 写操作经 AppState（create_todo / update_todo / …，后台执行、更新本地副本）；保存只提交改过的字段（core todo_form::changes），没改就直接关窗
+            ├── 写操作经 AppState（create_todo / update_todo / …，后台执行、更新本地副本）；保存只提交改过的字段（core todo_form::changes），没改就直接关窗；
+            │   「完成任务」有未保存的修改时先走同一条保存路径
             ├── 观察 AppState::data_revision：查看时跟随刷新，点「编辑」先重读；编辑中只刷新子任务面板与完成状态
             └── 描述字段使用 ui::markdown_editor（源码 + 预览，值为存储形式 minitodo-image://）
 ```
@@ -720,7 +728,7 @@ services::scheduler（后台线程）
   `fetch_todos`，待办与清单一起拉）；子窗口关闭、同步完成也走同一个单飞 `fetch_todos`（拉取期间有本地写操作则丢弃并补拉）；任一清单 / 日历窗口
   开着模态子窗口时（`WindowManager::any_block_has_modal_child`）不重拉列表，改为 `AppState::watch_changes` 只读变更计数、推进 `data_revision`
   通知开着的详情 / 子任务窗口刷新，列表等子窗口关闭后再拉。清单列表变了（`lists_revision`）→ `block_windows::reconcile`：
-  已删除清单的窗口关掉（默认清单永不关）；没开窗的清单里，本机没有窗口记录（同步 / cloud 新建）或记录是显示中的开窗——同步来的新清单在主显示器
+  已删除清单的窗口关掉（默认清单永不关；子窗口里有未保存的修改时等它关掉再关）；没开窗的清单里，本机没有窗口记录（同步 / cloud 新建）或记录是显示中的开窗——同步来的新清单在主显示器
   工作区从右上角找不与显示中的吸附组窗口重叠的空位（同新建收纳箱的算法），380×600、未锁定、浅色、列表视图
 
 ### WebDAV 同步流程
@@ -898,7 +906,9 @@ Flutter 3.50.1 + flutter_rust_bridge 2.13.0。设计、范围、进度与实测�
   rustls + webpki-roots）、`reminder::upcoming` 与 `Reminder::fire_time`（接下来的触发时刻交给系统排通知）
 - 手机是一台普通设备：自己的 `device_id`；每个清单的列表 / 四象限、日历筛选存在 `window_prefs`（设备本地、不同步）；自动同步开关与间隔
   沿用 PC 的同一组本机设置键；WebDAV 密码与加密口令明文存在 App 私有目录（沙箱），第一版不上 Keystore
-- 提醒：core 算触发时刻 → `flutter_local_notifications`（AlarmManager）交给系统排，App 被杀也照样弹；回到 App 时结算（core `run_due`）
+- 提醒：core 算触发时刻 → `flutter_local_notifications`（AlarmManager）交给系统排，App 被杀也照样弹；回到 App 时结算（core `run_due`）。
+  「强行停止」会清掉系统闹钟而插件自己的记录还在，所以界面每次启动后的第一次重排把没到点的用原通知 id 全部重新交给系统（同 id = 替换），
+  之后按增量；后台任务只做增量（`rearmOnStart: false`）
 - 自动同步：前台（启动、回到前台、修改后去抖 3 秒、按间隔定时）+ WorkManager 周期任务（App 进程里另起 isolate，经 `IsolateNameServer`
   与界面协调，同一时刻只有一方排提醒）。App 被从最近任务划掉后，部分系统（MuMu、国产 ROM）不让后台任务拉起进程
 - **版本号与 PC 分开**（唯一来源 `mobile/VERSION`，一行）：只发手机版时改它、写 `.github/release-notes/mobile-v<版本>.md`、推 tag `mobile-v<版本>`
