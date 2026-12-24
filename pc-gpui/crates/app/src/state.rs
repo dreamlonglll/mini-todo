@@ -857,8 +857,8 @@ impl AppState {
         )
     }
 
-    /// 把待办移到另一个清单（待办行右键「移动到」；core `todo::move_to_list`：只改清单归属，归属的版本与 `updatedAt`
-    /// 都刷新，随同步传播）。本地立即生效：本清单窗口里这条随即消失、目标清单窗口里出现；成功后用库里的结果替换本地项，
+    /// 把待办移到另一个清单（待办行右键「移动到」；core `todo::move_to_list`：只改清单归属、只刷新归属的版本，
+    /// 随同步传播）。本地立即生效：本清单窗口里这条随即消失、目标清单窗口里出现；成功后用库里的结果替换本地项，
     /// 失败把本地的归属改回去（没被别处改过时）并原样返回 core 的错误文本（失败文案前缀 `移动待办失败`）
     pub fn move_todo_to_list(
         &mut self,
@@ -1752,6 +1752,8 @@ mod tests {
             repeat_month_day: None,
             list_id: Some(1),
             list_updated_at: None,
+            sort_updated_at: None,
+            remind_updated_at: None,
             subtasks: vec![],
         }
     }

@@ -1,5 +1,6 @@
 //! 远端 JSON 记录解析、时间规范化与待办清单归属（[`ListAssignment`]）。
 
+use super::field_groups::{read_subtask_stamps, read_todo_stamps};
 use super::EntityKind;
 use crate::db::models::{ListTombstone, SubTask, Todo, TodoList, Tombstone, DEFAULT_LIST_ID};
 use crate::db::time::{normalize_datetime, DefaultTime};
@@ -334,7 +335,10 @@ fn parse_remote_todo(v: &Value) -> RemoteTodo {
     shell.remove("subtasks");
     let (todo, error) = match serde_json::from_value::<Todo>(Value::Object(shell)) {
         Ok(mut t) => match normalize_todo(&mut t) {
-            Ok(()) => (Some(t), None),
+            Ok(()) => {
+                read_todo_stamps(&mut t, obj);
+                (Some(t), None)
+            }
             Err(e) => (None, Some(e)),
         },
         Err(e) => (None, Some(e.to_string())),
@@ -370,15 +374,18 @@ fn parse_remote_subtask(v: &Value, parent_id: Option<i64>) -> RemoteSubtask {
             error: Some("所属待办缺少 id".to_string()),
         };
     };
-    let mut obj = obj.clone();
-    obj.insert("parentId".to_string(), Value::from(parent_id));
-    match serde_json::from_value::<SubTask>(Value::Object(obj)) {
+    let mut record = obj.clone();
+    record.insert("parentId".to_string(), Value::from(parent_id));
+    match serde_json::from_value::<SubTask>(Value::Object(record)) {
         Ok(mut s) => match normalize_subtask(&mut s) {
-            Ok(()) => RemoteSubtask {
-                id,
-                subtask: Some(s),
-                error: None,
-            },
+            Ok(()) => {
+                read_subtask_stamps(&mut s, obj);
+                RemoteSubtask {
+                    id,
+                    subtask: Some(s),
+                    error: None,
+                }
+            }
             Err(e) => RemoteSubtask {
                 id,
                 subtask: None,

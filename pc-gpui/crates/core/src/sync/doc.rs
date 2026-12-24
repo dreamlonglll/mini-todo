@@ -1,7 +1,9 @@
 //! 同步文档编解码（gzip + 可选 E2EE）与 JSON 层面的合并 / 差异判断（K2 / K3）。
 
 use crate::data::EXPORT_VERSION;
-use crate::db::models::{ListTombstone, Tombstone, DEFAULT_LIST_CREATED_AT, DEFAULT_LIST_ID};
+use crate::db::models::{
+    ListTombstone, SubTask, Todo, Tombstone, DEFAULT_LIST_CREATED_AT, DEFAULT_LIST_ID,
+};
 use crate::db::sync_store::{
     self, EntityKind, ListAssignment, ListTombstoneIndex, LocalRecords, TombstoneIndex,
 };
@@ -520,6 +522,44 @@ fn remote_assignments_stale(doc: &SyncData, remote: &SyncData) -> bool {
     })
 }
 
+/// 远端那一版的排序 / 提醒是否落后于上传文档（契约 `sync-protocol.md` §3.3.1「上传判定」）：它们与记录分开合并、不改
+/// `updatedAt`，只比记录版本（[`record_versions`]）发现不了。远端同一 id 出现多次时每一份都比。
+///
+/// 读不出来的记录不比（没有可比的版本）：记录版本也不同时本来就会上传，相同时留给下一次有改动的上传一起换掉
+fn remote_groups_stale(doc: &SyncData, remote: &SyncData) -> bool {
+    let ours = sync_store::parse_remote_todos(&doc.todos);
+    let todos: HashMap<i64, &Todo> = ours
+        .iter()
+        .filter_map(|rt| rt.todo.as_ref())
+        .map(|t| (t.id, t))
+        .collect();
+    let subtasks: HashMap<i64, &SubTask> = ours
+        .iter()
+        .flat_map(|rt| &rt.subtasks)
+        .filter_map(|rs| rs.subtask.as_ref())
+        .map(|s| (s.id, s))
+        .collect();
+    sync_store::parse_remote_todos(&remote.todos)
+        .iter()
+        .any(|rt| {
+            let todo_stale = rt.todo.as_ref().is_some_and(|theirs| {
+                todos
+                    .get(&theirs.id)
+                    .is_some_and(|ours| sync_store::todo_groups_need_upload(ours, theirs))
+            });
+            todo_stale
+                || rt
+                    .subtasks
+                    .iter()
+                    .filter_map(|rs| rs.subtask.as_ref())
+                    .any(|theirs| {
+                        subtasks.get(&theirs.id).is_some_and(|ours| {
+                            sync_store::subtask_groups_need_upload(ours, theirs)
+                        })
+                    })
+        })
+}
+
 /// 文档里清单的版本。没有 `todoLists` 键的文档（还没有新版本写过）等价于"只有迁移种子状态的默认清单"——每个新版本
 /// 写入方本来就有它（PC 迁移建、cloud 惰性补建，值相同），不为它多上传一次；本机新建 / 改名过清单时版本不同，照常上传
 fn doc_list_versions(doc: &SyncData) -> BTreeMap<i64, String> {
@@ -530,7 +570,7 @@ fn doc_list_versions(doc: &SyncData) -> BTreeMap<i64, String> {
 }
 
 /// 上传文档与远端是否不等价：记录（待办 / 子任务 / 清单）版本、墓碑（保留期内）与清单墓碑（全部）、设置版本任一不同，
-/// 或远端那一版待办的归属比文档里的旧（见 [`remote_assignments_stale`]），即需上传
+/// 或远端那一版待办的归属、排序、提醒比文档里的旧（见 [`remote_assignments_stale`]、[`remote_groups_stale`]），即需上传
 pub(super) fn doc_differs(doc: &SyncData, remote: &SyncData, cutoff: &str) -> bool {
     record_versions(&doc.todos) != record_versions(&remote.todos)
         || tombstone_set(&doc.tombstones, cutoff) != tombstone_set(&remote.tombstones, cutoff)
@@ -539,6 +579,7 @@ pub(super) fn doc_differs(doc: &SyncData, remote: &SyncData, cutoff: &str) -> bo
         || list_tombstone_set(doc.list_tombstones.as_deref().unwrap_or(&[]))
             != list_tombstone_set(remote.list_tombstones.as_deref().unwrap_or(&[]))
         || remote_assignments_stale(doc, remote)
+        || remote_groups_stale(doc, remote)
 }
 
 /// 生成上传文档（K2）。`images` 由调用方在上传图片后填写。
@@ -574,7 +615,7 @@ pub(super) fn build_sync_doc(
         .records
         .todos
         .iter()
-        .filter_map(|t| serde_json::to_value(t).ok())
+        .filter_map(sync_store::todo_to_value)
         .collect();
     let todos = match (mode, remote) {
         (DocMode::Merge, Some(r)) => merge_todo_values(local_values, &r.todos, &index),

@@ -1273,6 +1273,7 @@ const _: fn() = || {
         let _: i32 = SubTask.sort_order;
         let _: String = SubTask.created_at;
         let _: String = SubTask.updated_at;
+        let _: Option<String> = SubTask.sort_updated_at;
     }
     {
         let SyncReport = None::<crate::api::models::SyncReport>.unwrap();
@@ -1330,6 +1331,8 @@ const _: fn() = || {
         let _: Option<i32> = Todo.repeat_month_day;
         let _: Option<i64> = Todo.list_id;
         let _: Option<String> = Todo.list_updated_at;
+        let _: Option<String> = Todo.sort_updated_at;
+        let _: Option<String> = Todo.remind_updated_at;
         let _: Vec<crate::api::models::SubTask> = Todo.subtasks;
     }
     {
@@ -1684,6 +1687,7 @@ impl SseDecode for crate::api::models::SubTask {
         let mut var_sortOrder = <i32>::sse_decode(deserializer);
         let mut var_createdAt = <String>::sse_decode(deserializer);
         let mut var_updatedAt = <String>::sse_decode(deserializer);
+        let mut var_sortUpdatedAt = <Option<String>>::sse_decode(deserializer);
         return crate::api::models::SubTask {
             id: var_id,
             parent_id: var_parentId,
@@ -1693,6 +1697,7 @@ impl SseDecode for crate::api::models::SubTask {
             sort_order: var_sortOrder,
             created_at: var_createdAt,
             updated_at: var_updatedAt,
+            sort_updated_at: var_sortUpdatedAt,
         };
     }
 }
@@ -1833,6 +1838,8 @@ impl SseDecode for crate::api::models::Todo {
         let mut var_repeatMonthDay = <Option<i32>>::sse_decode(deserializer);
         let mut var_listId = <Option<i64>>::sse_decode(deserializer);
         let mut var_listUpdatedAt = <Option<String>>::sse_decode(deserializer);
+        let mut var_sortUpdatedAt = <Option<String>>::sse_decode(deserializer);
+        let mut var_remindUpdatedAt = <Option<String>>::sse_decode(deserializer);
         let mut var_subtasks = <Vec<crate::api::models::SubTask>>::sse_decode(deserializer);
         return crate::api::models::Todo {
             id: var_id,
@@ -1856,6 +1863,8 @@ impl SseDecode for crate::api::models::Todo {
             repeat_month_day: var_repeatMonthDay,
             list_id: var_listId,
             list_updated_at: var_listUpdatedAt,
+            sort_updated_at: var_sortUpdatedAt,
+            remind_updated_at: var_remindUpdatedAt,
             subtasks: var_subtasks,
         };
     }
@@ -2194,6 +2203,7 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::api::models::SubTask> {
             self.0.sort_order.into_into_dart().into_dart(),
             self.0.created_at.into_into_dart().into_dart(),
             self.0.updated_at.into_into_dart().into_dart(),
+            self.0.sort_updated_at.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2359,6 +2369,8 @@ impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::api::models::Todo> {
             self.0.repeat_month_day.into_into_dart().into_dart(),
             self.0.list_id.into_into_dart().into_dart(),
             self.0.list_updated_at.into_into_dart().into_dart(),
+            self.0.sort_updated_at.into_into_dart().into_dart(),
+            self.0.remind_updated_at.into_into_dart().into_dart(),
             self.0.subtasks.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2742,6 +2754,7 @@ impl SseEncode for crate::api::models::SubTask {
         <i32>::sse_encode(self.sort_order, serializer);
         <String>::sse_encode(self.created_at, serializer);
         <String>::sse_encode(self.updated_at, serializer);
+        <Option<String>>::sse_encode(self.sort_updated_at, serializer);
     }
 }
 
@@ -2853,6 +2866,8 @@ impl SseEncode for crate::api::models::Todo {
         <Option<i32>>::sse_encode(self.repeat_month_day, serializer);
         <Option<i64>>::sse_encode(self.list_id, serializer);
         <Option<String>>::sse_encode(self.list_updated_at, serializer);
+        <Option<String>>::sse_encode(self.sort_updated_at, serializer);
+        <Option<String>>::sse_encode(self.remind_updated_at, serializer);
         <Vec<crate::api::models::SubTask>>::sse_encode(self.subtasks, serializer);
     }
 }

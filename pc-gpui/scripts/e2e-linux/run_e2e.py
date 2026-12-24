@@ -1494,6 +1494,7 @@ def _sync_cases(kind: str, tag: str, a: Session, app: App, cloud: Cloud, ctx: di
             rb = b.one("SELECT title, list_id, list_updated_at FROM todos WHERE id=?", (tid,))
             check(ra["list_id"] == lid and rb["list_id"] == lid, f"{order}: A {ra} B {rb} (want list {lid})")
             check(ra == rb, f"{order}: devices diverged: A {ra} B {rb}")
+            check(ra["title"] == renamed, f"{order}: the rename on B was overwritten: {ra}")
             out.append(f"{order}: list {lid}, title {ra['title']!r}")
         return "; ".join(out)
     S(14, "contract §13 F1: 移动到 on A vs title edit of a stale copy on B, both orders converge on the moved list", s14)
@@ -1541,8 +1542,8 @@ LEGACY_SCREEN = ("e2e-legacy-screen", 100, 80, 1000, 600)
 
 
 def make_legacy_db(s: Session) -> None:
-    """造一个 v27 结构的旧库：先让 core 建出最新库（v31），再按 v28 ~ v31 迁移的内容逆向剥掉
-    （v31 的清单 / 窗口属性表、三个 `todo_lists` 触发器、`todos.list_id` / `list_updated_at` 两列与索引；
+    """造一个 v27 结构的旧库：先让 core 建出最新库（v32），再按 v28 ~ v32 迁移的内容逆向剥掉
+    （v32 的排序 / 提醒版本三列；v31 的清单 / 窗口属性表、三个 `todo_lists` 触发器、`todos.list_id` / `list_updated_at` 两列与索引；
     v28 的触发器、sync_meta、tombstones；三张收纳箱表（含 v30 的两列）；迁移新增的 settings 键与迁移记录），
     最后按旧版写法插入 `T` 分隔 / 无秒 / 小数秒 / 仅日期 的存量时间，以及一条"开着日历"的旧屏幕配置。
     v1~v27 的表结构就是 core 迁移表里的同一份 SQL，与旧版 Tauri 应用建出来的库一致。"""
@@ -1556,6 +1557,8 @@ def make_legacy_db(s: Session) -> None:
         "DROP TABLE IF EXISTS list_tombstones", "DROP TABLE IF EXISTS todo_lists",
         "DROP INDEX IF EXISTS idx_todos_list_id",
         "ALTER TABLE todos DROP COLUMN list_id", "ALTER TABLE todos DROP COLUMN list_updated_at",
+        "ALTER TABLE todos DROP COLUMN sort_updated_at", "ALTER TABLE todos DROP COLUMN remind_updated_at",
+        "ALTER TABLE subtasks DROP COLUMN sort_updated_at",
         "DROP TABLE IF EXISTS sync_meta", "DROP TABLE IF EXISTS tombstones",
         "DROP TABLE IF EXISTS fence_layouts", "DROP TABLE IF EXISTS fence_items", "DROP TABLE IF EXISTS fences",
         "DELETE FROM migrations WHERE version >= 28",
@@ -1585,7 +1588,8 @@ def make_legacy_db(s: Session) -> None:
         ver = c.execute("SELECT MAX(version) FROM migrations").fetchone()[0]
         check(ver == 27, f"legacy db version {ver}")
         cols = {r[1] for r in c.execute("PRAGMA table_info(todos)")}
-        check(not cols & {"list_id", "list_updated_at"}, f"v31 columns left in the legacy db: {cols}")
+        check(not cols & {"list_id", "list_updated_at", "sort_updated_at", "remind_updated_at"},
+              f"v31 / v32 columns left in the legacy db: {cols}")
     finally:
         c.close()
 
@@ -1602,7 +1606,7 @@ def suite_lifecycle() -> None:
             check(backups, f"no pre-migration backup in {s.data_dir / 'backups'}")
             check(any("v27" in b.name for b in backups), f"backup name lacks the old version: {backups}")
             vers = {r["version"] for r in s.query("SELECT version FROM migrations")}
-            check({28, 29, 30, 31} <= vers, f"migrations {sorted(vers)}")
+            check({28, 29, 30, 31, 32} <= vers, f"migrations {sorted(vers)}")
             r = s.one("SELECT * FROM todos WHERE id=1")
             check((r["notify_at"], r["start_time"], r["end_time"]) ==
                   ("2030-01-02 03:04:00", "2030-01-01 00:00:00", "2030-01-05 23:59:00"), f"times {r}")
@@ -1619,6 +1623,10 @@ def suite_lifecycle() -> None:
             check(all(t["list_id"] is None and t["list_updated_at"] is None for t in unknown),
                   f"legacy todos must stay unknown: {unknown}")
             check(s.setting("webdav_remote_etag") == "", f"webdav_remote_etag {s.setting('webdav_remote_etag')!r}")
+            # v32：存量记录的排序 / 提醒没有自己的版本（跟着 updated_at 走）
+            versions = s.query("SELECT id, sort_updated_at, remind_updated_at FROM todos ORDER BY id")
+            check(all(t["sort_updated_at"] is None and t["remind_updated_at"] is None for t in versions),
+                  f"legacy todos must not get order / reminder versions: {versions}")
             # 窗口属性的种子：默认清单窗口继承旧主窗口（浅色、列表）；开着日历 → 日历显示，加宽的矩形按 40% / 60% 拆开
             p1, pc = s.prefs("list:1"), s.prefs("calendar")
             check(p1.get("dark") == 0 and p1.get("view_mode") == "list" and p1.get("hidden") == 0, f"list:1 {p1}")
@@ -1631,13 +1639,13 @@ def suite_lifecycle() -> None:
                   f"split layouts {got}")
             app.win(ui.CALENDAR, 15)
             text = s.log_text()
-            check("数据库将从 v27 升级到 v31" in text, f"migration backup not logged: {text[-400:]!r}")
+            check("数据库将从 v27 升级到 v32" in text, f"migration backup not logged: {text[-400:]!r}")
             ui.wait_main_shows(app, "Legacy one", 10)
             ui.wait_main_shows(app, "Legacy two", 4)
             app.wait_text(app.main_win(), "1/1", 8, region=ui.list_region(app.main_win()), fuzzy=0.9)
             app.shot("L01-upgraded-main", app.main_win())
-            return f"backup {backups[0].name}; v27 -> v31; times normalized; list_id NULL; calendar split; data intact"
-        res.run("L01 legacy v27 database: auto backup + v28~v31 migrations + data intact + shown", l01, on_fail)
+            return f"backup {backups[0].name}; v27 -> v32; times normalized; list_id NULL; calendar split; data intact"
+        res.run("L01 legacy v27 database: auto backup + v28~v32 migrations + data intact + shown", l01, on_fail)
 
         def l02():
             nonlocal app
@@ -1683,13 +1691,13 @@ def suite_lifecycle() -> None:
         def l03():
             nonlocal app
             shutdown(app)
-            s.execute("INSERT INTO migrations (version) VALUES (32)")
+            s.execute("INSERT INTO migrations (version) VALUES (33)")
             mark = LogMark(s)
             app = launch(s)
-            mark.wait(r"比本程序支持的 v31 新", 10)
+            mark.wait(r"比本程序支持的 v32 新", 10)
             ui.wait_main_shows(app, "Legacy one", 10)
             return "newer schema version: warning logged, app runs"
-        res.run("L03 database from a newer version (v32): warns and keeps working", l03, on_fail)
+        res.run("L03 database from a newer version (v33): warns and keeps working", l03, on_fail)
     finally:
         shutdown(app)
 

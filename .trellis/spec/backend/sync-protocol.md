@@ -23,7 +23,8 @@
   loop, or the "base version" bookkeeping.
 - Also applies to every **local write path** that touches `todos` / `subtasks` / `todo_lists` (core `todo` / `lists` functions,
   import, cloud REST handlers): they feed the LWW comparison. Only writes that **explicitly set a list** (create, move to list,
-  editing with a changed list, deleting a list) may touch `listId` / `listUpdatedAt`.
+  editing with a changed list, deleting a list) may touch `listId` / `listUpdatedAt`. Which versions a write bumps is fixed by the
+  table in §3.3.1: reordering, a reminder that fires and moving to another list must **not** touch `updated_at`.
 
 ### 2. Signatures
 
@@ -39,8 +40,10 @@ pub fn run(db: &Database, mode: SyncMode) -> Result<SyncReport, String>;
 //   todos/subtasks Inserted/Updated/Deleted, listsInserted/Updated/Deleted, recordsSkipped, imagesUploaded/Downloaded, settingsApplied
 // SyncReport::local_changed() (incl. lists) / lists_changed() / settings_applied tell the app what to reload:
 //   app services::sync::run_sync (background) -> AppState::apply_sync_report (refetch todos + lists / reload settings)
-//   adopting only a todo's list assignment (§3.3 rule 9) also counts as todosUpdated
+//   adopting only a list assignment / order / reminder (§3.3 rules 9 and 10) also counts as todosUpdated / subtasksUpdated;
+//   a newer version of the same content is stored but not counted
 // fn remote_assignments_stale(doc, remote) -> bool   // §3.4 self-heal: the remote's list assignment is older than ours
+// fn remote_groups_stale(doc, remote) -> bool        // same for order / reminder (field_stamp::needs_upload)
 
 // PC — db/time.rs
 pub const CANONICAL_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
@@ -48,11 +51,11 @@ pub fn normalize_datetime(s: &str, default: DefaultTime) -> Option<String>;
 pub fn superseding(now: &str, previous: &str) -> String;     // max(now, previous + 1s)
 pub const SQL_SET_UPDATED_AT: &str;                          // same rule inside UPDATE statements
 pub const SQL_SET_LIST_UPDATED_AT: &str;                     // list_updated_at, same rule; pair with `WHERE list_id IS NOT ?`
-pub const SQL_SET_LIST_UPDATED_AT_IF_MOVED: &str;            // multi-field UPDATE: bumps only when the anonymous `?` (new list_id) differs
+pub const SQL_SET_SORT_UPDATED_AT: &str;                     // sort_updated_at (falls back to updated_at when NULL), same rule; pair with `WHERE sort_order IS NOT ?`
 
 // PC — db/sync_store.rs
 pub const TOMBSTONE_RETENTION_DAYS: i64 = 30;               // todo / subtask tombstones only; list tombstones never expire
-pub fn merge_remote(..) -> Result<MergeStats>;               // one transaction (todos, subtasks, tombstones, list assignments)
+pub fn merge_remote(..) -> Result<MergeStats>;               // one transaction (todos, subtasks, tombstones, list assignments, order / reminder)
 pub fn merge_remote_lists(tx, Option<&[RemoteList]>, &[ListTombstone]) -> ..;   // None = remote has no `todoLists` key
 pub fn force_pull_replace_lists(tx, Option<&[RemoteList]>, &[ListTombstone]) -> ..;
 pub fn force_push_prepare_lists(tx, Option<&[Value]>, &[ListTombstone], now) -> ..;
@@ -61,6 +64,9 @@ pub fn record_list_tombstone(conn, list_id, deleted_at) -> Result<()>; // never 
 pub fn load_list_tombstones(conn) -> Result<Vec<ListTombstone>>;     // all of them (no cutoff)
 pub struct ListAssignment;   // (listId, listUpdatedAt): new / of / from_value / is_newer_than / newest (§3.3 rule 9)
 pub(crate) fn deletion_time(now: &str, record_updated_at: &str) -> String; // max(now, record.updatedAt)
+// db/sync_store/field_groups.rs — §3.3.1 on PC records; who wins is decided by mini_todo_protocol::field_stamp only
+pub(crate) fn settle_todo_versions(old: &Todo, new: &mut Todo, now: &str);   // every version after a local edit (also settle_subtask_versions)
+pub(crate) fn todo_to_value(t: &Todo) -> Option<Value>;                      // a record as uploaded: stamps computed from the current fields
 
 // cloud — src/time.rs
 pub fn bump_updated_at(now: &str, previous: &[&str], tz: Tz) -> String;   // == superseding
@@ -77,7 +83,7 @@ Persisted PC settings keys (device-local, never synced): `webdav_remote_etag`, `
 (recorded only), `webdav_synced_settings_at`, `webdav_last_sync_at`, `webdav_device_id`, `webdav_images_pending`
 (some image is not confirmed on the remote yet; key absent = never checked, §3.4 "Image retry"). Change
 counters live in `sync_meta(local_seq, synced_seq)`, maintained by triggers on `todos` / `subtasks` / `todo_lists`
-(`list_tombstones`, like `tombstones`, has no trigger). Migration v31 clears `webdav_remote_etag` once.
+(`list_tombstones`, like `tombstones`, has no trigger). Migrations v31 and v32 each clear `webdav_remote_etag` once.
 其他设备本地数据（屏幕配置、桌面收纳箱、`fence_onedrive_notice_shown`、`last_run_version`）见 §3.6。
 cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`, `remote_envelope`, `base_encrypted`, `passphrase_check`,
 one-shot `lists_base_reset_v1` / `stamps_base_reset_v1`).
@@ -89,7 +95,8 @@ one-shot `lists_base_reset_v1` / `stamps_base_reset_v1`).
 ```jsonc
 {
   "version": "4.1", "deviceId": "…", "updatedAt": "<ISO with offset, metadata only>",
-  "todos": [ { /* Todo, camelCase, nested "subtasks": [...]; "listId": 5, "listUpdatedAt": "YYYY-MM-DD HH:MM:SS" */ } ],
+  "todos": [ { /* Todo, camelCase, nested "subtasks": [...]; "listId": 5, "listUpdatedAt": "YYYY-MM-DD HH:MM:SS";
+                  "sortStamp" / "remindStamp" (subtasks: "sortStamp"), see §3.3.1 */ } ],
   "todoLists": [ { "id": 1, "name": "待办清单", "sortOrder": 0, "createdAt": "…", "updatedAt": "…" } ],
   "listTombstones": [ { "entityId": 1731000000000123, "deletedAt": "YYYY-MM-DD HH:MM:SS" } ],
   "settings": { /* AppSettings */ }, "settingsUpdatedAt": "YYYY-MM-DD HH:MM:SS",   // optional
@@ -127,7 +134,8 @@ one-shot `lists_base_reset_v1` / `stamps_base_reset_v1`).
   `updated_at = max(now, previous_updated_at + 1s)`. Without it two edits in the same second share a
   timestamp, and "tie keeps local" makes the other side discard the second edit forever (found by
   e2e S05 on nginx). The same applies when the previous version came from a device whose clock runs
-  ahead: plain `now` would lose to the version it replaces.
+  ahead: plain `now` would lose to the version it replaces. List assignment, order and reminder have versions of their own that
+  follow the same rule; a write that changes nothing else leaves `updated_at` alone (§3.3.1).
 - A tombstone's `deletedAt = max(now, record.updatedAt)` (only parseable times count), so a delete
   always suppresses the version it deleted.
 - Synced settings move as one block: writing any `SYNCED_SETTING_KEYS` key (PC `db/settings_kv.rs`)
@@ -167,6 +175,7 @@ one-shot `lists_base_reset_v1` / `stamps_base_reset_v1`).
    and does not trigger a PC upload (PC `set_assignment` writes two columns; `synced_seq` takes the post-merge `local_seq`).
    Malformed records (wrong `listId` type, unparseable `updatedAt`) take no part. PC skips such a record entirely; cloud stores the
    body but takes the assignment from the other versions — both converge.
+10. **Order and reminder** are merged as field groups with versions of their own, see §3.3.1.
 
 #### 3.3.1 字段组版本：排序与提醒（v32）
 
@@ -234,8 +243,8 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
 | New base | ETag from the PUT response → HEAD → PROPFIND Depth 0 `getetag`. If the probed size ≠ uploaded size, record no base (next sync does a full GET). Never record a base for content that was not merged. |
 | Images | Upload missing images **before** the document; list remote images with one PROPFIND Depth 1 (any namespace prefix, single- or multi-line XML); names must pass `is_safe_image_name` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `..`). The document's `images` list is the union of every side and never shrinks. PC downloads (after merging) only images that are missing locally **and still referenced** by a local todo description / subtask content (`core::todo::referenced_image_names`, the same rule as Settings "清理未引用图片"); otherwise images removed by that cleanup would come back on every sync. If the scan fails it falls back to downloading every missing listed image. cloud mirrors every listed image (it serves `GET /images/:name`). |
 | Image retry | A failed image upload never blocks the document, but once the document is uploaded nothing is locally pending any more, so the leftover must be remembered separately. cloud: `meta.dirty_images` queue. PC: one device-local flag `webdav_images_pending` (no file names — the set is recomputed from "local file exists ∧ still referenced", so vanished images cannot keep it set). **Key absent = never checked and counts as set** (versions without the flag may already have lost images): the first smart sync after the upgrade checks once and writes a definite value; ForcePull leaves it absent. Set to `true` **before** the first image PUT (a killed process or a failed document PUT leaves it set) and when the server / account changes; written with the real outcome in the same transaction as `synced_seq`. Anything not confirmed counts as left over: failed PUT, failed HEAD check, unreadable local directory (a failed PROPFIND alone does not, if every HEAD fallback answered). While it is set, a smart sync GETs unconditionally, retries, and uploads the document when an image was uploaded or found on the remote but missing from `images` — through the normal conditional PUT / 412 loop. While it is `false`, a 304 round sends nothing but the GET and does not scan the image directory. |
-| Self-heal | After merging, if the remote document lacks local records/tombstones (a server that ignores preconditions let someone overwrite us), upload again even when nothing changed locally. Same for lists / list tombstones — except a **pristine default list** (id 1, `updatedAt <= 2000-01-01 00:00:00`), which never counts on either side (PC compares a remote without `todoLists` against that seed state; cloud `is_pristine_default_list`). Also upload once when the remote's assignment of some todo is older than ours (remote `listId` missing while known locally; same time but different `listId` → the side holding the larger one) — PC `remote_assignments_stale`, cloud `remote_lacks_local_ownership`. cloud skips both comparisons for legacy documents without `tombstones`. |
-| First sync after upgrade | PC migration v31 clears `webdav_remote_etag`; cloud's `lists_base_reset_v1` drops its base once. The first GET is unconditional, so stored todos (all "unknown" after the upgrade) learn their lists right away. |
+| Self-heal | After merging, if the remote document lacks local records/tombstones (a server that ignores preconditions let someone overwrite us), upload again even when nothing changed locally. Same for lists / list tombstones — except a **pristine default list** (id 1, `updatedAt <= 2000-01-01 00:00:00`), which never counts on either side (PC compares a remote without `todoLists` against that seed state; cloud `is_pristine_default_list`). Also upload once when the remote's assignment of some todo is older than ours (remote `listId` missing while known locally; same time but different `listId` → the side holding the larger one) — PC `remote_assignments_stale` — or when its order / reminder differs from the merged result or carries an older version (`field_stamp::needs_upload`; equal content without a stamp does not count) — PC `remote_groups_stale`; cloud checks both in `remote_lacks_local_fields`. cloud skips all of these comparisons except missing / older records for legacy documents without `tombstones`. |
+| First sync after upgrade | PC migrations v31 and v32 clear `webdav_remote_etag`; cloud's `lists_base_reset_v1` and `stamps_base_reset_v1` each drop its base once. The first GET is unconditional, so stored todos (all "unknown" after the upgrade) learn their lists right away, and so do order / reminder changes that the older version had downloaded but ignored because `updatedAt` was the same (§3.3.1). |
 | Passphrase (E2EE) | A base may only be used with the passphrase it was obtained with: a 304 neither downloads nor decrypts, so a PUT right after it would replace ciphertext nobody checked. When the passphrase is set, changed or removed, the base ETag is dropped — PC when saving the settings; cloud on the first sync of each process, by comparing `config.toml` with `passphrase_check` (a constant sealed with the passphrase; missing = unknown = mismatch) — and the next GET is unconditional. A remote that the current passphrase cannot open is an error: nothing is uploaded, local changes stay pending (only PC `ForcePush` may overwrite it). A plaintext remote while a passphrase is configured is uploaded again as ciphertext even when nothing changed locally (PC `format_changed`, cloud `Fetched::needs_encryption`). cloud also refuses a plaintext PUT over a base recorded as `base_encrypted`. |
 | Full GET (both) | Unconditional GET on every 10th round — cloud pull loop (`FULL_PULL_EVERY`), PC smart sync (`FULL_GET_EVERY`, process-wide counter) — and on every manual sync (cloud `/sync`, `/sync/pull`; PC `SyncMode::Smart { full: true }` from the title-bar button and Settings "立即同步"): nginx ETags have 1-second resolution and hide same-second, same-size rewrites behind 304. |
 
@@ -246,12 +255,14 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
   Uploads no images, so `webdav_images_pending` stays as it was, also when absent (the next smart sync handles the leftover).
   Lists: local lists := remote (local-only lists deleted without tombstones, the default list always kept), local list tombstones
   replaced by the remote's; a remote **without** `todoLists` leaves lists and list tombstones alone. A remote todo without `listId`
-  keeps the locally known assignment (both columns); a known remote assignment is copied with its version.
+  keeps the locally known assignment (both columns); a known remote assignment is copied with its version. Order and reminder are
+  copied with the remote's versions, a missing stamp included (= no version).
 - `SyncMode::ForcePush` (Settings「用本地覆盖云端」, with confirmation): remote := local; writes tombstones for remote-only
   records (otherwise cloud's next push merges them straight back), bumps local versions with the monotonic rule, conditional PUT.
   Lists: list tombstones for remote-only lists (not id 1); local lists the remote would beat (newer version / tombstone) get a
   superseding `updated_at`. Assignments: unknown locally → adopt the remote's; remote newer → local version pushed to
-  `superseding(now, remote version)`.
+  `superseding(now, remote version)`. Order / reminder: compared after the record versions were bumped; where the remote would still
+  win, the local version is pushed past it (§3.3.1).
 
 #### 3.6 设备本地数据（不同步）
 
@@ -299,6 +310,7 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
 | `todoLists` / `listTombstones` present but not an array (nor null) | whole document unreadable: error, nothing uploaded | same as a bad `todos` |
 | List record without integer `id` / unparseable | skipped, `recordsSkipped += 1` | non-integer `id`: skipped and counted; other fields kept verbatim (KV) |
 | One bad record | skipped, `recordsSkipped += 1`, logged | no id / not an object: skipped and counted; unknown fields: kept verbatim |
+| Malformed `sortStamp` / `remindStamp` (not a string, no canonical time) | counts as no version, the record merges normally | same |
 | 412 on every attempt | `Err("同步失败：远端在连续 4 次尝试中都被其它设备同时修改，请稍后重试")` | push fails after 3 attempts, `dirty` stays set, worker retries with backoff |
 | Unsafe image name | skipped + logged | skipped + logged; API returns 400 |
 | Image upload / remote check failed | logged, sync still succeeds, `webdav_images_pending` set, retried on every later smart sync | stays in the `dirty_images` queue, push reports an error and retries with backoff |
@@ -328,6 +340,14 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
   `old_devices_keep_list_keys_and_their_edits_keep_the_local_list`, `upgraded_old_device_learns_list_ids_without_uploading`,
   `two_devices_creating_lists_offline_keep_both`, `force_push_and_force_pull_cover_lists`, `a_stale_copy_cannot_undo_a_move_in_either_order`,
   `a_stale_assignment_on_the_remote_is_fixed_by_one_upload`, `list_tombstones_never_expire`.
+  Field groups (§3.3.1): which versions a write bumps — `todo.rs` `update_refreshes_only_the_versions_of_what_really_changed`,
+  `update_subtask_refreshes_only_the_versions_of_what_really_changed`, `reorder_only_touches_rows_whose_order_changes`, `reminder.rs`
+  `firing_a_reminder_counts_as_a_change_but_refreshes_no_version`, `a_reminder_changed_while_being_delivered_is_not_overwritten`;
+  merge — `sync_store` `record_order_and_reminder_each_come_from_the_newer_side`, `versions_hidden_by_tombstones_take_no_part_in_groups`;
+  whole syncs on several devices (`sync/tests/field_groups.rs`) — edits synced by another device survive a reminder that fires, a move
+  to the top, dragging and a list change; every kind of change is uploaded exactly once; old PC / old cloud in the mix; the first sync
+  after upgrading a real v31 database; force pull / push; import; and two random simulations on the real write, merge and document
+  code (`new_devices_converge_to_the_latest_of_every_group`, `new_devices_converge_with_an_old_version_in_the_mix`).
   Image retry (`sync/tests.rs`): `a_failed_image_upload_is_retried_by_the_next_sync` (also: no extra request once nothing is left),
   `an_image_that_keeps_failing_does_not_block_the_sync`, `retried_images_survive_a_conflicting_write`, `unknown_remote_images_count_as_pending`,
   `an_image_already_on_the_remote_only_needs_to_be_listed`, `pending_images_that_vanished_do_not_stay_pending`,
@@ -386,11 +406,21 @@ pub fn choose_put_precondition(base: &RemoteVersion) -> Precondition {
 UPDATE todos SET title = ?1, updated_at = datetime('now','localtime') WHERE id = ?2
 ```
 
-#### Correct — strictly newer than the version being replaced
+#### Also wrong — bumping only `updated_at`
+
+An order or reminder without a version of its own follows the record, so it silently becomes "new" as well and beats a newer
+order / reminder set on another device.
+
+#### Correct — change a loaded row and let one place decide which versions move
 
 ```rust
-conn.execute(&format!("UPDATE todos SET title = ?1, {SQL_SET_UPDATED_AT} WHERE id = ?2"), params![title, id])?;
+let mut new = old.clone();
+new.title = title;
+sync_store::settle_todo_versions(&old, &mut new, &now_local());   // strictly newer than what is being replaced, §3.3.1
+sync_store::update_todo_row(tx, &new)?;
 ```
+
+Records without field groups (`todo_lists`) can use the SQL fragment: `UPDATE todo_lists SET name = ?1, {SQL_SET_UPDATED_AT} WHERE id = ?2`.
 
 ---
 

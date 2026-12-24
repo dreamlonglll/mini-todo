@@ -251,6 +251,8 @@ mod tests {
             repeat_month_day: None,
             list_id: Some(1),
             list_updated_at: None,
+            sort_updated_at: None,
+            remind_updated_at: None,
             subtasks: vec![],
         }
     }

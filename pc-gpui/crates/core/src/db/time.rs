@@ -71,7 +71,7 @@ pub fn normalize_datetime(s: &str, default: DefaultTime) -> Option<String> {
     parse_local_datetime_with(s, default).map(|dt| format_canonical(&dt))
 }
 
-/// 本机写入（编辑 / 排序 / 提醒状态 / 导入 / 强制推送）的新 `updated_at`：取 `now` 与
+/// 本机写入（编辑 / 导入 / 强制推送，以及排序、提醒、归属各自的版本）的新版本时间：取 `now` 与
 /// `previous + 1 秒` 中较晚者，保证新版本严格晚于它所基于、要取代的那个版本；`previous`
 /// 无法识别时取 `now`（乱码时间绝不会被抄进新版本）。
 ///
@@ -104,11 +104,11 @@ pub const SQL_SET_UPDATED_AT: &str = "updated_at = MAX(datetime('now', 'localtim
 pub const SQL_SET_LIST_UPDATED_AT: &str = "list_updated_at = MAX(datetime('now', 'localtime'), \
      COALESCE(datetime(list_updated_at, '+1 second'), ''))";
 
-/// [`SQL_SET_LIST_UPDATED_AT`] 的条件版，给 WHERE 管不了的多字段 UPDATE 用（编辑待办时可能带着没变的清单）：
-/// 只有新的 `list_id`（**一个匿名占位符 `?`**）与原值不同时才刷新，否则保持原值。SET 里引用的列都是更新前的值
-pub const SQL_SET_LIST_UPDATED_AT_IF_MOVED: &str = "list_updated_at = CASE WHEN list_id IS NOT ? \
-     THEN MAX(datetime('now', 'localtime'), COALESCE(datetime(list_updated_at, '+1 second'), '')) \
-     ELSE list_updated_at END";
+/// 改排序时刷新 `sort_updated_at`（`sortOrder` 自己的版本，`todos` / `subtasks` 都有）的 SET 片段，语义同上；
+/// 还没有版本时以记录的 `updated_at` 为旧值——那时的排序跟着记录走，新版本要晚于它。
+/// 调用方用 WHERE 保证排序确实变了（`sort_order IS NOT <新值>`）
+pub const SQL_SET_SORT_UPDATED_AT: &str = "sort_updated_at = MAX(datetime('now', 'localtime'), \
+     COALESCE(datetime(COALESCE(sort_updated_at, updated_at), '+1 second'), ''))";
 
 /// 解析核心：带时区后缀的输入换算到 `tz` 的墙钟。抽出 `tz` 参数是为了让单测不依赖机器时区。
 fn parse_in_tz<Tz: TimeZone>(s: &str, default: DefaultTime, tz: &Tz) -> Option<NaiveDateTime> {
@@ -417,5 +417,34 @@ mod tests {
         assert!(at(2) >= before && at(2).len() == 19, "{}", at(2));
         assert!(at(3) >= before && at(3).len() == 19, "{}", at(3));
         assert_eq!(at(4), "2099-01-01 08:30:01");
+    }
+
+    /// 排序的版本接着它自己的旧版本走；还没有时接着记录的版本走
+    #[test]
+    fn sql_set_sort_updated_at_supersedes_the_version_the_order_had() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, updated_at TEXT NOT NULL, sort_updated_at TEXT);
+             INSERT INTO t VALUES (1, '2000-01-01 00:00:00', '2099-01-01 00:00:00'),
+                                  (2, '2099-01-01 00:00:00', NULL),
+                                  (3, '2099-01-01 00:00:00', '2000-01-01 00:00:00'),
+                                  (4, 'not a time', NULL);",
+        )
+        .unwrap();
+        let text = |sql: &str| -> String { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let before = text("SELECT datetime('now', 'localtime')");
+        conn.execute(&format!("UPDATE t SET {SQL_SET_SORT_UPDATED_AT}"), [])
+            .unwrap();
+        let after = text("SELECT datetime('now', 'localtime')");
+        let at = |id: i64| text(&format!("SELECT sort_updated_at FROM t WHERE id = {id}"));
+        assert_eq!(at(1), "2099-01-01 00:00:01");
+        assert_eq!(at(2), "2099-01-01 00:00:01");
+        for id in [3, 4] {
+            assert!(
+                (before.clone()..=after.clone()).contains(&at(id)),
+                "{}",
+                at(id)
+            );
+        }
     }
 }

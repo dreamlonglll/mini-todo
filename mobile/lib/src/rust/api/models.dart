@@ -44,6 +44,7 @@ class SubTask {
   final int sortOrder;
   final String createdAt;
   final String updatedAt;
+  final String? sortUpdatedAt;
 
   const SubTask({
     required this.id,
@@ -54,6 +55,7 @@ class SubTask {
     required this.sortOrder,
     required this.createdAt,
     required this.updatedAt,
+    this.sortUpdatedAt,
   });
 
   @override
@@ -65,7 +67,8 @@ class SubTask {
       completed.hashCode ^
       sortOrder.hashCode ^
       createdAt.hashCode ^
-      updatedAt.hashCode;
+      updatedAt.hashCode ^
+      sortUpdatedAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -79,7 +82,8 @@ class SubTask {
           completed == other.completed &&
           sortOrder == other.sortOrder &&
           createdAt == other.createdAt &&
-          updatedAt == other.updatedAt;
+          updatedAt == other.updatedAt &&
+          sortUpdatedAt == other.sortUpdatedAt;
 }
 
 class SyncReport {
@@ -244,6 +248,8 @@ class Todo {
   final int? repeatMonthDay;
   final PlatformInt64? listId;
   final String? listUpdatedAt;
+  final String? sortUpdatedAt;
+  final String? remindUpdatedAt;
   final List<SubTask> subtasks;
 
   const Todo({
@@ -268,6 +274,8 @@ class Todo {
     this.repeatMonthDay,
     this.listId,
     this.listUpdatedAt,
+    this.sortUpdatedAt,
+    this.remindUpdatedAt,
     required this.subtasks,
   });
 
@@ -294,6 +302,8 @@ class Todo {
       repeatMonthDay.hashCode ^
       listId.hashCode ^
       listUpdatedAt.hashCode ^
+      sortUpdatedAt.hashCode ^
+      remindUpdatedAt.hashCode ^
       subtasks.hashCode;
 
   @override
@@ -322,6 +332,8 @@ class Todo {
           repeatMonthDay == other.repeatMonthDay &&
           listId == other.listId &&
           listUpdatedAt == other.listUpdatedAt &&
+          sortUpdatedAt == other.sortUpdatedAt &&
+          remindUpdatedAt == other.remindUpdatedAt &&
           subtasks == other.subtasks;
 }
 

@@ -10,7 +10,7 @@ PC 端（`pc-gpui/`，GPUI 版，3.0 起是唯一的 PC 实现）的业务核心
   `reqwest::blocking`，**不能**在 tokio runtime 上下文里调用。
 - 错误类型沿用旧代码的 `String`（面向用户的中文提示），与旧版前端看到的文案一致。
 - 数据完全兼容旧版：同一数据目录（`db::paths`）、同一迁移（v1~v29；v30 起为 GPUI 版新增：v30 只加带默认值的收纳箱列，v31 多待办清单——
-  清单表、`todos.list_id` / `list_updated_at` 可空列、设备本地的窗口属性表）、同一同步文档（sync-data.json.gz；3.1 起多两个顶层键
+  清单表、`todos.list_id` / `list_updated_at` 可空列、设备本地的窗口属性表，v32 排序与提醒各自的版本——三个可空列）、同一同步文档（sync-data.json.gz；3.1 起多两个顶层键
   `todoLists` / `listTombstones`，旧版本经 extra 原样带回）、同一导出格式（4.1，兼容导入 3.0 / 4.0）、同一 settings 键。
 
 ## 目录
@@ -103,16 +103,16 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 
 | 项 | 说明 |
 |---|---|
-| `Database::new() -> Result<Database, String>` | 打开 `paths::db_path()`；有待执行迁移时先 `VACUUM INTO` 备份；迁移 v1~v31 |
+| `Database::new() -> Result<Database, String>` | 打开 `paths::db_path()`；有待执行迁移时先 `VACUUM INTO` 备份；迁移 v1~v32 |
 | `Database::open(path: &Path) -> Result<Database, String>` | 打开指定库（同上） |
 | `Database::schema_version_at_open() -> i32` | （新增）本次打开时、迁移**之前**的库结构版本：`0` = 全新的库（文件刚建 / 空文件 / 内存库），`< 31` = 3.0.x 及更早留下的库，`31` = 3.1.0-pre；app 的更新日志弹窗据此区分"新装"与"从哪个版本升上来"（`services::changelog`） |
 | `Database::with_connection(f)` / `with_transaction(f)` | 持锁执行；事务为 `BEGIN IMMEDIATE`，`Err` / panic 回滚 |
 | `Database::new_in_memory()` | 测试用（`cfg(test)` 或 feature `test-util`） |
-| `db::{Todo, SubTask, CreateTodoRequest, UpdateTodoRequest, CreateSubTaskRequest, UpdateSubTaskRequest, AppSettings, ExportData, WindowPosition, WindowSize, ScreenConfig, SaveScreenConfigRequest, Fence, FenceItem, UpdateFenceRequest, Tombstone, TodoList, ListTombstone}` | 模型（serde camelCase，与旧版 / cloud 一致）。`Todo.list_id: Option<i64>`（`None` = 归属未知，显示在默认清单，序列化时不写）与 `Todo.list_updated_at: Option<String>`（归属自己的版本，只给同步 / 导出用；归属未知时恒为 `None`） |
+| `db::{Todo, SubTask, CreateTodoRequest, UpdateTodoRequest, CreateSubTaskRequest, UpdateSubTaskRequest, AppSettings, ExportData, WindowPosition, WindowSize, ScreenConfig, SaveScreenConfigRequest, Fence, FenceItem, UpdateFenceRequest, Tombstone, TodoList, ListTombstone}` | 模型（serde camelCase，与旧版 / cloud 一致）。`Todo.list_id: Option<i64>`（`None` = 归属未知，显示在默认清单，序列化时不写）与 `Todo.list_updated_at: Option<String>`（归属自己的版本，只给同步 / 导出用；归属未知时恒为 `None`）；`Todo.sort_updated_at` / `remind_updated_at`、`SubTask.sort_updated_at`（排序、提醒自己的版本，契约 `sync-protocol.md` §3.3.1；只给同步用、不序列化，`None` = 跟着 `updated_at` 走） |
 | `db::{DEFAULT_WINDOW_BG_COLOR, DEFAULT_WINDOW_BG_ALPHA, DEFAULT_FENCE_BG_ALPHA}`、`DEFAULT_LIST_ID` / `DEFAULT_LIST_NAME` / `DEFAULT_LIST_CREATED_AT`（1 /「待办清单」/ `2000-01-01 00:00:00`）、`TODO_LIST_COLUMNS` / `todo_list_from_row` | 默认值 |
 | `db::paths::{app_data_dir, db_path, images_dir, is_safe_image_name, dev_data_dir_override, DEV_DATA_DIR_ENV}` | 数据目录（debug 构建可用 `MINI_TODO_DATA_DIR` 隔离）；app 的日志目录 / 单实例 / 自启判断也看 `dev_data_dir_override()` |
-| `db::time::{now_local, format_canonical, parse_local_datetime, parse_local_datetime_with, normalize_datetime, superseding, DefaultTime, CANONICAL_FORMAT, SQL_SET_UPDATED_AT, SQL_SET_LIST_UPDATED_AT, SQL_SET_LIST_UPDATED_AT_IF_MOVED}` | 统一时间格式 `YYYY-MM-DD HH:MM:SS`（界面解析 / 格式化也用它们，禁止手写） |
-| `db::settings_kv`、`db::sync_store`、`db::backup`、`db::migrations::LATEST_VERSION` | 设置键值（只在值变化时刷新 `updated_at`）、同步存储（含清单合并 / 墓碑与待办归属的字段级合并 `ListAssignment`）、备份、迁移 |
+| `db::time::{now_local, format_canonical, parse_local_datetime, parse_local_datetime_with, normalize_datetime, superseding, DefaultTime, CANONICAL_FORMAT, SQL_SET_UPDATED_AT, SQL_SET_LIST_UPDATED_AT, SQL_SET_SORT_UPDATED_AT}` | 统一时间格式 `YYYY-MM-DD HH:MM:SS`（界面解析 / 格式化也用它们，禁止手写） |
+| `db::settings_kv`、`db::sync_store`、`db::backup`、`db::migrations::LATEST_VERSION` | 设置键值（只在值变化时刷新 `updated_at`）、同步存储（含清单合并 / 墓碑、待办归属的字段级合并 `ListAssignment`、排序与提醒按各自的版本合并 `sync_store/field_groups.rs`）、备份、迁移 |
 
 ### `todo`
 
@@ -122,13 +122,13 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 | `get(db, id) -> R<Todo>` | 单条（含按 `sort_order, id` 排序的子任务）；不存在 `"待办不存在"` | `get_todo` |
 | `change_seq(db) -> R<i64>` | 本地变更计数（触发器维护，含清单），app 的 5s 轮询（`block_windows`），变了才 `list` | `get_change_seq` |
 | `create(db, &CreateTodoRequest) -> R<Todo>` | 时间规范化（仅日期：提醒 09:00 / 开始 00:00 / 截止 23:59），排在未完成最后；`list_id` 缺省写默认清单 1（新建总是已知，`list_updated_at` = 现在），指定的清单不存在报 `清单不存在`；id 由 `ids::new_id` 生成（不用 SQLite 自增，撞主键换 id 重试，绝不覆盖已有记录） | `create_todo` |
-| `update(db, id, &UpdateTodoRequest) -> R<Todo>` | 只改给出字段；`clear_*` 清空；改提醒重置 `notified`；只改提前量（与库里不同、不是重复提醒）且新的触发时刻还没到时也重置（与 cloud `PATCH /todos/:id` 同一规则）；`clear_repeat` 时没给 `notify_before` 才归零；`updated_at` 严格递增；`list_id: Some` 移到另一个清单（必须存在；清单真的变了才刷新 `list_updated_at`），`None` 不动归属（未知保持未知——界面只有用户真的改了清单才传 `Some`） | `update_todo` |
-| `move_to_list(db, id, list_id) -> R<Todo>` | 只改归属（行右键「移动到」）：`list_updated_at` 与 `updated_at` 都严格递增；存储的已是该清单时不改；未知时显式移动总会写成已知；`sort_order` 不变 | （新增） |
+| `update(db, id, &UpdateTodoRequest) -> R<Todo>` | 只改给出字段；`clear_*` 清空；改提醒重置 `notified`；只改提前量（与库里不同、不是重复提醒）且新的触发时刻还没到时也重置（与 cloud `PATCH /todos/:id` 同一规则）；`clear_repeat` 时没给 `notify_before` 才归零；版本按**实际变化**刷新（契约 `sync-protocol.md` §3.3.1）：排序、提醒、清单真的变了才刷新各自的版本，此外还有变化时 `updated_at` 严格递增，给出的值都与库里相同时什么都不写；`list_id: Some` 移到另一个清单（必须存在），`None` 不动归属（未知保持未知——界面只有用户真的改了清单才传 `Some`） | `update_todo` |
+| `move_to_list(db, id, list_id) -> R<Todo>` | 只改归属（行右键「移动到」）：只有 `list_updated_at` 严格递增，不动 `updated_at`；存储的已是该清单时不改；未知时显式移动总会写成已知；`sort_order` 不变 | （新增） |
 | `delete(db, id) -> R<()>` | 连带子任务，写墓碑 | `delete_todo` |
-| `reorder(db, &[i64]) -> R<()>` | 下标即 `sort_order`，只更新变化的行 | `reorder_todos` |
+| `reorder(db, &[i64]) -> R<()>` | 下标即 `sort_order`，只更新变化的行、只刷新它们的 `sort_updated_at`（不动 `updated_at`：否则本机还没同步的旧内容会盖掉别处刚改好的） | `reorder_todos` |
 | `reorder_subtasks(db, &[i64]) -> R<()>` | 同上 | `reorder_subtasks` |
 | `create_subtask(db, &CreateSubTaskRequest) -> R<SubTask>` | 排在最后；id 同 `create`（`ids::new_id`，撞主键换 id 重试） | `create_subtask` |
-| `update_subtask(db, id, &UpdateSubTaskRequest) -> R<SubTask>` | 只改给出字段 | `update_subtask` |
+| `update_subtask(db, id, &UpdateSubTaskRequest) -> R<SubTask>` | 只改给出字段；版本规则同 `update` | `update_subtask` |
 | `get_subtask(db, id) -> R<SubTask>` | | `get_subtask` |
 | `delete_subtask(db, id) -> R<()>` | 写墓碑 | `delete_subtask` |
 | `images_dir() -> R<PathBuf>` | 图片目录（创建后返回）；Markdown 里存 `minitodo-image://<文件名>` | `get_images_dir` |
@@ -158,7 +158,7 @@ PC 编辑窗口与手机编辑页共用的保存规则。界面加载完就从�
 | `get(db, id) -> R<TodoList>` | 不存在报 `清单不存在`（`LIST_NOT_FOUND`） |
 | `create(db, name) -> R<TodoList>` | 去首尾空白、1~50 字、不区分大小写不重名（`已有同名清单「<现有名称>」`）；排最后；id 由 `ids::insert_with_fresh_id` 生成 |
 | `rename(db, id, name) -> R<TodoList>` | 默认清单也可；名称没变不写库；空名报 `清单名称不能为空`（界面"空名恢复原名"） |
-| `delete(db, id) -> R<usize>` | 单事务：其下待办（含已完成）移到默认清单并刷新 `updated_at` / `list_updated_at`、写清单墓碑、删清单、删它的窗口记录并从日历筛选移出；返回移动的待办数。默认清单报 `默认清单不能删除`；归属未知的待办不动 |
+| `delete(db, id) -> R<usize>` | 单事务：其下待办（含已完成）移到默认清单并刷新 `list_updated_at`（不动 `updated_at`）、写清单墓碑、删清单、删它的窗口记录并从日历筛选移出；返回移动的待办数。默认清单报 `默认清单不能删除`；归属未知的待办不动 |
 | `todo_count(db, id) -> R<usize>` | 存储的 `list_id = id` 的待办数（含已完成，不含未知），删除确认框"N 项待办将移到「待办清单」"用 |
 | `effective_list_id(Option<i64>, &[TodoList]) -> i64` | 读侧兜底：未知（`None`）或清单不存在 → 1。列表 / 四象限 / 已完成 / 日历筛选的归属都用它 |
 | `normalize_name(&str) -> R<String>`、`names_conflict(a, b) -> bool`、`MAX_LIST_NAME_CHARS`、`LIST_NOT_FOUND` | 输入框预校验 / 常量 |
@@ -196,7 +196,7 @@ PC 编辑窗口与手机编辑页共用的保存规则。界面加载完就从�
 |---|---|---|
 | `EXPORT_VERSION = "4.1"` | 导出 / 同步文档版本（旧 PC 与 cloud 都不校验） | |
 | `export_json(db) -> R<String>` | pretty JSON（待办 + 子任务 + `AppSettings` + 顶层 `todoLists`（含默认清单））；归属未知的待办不写 `listId` / `listUpdatedAt`；清单墓碑与窗口属性不导出 | `export_data` |
-| `import_json(db, &str) -> R<()>` | 恢复备份语义：导入前备份到 `backups/`、单事务整体替换、保留原 id、消失的记录写墓碑、`updated_at` 刷新为导入时刻；兼容 3.0 / 4.0 / 4.1。4.1：清单同样按恢复语义（备份里没有的清单写清单墓碑并删除，默认清单始终保留、只取备份里的名字），缺 `listId` 的待办恢复成未知；3.0 / 4.0（没有 `todoLists`）：现有清单不动，待办写成具体的默认清单 1；已知归属的 `list_updated_at` = `superseding(now, 本机原来的版本)`。**成功后 app 刷新运行时偏好并重新加载** | `import_data` |
+| `import_json(db, &str) -> R<()>` | 恢复备份语义：导入前备份到 `backups/`、单事务整体替换、保留原 id、消失的记录写墓碑、`updated_at` 与排序 / 提醒的版本刷新为导入时刻；兼容 3.0 / 4.0 / 4.1。4.1：清单同样按恢复语义（备份里没有的清单写清单墓碑并删除，默认清单始终保留、只取备份里的名字），缺 `listId` 的待办恢复成未知；3.0 / 4.0（没有 `todoLists`）：现有清单不动，待办写成具体的默认清单 1；已知归属的 `list_updated_at` = `superseding(now, 本机原来的版本)`。**成功后 app 刷新运行时偏好并重新加载** | `import_data` |
 | `export_to_file(db, &Path) -> R<()>` | ZIP（内含 `data.json`，Deflated）；默认文件名由 app 生成 `mini-todo-backup-YYYY-MM-DD.zip` | `export_data_to_file` |
 | `import_from_file(db, &Path) -> R<()>` | `PK` 魔数区分 ZIP / JSON，再 `import_json` | `import_data_from_file`（以及旧前端"读 JSON 再 `import_data`"） |
 | `read_app_settings(&Connection) -> AppSettings` / `write_app_settings(&Connection, &AppSettings)` | 设置块读写（唯一来源） | |
@@ -212,7 +212,7 @@ PC 编辑窗口与手机编辑页共用的保存规则。界面加载完就从�
 | `test_connection(db, url, username, password: Option<&str>) -> R<bool>` | 密码为空用已保存的 | `webdav_test_connection` |
 | `enum SyncMode { Smart { full: bool }, ForcePull, ForcePush }` | `full: true` = 标题栏按钮 / 设置页"立即同步"（无条件 GET）；自动同步传 `false`（每第 10 轮自动无条件） | |
 | `run(db, SyncMode) -> R<SyncReport>` | 单同步互斥（`"同步正在进行中"`）；未配置 `"未配置 WebDAV 服务器"`；返回后见"旧事件 → 返回值"；图片没传完只记日志、不算失败，标记 `webdav_images_pending`（设备本地；键不存在 = 还没核对过，升级后第一次智能同步核对一次），之后每次智能同步补传，补上后带着一次文档上传 | `webdav_sync` / `webdav_force_pull` / `webdav_force_push` |
-| `SyncReport { status, last_sync_at, todos_*/subtasks_*/lists_* inserted/updated/deleted, records_skipped, images_uploaded/downloaded, settings_applied }`、`SyncReport::local_changed()`（含清单）/ `lists_changed()`、`SyncStatus { NoChanges, Pulled, Pushed, Merged }` | 结果（界面提示文案按旧 `utils/syncReport.ts`）；只采纳归属也计入 `todos_updated`（升级后第一次同步会学到存量待办的归属） | |
+| `SyncReport { status, last_sync_at, todos_*/subtasks_*/lists_* inserted/updated/deleted, records_skipped, images_uploaded/downloaded, settings_applied }`、`SyncReport::local_changed()`（含清单）/ `lists_changed()`、`SyncStatus { NoChanges, Pulled, Pushed, Merged }` | 结果（界面提示文案按旧 `utils/syncReport.ts`）；只采纳归属 / 排序 / 提醒也计入 `todos_updated` / `subtasks_updated`（升级后第一次同步会学到存量待办的归属）；内容相同、只有版本更新时存下来但不计 | |
 | `FULL_GET_EVERY = 10`、`SyncData`（`todo_lists` / `list_tombstones` 是显式字段，不进 `extra`） | 常量 / 同步文档结构 | |
 
 ### `settings`
@@ -289,7 +289,7 @@ deliver(&Reminder) -> Result<(), String>：
 | `Reminder::fire_time() -> Option<NaiveDateTime>` | 这一次的触发时刻 = `notify_at` − 提前量（与 `run_due` 的"到点"口径相同）；无法解析 / 提前量为负（SQLite 算不出、`run_due` 永不选中）时 `None` | |
 | `Upcoming { todo_id, title, body, fire_at }`、`upcoming(db, now, until, limit) -> R<Vec<Upcoming>>` | **手机端排程用，PC 不调用**。未完成、未通知、有 `notify_at` 的待办里 `now < 触发时刻 <= until` 的，按 (触发时刻, id) 排序取前 `limit` 个；非重复只有一次，重复从当前 `notify_at` 起按 `calc_next_occurrence` 逐步推进（与 PC 到点后推进出的是同一串时间，月重复缺锚点时以当前日为锚），每一次都扣提前量；重复类型未知时只有当前这一次。已到点的不在这里（归 `run_due`）。纯读取 | |
 | `enum NotificationKind { System, App }`、`notification_kind(db)` | 每轮重新读（`app` → App，其它 / 读失败 → System） | `get_notification_type` |
-| `run_due(db, &mut dyn FnMut(&Reminder) -> R<()>) -> R<()>` | 到期（扣除提前量）未完成未通知，按时间排序逐条投递；回调 `Ok` 才推进（重复 → 下一次，否则 `notified = 1`）；`Err` 只记日志、下一分钟重试；单条出错不影响其它 | `check_and_send_notifications` + `deliver` |
+| `run_due(db, &mut dyn FnMut(&Reminder) -> R<()>) -> R<()>` | 到期（扣除提前量）未完成未通知，按时间排序逐条投递；回调 `Ok` 才推进（重复 → 下一次，否则 `notified = 1`；投递期间提醒被改过、或已经标成已通知就跳过）；推进不刷新任何版本，只让 `local_seq` 加一；`Err` 只记日志、下一分钟重试；单条出错不影响其它 | `check_and_send_notifications` + `deliver` |
 | `catch_up_missed_repeats(db, deliver) -> R<()>` | 启动补发已过点的重复提醒 | 同名 |
 | `duration_until_next_minute(SystemTime) -> Duration` | 对齐整分钟 | `sleep_until_next_minute` |
 | `STARTUP_DELAY = 5s` | 首次检查前的等待 | |

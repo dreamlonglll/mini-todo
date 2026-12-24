@@ -92,7 +92,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// 运行时性能索引（幂等，不改变迁移版本号，兼容已升级到 v31 的存量库）。
+/// 运行时性能索引（幂等，不改变迁移版本号，兼容已升级到最新版本的存量库）。
 ///
 /// 提醒调度每分钟扫描 `completed = 0 AND notified = 0 AND notify_at IS NOT NULL`：
 /// 部分索引仅收录极少数待提醒记录，避免对历史已完成待办做全量扫描。
@@ -139,10 +139,11 @@ const MIGRATIONS: &[(i32, MigrationFn)] = &[
     (29, migration_v29),
     (30, migration_v30),
     (31, migration_v31),
+    (32, migration_v32),
 ];
 
 /// 最新迁移版本号（启动时可与 [`current_version`] 比较，判断是否有待执行迁移，例如迁移前备份）
-pub const LATEST_VERSION: i32 = 31;
+pub const LATEST_VERSION: i32 = 32;
 
 fn ensure_migrations_table(conn: &Connection) -> Result<()> {
     conn.execute(
@@ -178,6 +179,32 @@ pub(crate) fn run_migrations_to(conn: &Connection, target: i32) -> Result<()> {
             apply_migration(conn, version, migration)?;
         }
     }
+    Ok(())
+}
+
+/// 迁移 v32：排序与提醒各有自己的版本（字段组版本，契约 `.trellis/spec/backend/sync-protocol.md` §3.3.1）。
+///
+/// - `todos.sort_updated_at` / `subtasks.sort_updated_at`：`sort_order` 的版本；`todos.remind_updated_at`：提醒那组字段的版本。
+///   都可空，NULL = 没有版本、跟着记录的 `updated_at` 走。存量行不回填：回填成 `updated_at` 会把旧的排序 / 提醒说得比实际新，
+///   盖掉别处更新的。`ALTER TABLE` 不触发 `local_seq` 触发器，不算本地变更；旧版本按显式列读写，新建的行就是 NULL
+/// - 作废 WebDAV 基准 ETag：旧版本合并时只比较 `updatedAt`，"只有排序 / 提醒变了"的文档它看过却没采纳，基准已经记成那一份。
+///   升级后要重新看一遍全文，否则条件 GET 只会得到 304
+///
+/// 可以重跑（同 v31）
+fn migration_v32(conn: &Connection) -> Result<()> {
+    for (table, column) in [
+        ("todos", "sort_updated_at"),
+        ("todos", "remind_updated_at"),
+        ("subtasks", "sort_updated_at"),
+    ] {
+        if conn
+            .prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
+            .is_err()
+        {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+        }
+    }
+    crate::db::settings_kv::set_setting(conn, "webdav_remote_etag", "")?;
     Ok(())
 }
 
@@ -1329,7 +1356,7 @@ mod tests {
         run_migrations(&conn).expect("全新库迁移失败");
 
         assert_eq!(max_version(&conn), LATEST_VERSION);
-        assert_eq!(LATEST_VERSION, 31);
+        assert_eq!(LATEST_VERSION, 32);
         assert_eq!(
             MIGRATIONS.last().map(|(v, _)| *v),
             Some(LATEST_VERSION),
@@ -1847,7 +1874,7 @@ mod tests {
         let base = meta(&conn, "local_seq");
 
         migrate(&conn).expect("升级到 v31 失败");
-        assert_eq!(max_version(&conn), 31);
+        assert_eq!(max_version(&conn), LATEST_VERSION);
         assert_eq!(
             lists(&conn),
             vec![(
@@ -2018,13 +2045,13 @@ mod tests {
         conn.execute_batch(
             "UPDATE todo_lists SET name = '收件箱' WHERE id = 1;
              UPDATE window_prefs SET dark = 1 WHERE window_key = 'list:1';
-             DELETE FROM migrations WHERE version = 31;",
+             DELETE FROM migrations WHERE version >= 31;",
         )
         .unwrap();
         assert_eq!(max_version(&conn), 30);
 
         migrate(&conn).expect("重跑 v31 不应失败");
-        assert_eq!(max_version(&conn), 31);
+        assert_eq!(max_version(&conn), LATEST_VERSION);
         let rows = lists(&conn);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "收件箱", "种子不覆盖已有的默认清单");
@@ -2096,5 +2123,79 @@ mod tests {
             .unwrap();
         assert_eq!(keys, vec!["list:1".to_string()]);
         assert_eq!(meta(&conn, "local_seq"), base);
+    }
+
+    // ---- v32：排序与提醒各自的版本 ----
+
+    /// 全部待办与子任务的 (排序版本, 提醒版本)，子任务没有提醒
+    fn group_versions(conn: &Connection) -> Vec<(Option<String>, Option<String>)> {
+        conn.prepare(
+            "SELECT sort_updated_at, remind_updated_at FROM todos
+             UNION ALL SELECT sort_updated_at, NULL FROM subtasks",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_>>()
+        .unwrap()
+    }
+
+    /// v32：存量记录没有版本（不回填成 `updated_at`，那会把旧的排序 / 提醒说得比实际新），`updated_at` 不变；
+    /// 基准 ETag 作废（升级后第一次同步无条件 GET）；迁移不算本地变更
+    #[test]
+    fn v32_leaves_existing_records_without_group_versions() {
+        let conn = fresh_conn();
+        run_migrations_to(&conn, 31).expect("迁移到 v31 失败");
+        conn.execute_batch(
+            "INSERT INTO todos (id, title, sort_order, updated_at) VALUES (1, 'a', 3, '2026-05-01 10:00:00');
+             INSERT INTO subtasks (id, parent_id, title) VALUES (11, 1, 's');
+             UPDATE settings SET value = '\"v7\"' WHERE key = 'webdav_remote_etag';",
+        )
+        .unwrap();
+        let base = meta(&conn, "local_seq");
+
+        migrate(&conn).expect("升级到 v32 失败");
+        assert_eq!(max_version(&conn), LATEST_VERSION);
+        assert_eq!(group_versions(&conn), vec![(None, None), (None, None)]);
+        let row: (i64, String) = conn
+            .query_row("SELECT sort_order, updated_at FROM todos", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, (3, "2026-05-01 10:00:00".to_string()));
+        assert_eq!(setting_of(&conn, "webdav_remote_etag").as_deref(), Some(""));
+        assert_eq!(meta(&conn, "local_seq"), base);
+
+        // 旧版本打开新库：它按自己的显式列新建、修改，新列保持没有版本
+        conn.execute_batch(
+            "INSERT INTO todos (id, title) VALUES (2, 'b');
+             UPDATE todos SET sort_order = 9, updated_at = '2026-05-02 10:00:00' WHERE id = 1;",
+        )
+        .unwrap();
+        assert_eq!(group_versions(&conn), vec![(None, None); 3]);
+    }
+
+    /// v32 可以重跑（同 v31）：列已经在的库不报错，已有的版本不被清掉
+    #[test]
+    fn v32_reruns_cleanly_on_a_database_that_already_has_its_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).expect("迁移失败");
+        conn.execute_batch(
+            "INSERT INTO todos (id, title, sort_updated_at, remind_updated_at)
+                 VALUES (1, 'a', '2026-05-01 10:00:00', '2026-05-02 10:00:00');
+             DELETE FROM migrations WHERE version = 32;",
+        )
+        .unwrap();
+        assert_eq!(max_version(&conn), 31);
+
+        migrate(&conn).expect("重跑 v32 不应失败");
+        assert_eq!(max_version(&conn), 32);
+        assert_eq!(
+            group_versions(&conn),
+            vec![(
+                Some("2026-05-01 10:00:00".to_string()),
+                Some("2026-05-02 10:00:00".to_string())
+            )]
+        );
     }
 }

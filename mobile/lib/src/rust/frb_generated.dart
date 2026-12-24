@@ -1541,8 +1541,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SubTask dco_decode_sub_task(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 8)
-      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return SubTask(
       id: dco_decode_i_64(arr[0]),
       parentId: dco_decode_i_64(arr[1]),
@@ -1552,6 +1552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       sortOrder: dco_decode_i_32(arr[5]),
       createdAt: dco_decode_String(arr[6]),
       updatedAt: dco_decode_String(arr[7]),
+      sortUpdatedAt: dco_decode_opt_String(arr[8]),
     );
   }
 
@@ -1631,8 +1632,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Todo dco_decode_todo(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 22)
-      throw Exception('unexpected arr length: expect 22 but see ${arr.length}');
+    if (arr.length != 24)
+      throw Exception('unexpected arr length: expect 24 but see ${arr.length}');
     return Todo(
       id: dco_decode_i_64(arr[0]),
       title: dco_decode_String(arr[1]),
@@ -1655,7 +1656,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       repeatMonthDay: dco_decode_opt_box_autoadd_i_32(arr[18]),
       listId: dco_decode_opt_box_autoadd_i_64(arr[19]),
       listUpdatedAt: dco_decode_opt_String(arr[20]),
-      subtasks: dco_decode_list_sub_task(arr[21]),
+      sortUpdatedAt: dco_decode_opt_String(arr[21]),
+      remindUpdatedAt: dco_decode_opt_String(arr[22]),
+      subtasks: dco_decode_list_sub_task(arr[23]),
     );
   }
 
@@ -2072,6 +2075,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_sortOrder = sse_decode_i_32(deserializer);
     var var_createdAt = sse_decode_String(deserializer);
     var var_updatedAt = sse_decode_String(deserializer);
+    var var_sortUpdatedAt = sse_decode_opt_String(deserializer);
     return SubTask(
       id: var_id,
       parentId: var_parentId,
@@ -2081,6 +2085,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       sortOrder: var_sortOrder,
       createdAt: var_createdAt,
       updatedAt: var_updatedAt,
+      sortUpdatedAt: var_sortUpdatedAt,
     );
   }
 
@@ -2203,6 +2208,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_repeatMonthDay = sse_decode_opt_box_autoadd_i_32(deserializer);
     var var_listId = sse_decode_opt_box_autoadd_i_64(deserializer);
     var var_listUpdatedAt = sse_decode_opt_String(deserializer);
+    var var_sortUpdatedAt = sse_decode_opt_String(deserializer);
+    var var_remindUpdatedAt = sse_decode_opt_String(deserializer);
     var var_subtasks = sse_decode_list_sub_task(deserializer);
     return Todo(
       id: var_id,
@@ -2226,6 +2233,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       repeatMonthDay: var_repeatMonthDay,
       listId: var_listId,
       listUpdatedAt: var_listUpdatedAt,
+      sortUpdatedAt: var_sortUpdatedAt,
+      remindUpdatedAt: var_remindUpdatedAt,
       subtasks: var_subtasks,
     );
   }
@@ -2649,6 +2658,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.sortOrder, serializer);
     sse_encode_String(self.createdAt, serializer);
     sse_encode_String(self.updatedAt, serializer);
+    sse_encode_opt_String(self.sortUpdatedAt, serializer);
   }
 
   @protected
@@ -2732,6 +2742,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_i_32(self.repeatMonthDay, serializer);
     sse_encode_opt_box_autoadd_i_64(self.listId, serializer);
     sse_encode_opt_String(self.listUpdatedAt, serializer);
+    sse_encode_opt_String(self.sortUpdatedAt, serializer);
+    sse_encode_opt_String(self.remindUpdatedAt, serializer);
     sse_encode_list_sub_task(self.subtasks, serializer);
   }
 

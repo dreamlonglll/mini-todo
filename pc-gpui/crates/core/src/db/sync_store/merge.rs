@@ -1,8 +1,13 @@
 //! 行写入、记录级 LWW 合并、强制拉取/推送准备与本地快照读取。
 
+use super::field_groups::{
+    merge_subtask_groups, merge_todo_groups, outrank_subtask_groups, outrank_todo_groups,
+    same_subtask_content, same_todo_content,
+};
 use super::parse::{
-    load_assignments, normalize_list_lenient, normalize_todo_lenient, set_assignment, value_id,
-    value_subtasks, value_updated_at, with_assignment, ListAssignment, RemoteList, RemoteTodo,
+    load_assignments, normalize_list_lenient, normalize_todo_lenient, parse_remote_todos,
+    set_assignment, value_id, value_subtasks, value_updated_at, with_assignment, ListAssignment,
+    RemoteList, RemoteTodo,
 };
 use super::tombstones::{
     apply_list_tombstones_to_local, apply_tombstones_to_local, deletion_time, is_list_suppressed,
@@ -31,9 +36,10 @@ pub fn insert_todo_row(conn: &Connection, t: &Todo) -> Result<()> {
                             notify_at, notify_before, notified, completed,
                             sort_order, start_time, end_time, created_at, updated_at,
                             repeat_enabled, repeat_type, repeat_interval,
-                            repeat_weekdays, repeat_month_day, list_id, list_updated_at)
+                            repeat_weekdays, repeat_month_day, list_id, list_updated_at,
+                            sort_updated_at, remind_updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                 ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
     )?
     .execute(params![
         t.id,
@@ -57,6 +63,8 @@ pub fn insert_todo_row(conn: &Connection, t: &Todo) -> Result<()> {
         t.repeat_month_day,
         t.list_id,
         t.list_id.and(t.list_updated_at.as_deref()),
+        t.sort_updated_at,
+        t.remind_updated_at,
     ])?;
     Ok(())
 }
@@ -70,8 +78,8 @@ pub fn update_todo_row(conn: &Connection, t: &Todo) -> Result<()> {
             created_at = ?12, updated_at = ?13,
             repeat_enabled = ?14, repeat_type = ?15, repeat_interval = ?16,
             repeat_weekdays = ?17, repeat_month_day = ?18, list_id = ?19,
-            list_updated_at = ?20
-         WHERE id = ?21",
+            list_updated_at = ?20, sort_updated_at = ?21, remind_updated_at = ?22
+         WHERE id = ?23",
     )?
     .execute(params![
         t.title,
@@ -94,6 +102,8 @@ pub fn update_todo_row(conn: &Connection, t: &Todo) -> Result<()> {
         t.repeat_month_day,
         t.list_id,
         t.list_id.and(t.list_updated_at.as_deref()),
+        t.sort_updated_at,
+        t.remind_updated_at,
         t.id,
     ])?;
     Ok(())
@@ -102,8 +112,8 @@ pub fn update_todo_row(conn: &Connection, t: &Todo) -> Result<()> {
 pub fn insert_subtask_row(conn: &Connection, s: &SubTask) -> Result<()> {
     conn.prepare_cached(
         "INSERT INTO subtasks (id, parent_id, title, content, completed,
-                               sort_order, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                               sort_order, created_at, updated_at, sort_updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )?
     .execute(params![
         s.id,
@@ -114,6 +124,7 @@ pub fn insert_subtask_row(conn: &Connection, s: &SubTask) -> Result<()> {
         s.sort_order,
         s.created_at,
         s.updated_at,
+        s.sort_updated_at,
     ])?;
     Ok(())
 }
@@ -122,8 +133,8 @@ pub fn update_subtask_row(conn: &Connection, s: &SubTask) -> Result<()> {
     conn.prepare_cached(
         "UPDATE subtasks SET
             parent_id = ?1, title = ?2, content = ?3, completed = ?4,
-            sort_order = ?5, created_at = ?6, updated_at = ?7
-         WHERE id = ?8",
+            sort_order = ?5, created_at = ?6, updated_at = ?7, sort_updated_at = ?8
+         WHERE id = ?9",
     )?
     .execute(params![
         s.parent_id,
@@ -133,9 +144,24 @@ pub fn update_subtask_row(conn: &Connection, s: &SubTask) -> Result<()> {
         s.sort_order,
         s.created_at,
         s.updated_at,
+        s.sort_updated_at,
         s.id,
     ])?;
     Ok(())
+}
+
+pub(crate) fn load_todo_row(conn: &Connection, id: i64) -> Result<Option<Todo>> {
+    conn.prepare_cached(&format!("SELECT {TODO_COLUMNS} FROM todos WHERE id = ?1"))?
+        .query_row([id], todo_from_row)
+        .optional()
+}
+
+pub(crate) fn load_subtask_row(conn: &Connection, id: i64) -> Result<Option<SubTask>> {
+    conn.prepare_cached(&format!(
+        "SELECT {SUBTASK_COLUMNS} FROM subtasks WHERE id = ?1"
+    ))?
+    .query_row([id], subtask_from_row)
+    .optional()
 }
 
 pub fn insert_list_row(conn: &Connection, l: &TodoList) -> Result<()> {
@@ -242,33 +268,12 @@ where
     }
 }
 
-fn local_updated_at(conn: &Connection, kind: EntityKind, id: i64) -> Result<Option<String>> {
-    let sql = match kind {
-        EntityKind::Todo => "SELECT updated_at FROM todos WHERE id = ?1",
-        EntityKind::Subtask => "SELECT updated_at FROM subtasks WHERE id = ?1",
-    };
-    conn.prepare_cached(sql)?
-        .query_row([id], |r| r.get(0))
-        .optional()
-}
-
 fn todo_exists(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM todos WHERE id = ?1")?
         .query_row([id], |_| Ok(()))
         .optional()?
         .is_some())
-}
-
-/// 本地待办当前的 (updated_at, 归属)
-fn local_todo_version(conn: &Connection, id: i64) -> Result<Option<(String, ListAssignment)>> {
-    conn.prepare_cached("SELECT updated_at, list_id, list_updated_at FROM todos WHERE id = ?1")?
-        .query_row([id], |r| {
-            let list_id: Option<i64> = r.get(1)?;
-            let at: Option<String> = r.get(2)?;
-            Ok((r.get(0)?, ListAssignment::new(list_id, at.as_deref())))
-        })
-        .optional()
 }
 
 /// K3 记录级合并：把远端待办 / 子任务 / 墓碑合并进本地（调用方提供事务）。
@@ -281,9 +286,12 @@ fn local_todo_version(conn: &Connection, id: i64) -> Result<Option<(String, List
 /// 5. 无法识别 / 无法落库的远端记录跳过并计数，不影响其它记录
 /// 6. 待办的清单归属（契约 §13，字段级 LWW，取代 §12 的规则 2 / 3）：记录级结果照上面判定；结果记录存在时，它的归属取
 ///    所有可见版本里最新的一个（[`ListAssignment`]）——本地合并前的版本（在第 2 步之前读出：哪怕它被墓碑删掉、又被
-///    远端更新的编辑救回来，F2）与远端版本（哪怕它被墓碑压制，F4）；墓碑不影响归属。畸形的远端记录不参与（F6）。
-///    只改归属时不改 `updated_at`，计入 `todos_updated`（本地数据变了，界面要刷新）；它让 `local_seq` 加一，但本次
-///    同步收尾时 `synced_seq` 取合并之后的值，不会因此多上传一次
+///    远端更新的编辑救回来，F2）与远端版本（哪怕它被墓碑压制，F4）；墓碑不影响归属。畸形的远端记录不参与（F6）
+/// 7. 排序与提醒（契约 `sync-protocol.md` §3.3.1）：两边的记录都还在时各按自己的版本解，覆盖到记录级胜出的那一份上；
+///    被墓碑删掉的本地版本、被墓碑压制的远端版本、畸形的远端记录都不参与
+///
+/// 只改归属 / 排序 / 提醒时不改 `updated_at`，内容变了就计入 `todos_updated` / `subtasks_updated`（界面要刷新）；写库让
+/// `local_seq` 加一，但本次同步收尾时 `synced_seq` 取合并之后的值，不会因此多上传一次
 pub fn merge_remote(
     tx: &mut Transaction<'_>,
     remote: &[RemoteTodo],
@@ -322,46 +330,49 @@ pub fn merge_remote(
         match &rt.todo {
             Some(todo) => {
                 let label = format!("todo#{todo_id}");
-                let current = local_todo_version(tx, todo_id)?;
+                let suppressed = is_suppressed(&tombs, EntityKind::Todo, todo_id, &todo.updated_at);
+                let current = load_todo_row(tx, todo_id)?;
                 // 所有可见版本里最新的归属：远端版本、本地合并前的版本、本地当前版本（墓碑不影响；当前版本只在远端数组里
                 // 同一 id 出现多次时与合并前不同，带上它保证不会退回更旧的归属）
                 let mut best = ListAssignment::of(todo);
                 if let Some(local) = before.get(&todo_id) {
                     best = local.clone().newest(best);
                 }
-                if let Some((_, assignment)) = &current {
-                    best = assignment.clone().newest(best);
+                if let Some(local) = &current {
+                    best = ListAssignment::of(local).newest(best);
                 }
-                if !is_suppressed(&tombs, EntityKind::Todo, todo_id, &todo.updated_at) {
-                    match current {
-                        // 本地没有（或刚被墓碑删掉、被远端更新的编辑救回来）：以远端 id 插入，归属取最新的
-                        None => {
-                            let incoming = with_assignment(todo, &best);
-                            if write_record(tx, &label, |c| insert_todo_row(c, &incoming))? {
-                                stats.todos_inserted += 1;
-                            } else {
-                                stats.records_skipped += 1;
-                            }
-                        }
-                        Some((local_at, _)) if todo.updated_at > local_at => {
-                            let incoming = with_assignment(todo, &best);
-                            if write_record(tx, &label, |c| update_todo_row(c, &incoming))? {
-                                stats.todos_updated += 1;
-                            } else {
-                                stats.records_skipped += 1;
-                            }
-                        }
-                        // 平局 / 本地较新：记录不动，只按需采纳更新的归属（不改 updated_at）
-                        Some((_, assignment)) => {
-                            if best != assignment && set_assignment(tx, todo_id, &best)? {
-                                stats.todos_updated += 1;
-                            }
+                match current {
+                    None if suppressed => {}
+                    // 本地没有（或刚被墓碑删掉、被远端更新的编辑救回来）：以远端 id 插入，归属取最新的
+                    None => {
+                        let incoming = with_assignment(todo, &best);
+                        if write_record(tx, &label, |c| insert_todo_row(c, &incoming))? {
+                            stats.todos_inserted += 1;
+                        } else {
+                            stats.records_skipped += 1;
                         }
                     }
-                } else if let Some((_, assignment)) = current {
-                    // 远端版本被墓碑压制、本地记录还在（删除后又编辑过）：记录不动，归属照样取最新的（F4）
-                    if best != assignment && set_assignment(tx, todo_id, &best)? {
-                        stats.todos_updated += 1;
+                    Some(local) => {
+                        let merged = if suppressed {
+                            // 远端版本被墓碑压制、本地记录还在（删除后又编辑过）：记录不动，归属照样取最新的（F4）
+                            with_assignment(&local, &best)
+                        } else {
+                            // 平局保留本地
+                            let winner = if todo.updated_at > local.updated_at {
+                                todo
+                            } else {
+                                &local
+                            };
+                            with_assignment(&merge_todo_groups(&local, todo, winner), &best)
+                        };
+                        if merged != local {
+                            if write_record(tx, &label, |c| update_todo_row(c, &merged))? {
+                                stats.todos_updated +=
+                                    u32::from(!same_todo_content(&merged, &local));
+                            } else {
+                                stats.records_skipped += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -403,24 +414,31 @@ pub fn merge_remote(
                 }
                 continue;
             }
-            match local_updated_at(tx, EntityKind::Subtask, sub.id)? {
+            let label = format!("subtask#{}", sub.id);
+            match load_subtask_row(tx, sub.id)? {
                 None => {
-                    let label = format!("subtask#{}", sub.id);
                     if write_record(tx, &label, |c| insert_subtask_row(c, sub))? {
                         stats.subtasks_inserted += 1;
                     } else {
                         stats.records_skipped += 1;
                     }
                 }
-                Some(local) if sub.updated_at > local => {
-                    let label = format!("subtask#{}", sub.id);
-                    if write_record(tx, &label, |c| update_subtask_row(c, sub))? {
-                        stats.subtasks_updated += 1;
+                Some(local) => {
+                    let winner = if sub.updated_at > local.updated_at {
+                        sub
                     } else {
-                        stats.records_skipped += 1;
+                        &local
+                    };
+                    let merged = merge_subtask_groups(&local, sub, winner);
+                    if merged != local {
+                        if write_record(tx, &label, |c| update_subtask_row(c, &merged))? {
+                            stats.subtasks_updated +=
+                                u32::from(!same_subtask_content(&merged, &local));
+                        } else {
+                            stats.records_skipped += 1;
+                        }
                     }
                 }
-                Some(_) => {}
             }
         }
     }
@@ -505,16 +523,6 @@ pub fn merge_remote_lists(
     Ok(stats)
 }
 
-fn load_todo_row(conn: &Connection, id: i64) -> Result<Option<Todo>> {
-    let sql = format!("SELECT {} FROM todos WHERE id = ?1", TODO_COLUMNS);
-    conn.query_row(&sql, [id], todo_from_row).optional()
-}
-
-fn load_subtask_row(conn: &Connection, id: i64) -> Result<Option<SubTask>> {
-    let sql = format!("SELECT {} FROM subtasks WHERE id = ?1", SUBTASK_COLUMNS);
-    conn.query_row(&sql, [id], subtask_from_row).optional()
-}
-
 fn all_ids(conn: &Connection, table: &str) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(&format!("SELECT id FROM {table}"))?;
     let rows = stmt.query_map([], |r| r.get(0))?;
@@ -527,6 +535,7 @@ fn all_ids(conn: &Connection, table: &str) -> Result<Vec<i64>> {
 /// - 删除本地独有的待办 / 子任务（不生成墓碑）
 /// - 远端记录无条件覆盖本地（被远端自身墓碑压制的除外）；远端待办没有 `listId`（归属未知）时保留本地已知的归属
 ///   （`listId` 与 `listUpdatedAt` 一起），远端已知时连同它的 `listUpdatedAt` 照搬
+/// - 排序、提醒连同远端的版本一起照搬；远端没有章就是没有版本（本机原来的版本不留，它说的是被覆盖掉的那份内容）
 /// - 无法识别的远端记录跳过计数；同 id 的本地记录保留（无法用看不懂的版本替换）
 pub fn force_pull_replace(
     tx: &mut Transaction<'_>,
@@ -604,7 +613,7 @@ pub fn force_pull_replace(
                     }
                     Some(local) if &local != incoming => {
                         if write_record(tx, &label, |c| update_todo_row(c, incoming))? {
-                            stats.todos_updated += 1;
+                            stats.todos_updated += u32::from(!same_todo_content(&local, incoming));
                         } else {
                             stats.records_skipped += 1;
                         }
@@ -649,7 +658,7 @@ pub fn force_pull_replace(
                 Some(local) if &local != sub => {
                     let label = format!("subtask#{}", sub.id);
                     if write_record(tx, &label, |c| update_subtask_row(c, sub))? {
-                        stats.subtasks_updated += 1;
+                        stats.subtasks_updated += u32::from(!same_subtask_content(&local, sub));
                     } else {
                         stats.records_skipped += 1;
                     }
@@ -744,6 +753,7 @@ pub fn force_pull_replace_lists(
 /// - 待办的清单归属（契约 §13）：本机未知、远端已知 → 采纳远端的归属（本机没有意见，"本地覆盖远端"不该丢掉它）；
 ///   本机已知、远端的更新 → 把本机归属的版本推到"至少 now、且严格晚于远端那个版本"，让本机的归属胜出。
 ///   畸形的远端记录不参与
+/// - 排序、提醒（契约 `sync-protocol.md` §3.3.1）：远端那一版会赢的，把本机这一组的版本推到它之后（[`outrank_todo_groups`]）
 ///
 /// 返回被推进 updated_at 的记录数。
 pub fn force_push_prepare(
@@ -840,6 +850,24 @@ pub fn force_push_prepare(
         )? as u32;
         // 本地若有同键墓碑（理论上不会），一并清掉，免得自己压制自己
         remove_tombstone(tx, kind, id)?;
+    }
+
+    // 字段组的输赢要看记录版本，所以在上面推进完之后再比
+    for rt in parse_remote_todos(remote_todos) {
+        if let Some(remote) = &rt.todo {
+            if let Some(mut local) = load_todo_row(tx, remote.id)? {
+                if outrank_todo_groups(&mut local, remote, now) {
+                    update_todo_row(tx, &local)?;
+                }
+            }
+        }
+        for remote in rt.subtasks.iter().filter_map(|rs| rs.subtask.as_ref()) {
+            if let Some(mut local) = load_subtask_row(tx, remote.id)? {
+                if outrank_subtask_groups(&mut local, remote, now) {
+                    update_subtask_row(tx, &local)?;
+                }
+            }
+        }
     }
     Ok(bumped)
 }

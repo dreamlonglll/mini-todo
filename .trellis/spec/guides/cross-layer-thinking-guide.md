@@ -173,7 +173,8 @@ touching either side. This section explains the traps that made those rules nece
 ### Building blocks
 
 1. **Per-record LWW on `updated_at`**, ties keep the local version, and **strictly increasing
-   versions** for local writes: `updated_at = max(now, previous + 1s)`.
+   versions** for local writes: `updated_at = max(now, previous + 1s)`. Fields written on their own (list
+   assignment, order, reminder) carry versions of their own — see Trap 6.
 2. **Read-merge-write**: every push GETs the remote first, merges, then PUTs with `If-Match` on an
    opaque ETag (or no precondition when none is known). 412 → wait ≥ 1.1 s → GET → merge → PUT.
 3. **Tombstones inside the blob** (`tombstones: [{entityType, entityId, deletedAt}]`), union-merged,
@@ -206,9 +207,9 @@ is metadata and never compared.
 Edit a record twice within one second: the other writer pulls version 1, version 2 carries the same
 timestamp, and "tie keeps local" makes the other writer keep version 1 forever (found by e2e S05 on
 nginx). The same happens when the version being replaced came from a device whose clock runs
-ahead. Fix: every local write sets `updated_at = max(now, previous + 1s)` (PC `db::time::superseding`
-/ `SQL_SET_UPDATED_AT`, cloud `time::bump_updated_at`). cloud additionally skips the bump (and the
-push) for a PATCH that changes nothing.
+ahead. Fix: every local write sets the version it bumps to `max(now, previous + 1s)` (PC `db::time::superseding`
+/ `SQL_SET_UPDATED_AT`, cloud `time::bump_updated_at`). Both skip the bump (and the push) for an update
+that changes nothing.
 
 ### Trap 3: WebDAV servers disagree on preconditions — date-based ones are unusable
 
@@ -248,12 +249,21 @@ inserts it again. So tombstones live in the blob, both sides union them, and a "
 local" operation (PC `SyncMode::ForcePush`) must write tombstones for every remote-only record —
 otherwise the other writer merges them straight back.
 
+### Trap 6: One version per record lets a narrow write overwrite everything else
+
+A reminder that fires, "move to top", dragging and moving to another list change one or two fields. When
+they bumped the record's `updated_at`, the device's *stale* title and description became "newer" too and
+silently replaced what another device had just synced. Such fields need a version of their own, merged
+separately from the record, and the write must leave `updated_at` alone: `listUpdatedAt` for the list
+assignment, `sortStamp` / `remindStamp` for order and reminder (spec §3.3.1). Before adding a write path,
+ask which fields it changes and whether a stale copy of all the others may win because of it.
+
 ### Per-record conflict matrix
 
 | Local | Remote | Action |
 |---|---|---|
 | present, `local.updatedAt >= remote.updatedAt` | present | keep local |
-| present, `local.updatedAt < remote.updatedAt` | present | overwrite with remote (all fields, keep remote `updatedAt`) |
+| present, `local.updatedAt < remote.updatedAt` | present | overwrite with remote (keep remote `updatedAt`), except fields with versions of their own (Trap 6) |
 | absent | present, no covering tombstone | INSERT remote with its id |
 | present | absent | keep local (union) |
 | any | tombstone with `deletedAt >= record.updatedAt` (either side) | delete / suppress; a todo tombstone takes its subtasks |

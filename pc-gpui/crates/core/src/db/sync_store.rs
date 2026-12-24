@@ -3,7 +3,8 @@
 //! - `sync_meta`：本地变更计数 `local_seq`（触发器递增）与最近一次成功同步时的 `synced_seq`
 //! - `tombstones`：删除墓碑，30 天保留；`list_tombstones`：清单删除墓碑，永不过期（契约 §13-10）
 //! - 远端记录合并：记录级 LWW（平局保留本地）+ 墓碑压制 + 并集，**没有**"缺席即删除"；
-//!   待办的清单归属另按 `(listId, listUpdatedAt)` 做字段级 LWW（[`ListAssignment`]，契约 §13）
+//!   待办的清单归属另按 `(listId, listUpdatedAt)` 做字段级 LWW（[`ListAssignment`]，契约 §13），
+//!   排序与提醒各按自己的版本合并（`field_groups`，契约 `sync-protocol.md` §3.3.1）
 //! - 强制拉取 / 强制推送的本地侧操作
 //! - 本地快照（一次查询待办、一次查询子任务，无 N+1）
 //!
@@ -11,18 +12,24 @@
 
 use rusqlite::{Connection, OptionalExtension, Result};
 
+mod field_groups;
 mod merge;
 mod parse;
 #[cfg(test)]
 mod tests;
 mod tombstones;
 
+pub(crate) use field_groups::{
+    settle_subtask_versions, settle_todo_versions, subtask_groups_need_upload,
+    todo_groups_need_upload, todo_to_value,
+};
 pub use merge::{
     force_pull_replace, force_pull_replace_lists, force_push_prepare, force_push_prepare_lists,
     insert_list_row, insert_subtask_row, insert_todo_row, load_lists, load_todos_with_subtasks,
     local_records, merge_remote, merge_remote_lists, retention_cutoff, update_list_row,
     update_subtask_row, update_todo_row, LocalRecords, MergeStats,
 };
+pub(crate) use merge::{load_subtask_row, load_todo_row};
 pub use parse::{
     normalize_list, normalize_list_lenient, normalize_subtask, normalize_todo,
     normalize_todo_lenient, parse_list_tombstone, parse_remote_lists, parse_remote_todos,

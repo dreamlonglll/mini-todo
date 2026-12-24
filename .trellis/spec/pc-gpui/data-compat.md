@@ -32,7 +32,7 @@
 | 项 | 事实 | 后果 / 注意 |
 |---|---|---|
 | 应用身份 | 同一个 bundle id `com.tauri-app.mini-todo`、同名 `mini-todo.app` / 可执行文件 `mini-todo`（`scripts/macos/bundle.sh`） | 拖进「应用程序」直接替换旧版；通知授权与显示设置挂在同一个 bundle id 上（2.5.0 用已弃用的 `NSUserNotificationCenter`，新版用 `UNUserNotificationCenter`，升级后第一次提醒是否还会请求授权未经验证）；LaunchServices 认为是同一个应用 |
-| 数据目录 | 同一个 `~/Library/Application Support/mini-todo/`（core `db/paths.rs` 与 2.5.0 都是 `dirs::data_local_dir()/mini-todo`，`dirs` 5） | 升级即沿用全部数据；首次打开时迁移 v29~v31（2.5.0 是 v28）。v29 / v30 的收纳箱表在 3.0.2-pre 的 mac 版上建了但不用，之后的版本 mac 也有收纳箱、开始读写它们（见下一行）。装回 2.5.0 时它打开 v31 库只记警告、照常运行（规则同 §3 第一行；清单见 §3.1） |
+| 数据目录 | 同一个 `~/Library/Application Support/mini-todo/`（core `db/paths.rs` 与 2.5.0 都是 `dirs::data_local_dir()/mini-todo`，`dirs` 5） | 升级即沿用全部数据；首次打开时执行 v29 及之后的迁移（2.5.0 是 v28）。v29 / v30 的收纳箱表在 3.0.2-pre 的 mac 版上建了但不用，之后的版本 mac 也有收纳箱、开始读写它们（见下一行）。装回 2.5.0 时它打开新版本的库只记警告、照常运行（规则同 §3 第一行；清单见 §3.1，排序与提醒的版本见 §3.3） |
 | 桌面收纳箱（3.0.3-pre 起 mac 也有） | 收纳根目录 `~/MiniTodo收纳箱/<名称>/`（不在数据目录里，2.5.0 没有这个名字，不是"沿用"的名字）；`fences` / `fence_items` / `fence_layouts` 与 `fence_onedrive_notice_shown` 同 Windows，是设备本地数据、不导出不同步；几何同清单 / 日历窗口的物理像素口径（全局点 × 统一系数），屏幕组合 ID 同 `screen_configs` | 装回 3.0.2-pre（mac 上不恢复收纳箱、菜单栏图标没有入口）或 2.5.0（不认这些表）时收纳箱不显示，文件都还在 `~/MiniTodo收纳箱/` 里、可在访达里找回；再升级回来照常恢复。混用缩放下统一系数随显示器组合变化，没有当前组合记录时"最近一次位置"会按新系数解释（被夹回工作区，与清单窗口同性质） |
 | 日志 | 同一个 `~/Library/Logs/com.tauri-app.mini-todo/mini-todo.log`（2.5.0 tauri-plugin-log `LogDir`） | 与 Windows / Linux 的 `<data_local_dir>/com.tauri-app.mini-todo/logs/` 口径不同（mac 没有 `logs` 子目录、不在数据目录旁边），`services/logging.rs` 按平台分支；开发隔离时三个平台都是 `<MINI_TODO_DATA_DIR>/logs` |
 | 单实例 | 同一个 Unix socket `/tmp/com_tauri_app_mini_todo_si.sock`、同一消息格式（`<cwd>\0\0<args 以 \0 连接>`） | 新旧两版互相识别，不会同时打开同一个库；只删自己绑定的那个 socket 文件（按文件身份判断），不会误删另一个实例新建的 |
@@ -54,7 +54,7 @@
 | 数据库迁移 | 只追加新版本号（`db/migrations.rs` 的迁移表 + `LATEST_VERSION`），不改已发布的迁移；新结构对旧程序无害（加表 / 加有默认值的列，不删不改旧程序会读写的列） | 迁移器只跑"高于当前版本"的迁移、没有降级：旧程序打开新库只记一条警告、按现状继续运行（`db/connection.rs`），在它不认识的结构上读写 |
 | settings 键 | `AppSettings`（`#[serde(default)]`）、`data::read_app_settings` / `write_app_settings`；需要跨设备同步的再加进 `db::settings_kv::SYNCED_SETTING_KEYS`；设备本地键按 `backend/sync-protocol.md` §3.6 登记 | 不认识新键的一方上传设置块时丢掉它，其它设备随后按 `settingsUpdatedAt` LWW 把它恢复成默认值 |
 | `todos` / `subtasks` 字段 | `db/models.rs`（`#[serde(default)]`）、`sync_store` 行读写、`data.rs` 导入导出一起改；cloud `src/model.rs` 的 `TODO_FIELDS` / `SUBTASK_FIELDS` 同步加（`listId` 已加） | PC 用强类型模型反序列化，旧版本合并 / 上传时丢掉新字段；cloud 拒绝含新字段的写入（400） |
-| 旧版本不认识的新记录字段 | 旧版本按自己的本地版本重新序列化**全部**记录、丢掉新字段（平局保留它自己的版本）。所以这类字段的"缺失"要当作**未知**而不是默认值：合并时未知不覆盖已知、远端已知时采纳，存储上要能表达未知（`listId` → `todos.list_id` 可空）；需要跨版本收敛的再给它自己的版本（`listUpdatedAt`，字段级 LWW） | 缺失当默认值：先跑旧版本、后升级的设备永远学不到真实值，之后一上传又把文档里的值全改成默认值，各端分叉 |
+| 旧版本不认识的新记录字段 | 旧版本按自己的本地版本重新序列化**全部**记录、丢掉新字段（平局保留它自己的版本）。所以这类字段的"缺失"要当作**未知**而不是默认值：合并时未知不覆盖已知、远端已知时采纳，存储上要能表达未知（`listId` → `todos.list_id` 可空）；需要跨版本收敛的再给它自己的版本（`listUpdatedAt`，字段级 LWW；排序与提醒见 §3.3） | 缺失当默认值：先跑旧版本、后升级的设备永远学不到真实值，之后一上传又把文档里的值全改成默认值，各端分叉 |
 | 新建同步记录（待办 / 子任务 / 清单）的 id | 一律 `ids::new_id`（毫秒 × 1000 + 随机），普通 INSERT + `ids::insert_with_fresh_id`（撞主键换 id 重试）；一个事务里连续新建多条用 `ids::batch_id_generator`；与 cloud 同一算法（共享 `mini_todo_protocol::ids`）。**不要**用 SQLite 自增 / `last_insert_rowid` 当新记录的 id。消费方按 i64 处理（≤ 2^53 − 1，**放不进** 32 位整数） | 两台设备在两次同步之间各建一条、拿到同一个 id：记录级 LWW 把它们当成同一条的两个版本，较旧的一条静默丢失（§3.2） |
 | 同步文档新顶层键 | 显式声明成 `SyncData` 字段（`#[serde(default)]`，**不**放进 `extra`），每次上传都写出；旧版本经自己的 `extra` 原样带回；需要删除语义的新实体用独立墓碑键（`listTombstones`），不进共用 `tombstones` | 放进 `tombstones`：旧版本 `parse_tombstone` 丢弃未知 `entityType`、按本地表重建，旧设备同步一次就抹掉墓碑，被删的实体随后复活 |
 | 同步 / 合并 / 时间 / 墓碑规则 | core 与 cloud 两处一致（`backend/sync-protocol.md` 的每条规则对两边都成立） | 两个写入方对同一文档得出不同结果，数据丢失或"复活" |
@@ -115,6 +115,21 @@ SQLite 自增，改成与清单、cloud 相同的 `ids::new_id`（见 §3 表中
   时间型 id 大致按时间递增、比旧的小 id 大，次序含义不变
 - 收纳箱（`fences` / `fence_items`）是设备本地数据、不同步，仍用自增，不受影响
 
+### 3.3 排序与提醒的版本与旧版本（≤ 3.3.3 的 PC / ≤ 3.2.3 的手机 / 旧 cloud）
+
+3.3.3 之后（迁移 v32）排序与提醒各有自己的版本，提醒到点、置顶、拖动排序、移动清单不再刷新整条记录的 `updatedAt`。规则、与旧版本一起同步时的
+表现、已知限制都在 `backend/sync-protocol.md` §3.3.1，这里只记库与文件层面的事实：
+
+- **迁移 v32**：`todos.sort_updated_at` / `todos.remind_updated_at`、`subtasks.sort_updated_at` 三个可空列，不回填（`NULL` = 没有版本，跟着
+  `updated_at` 走），清空基准 ETag；不算本地变更，升级本身不触发上传（测试 `v32_leaves_existing_records_without_group_versions`、
+  `the_first_sync_after_upgrading_learns_what_the_old_version_ignored`）
+- **旧版本打开 v32 库**：只记警告照常运行；它按显式列读写，不碰这三列
+- **降级后再升级回来**：旧程序改排序 / 提醒时三列还停在旧的版本上。这次修改同步过就没有影响；**还没同步就升级回来**的话，它可能输给远端原来的
+  内容或别处期间的修改——已知限制，只影响降级期间改过、又没来得及同步的排序与提醒
+- **章只在同步文档里**：`sortStamp` / `remindStamp` 由新版本上传时按当前字段现算；旧版 PC / 手机重新序列化时丢掉、旧 cloud 原样留着，两种都认得出来
+- **导出格式不变**：备份里没有这些版本（`EXPORT_VERSION` 仍是 `4.1`，旧版本照常导入）；导入按"恢复备份"，三个版本都是导入时刻
+  （测试 `importing_a_backup_wins_over_newer_groups`）
+
 ---
 
 ## 4. 自查命令
@@ -146,7 +161,7 @@ pub struct Todo { /* … */ pub estimate_minutes: Option<i64> }
 ### Correct — 一个提交里走完整条链
 
 ```text
-db/migrations.rs        (32, migration_v32) + LATEST_VERSION = 32（ALTER TABLE todos ADD COLUMN … DEFAULT …）
+db/migrations.rs        (N, migration_vN) + LATEST_VERSION = N（ALTER TABLE todos ADD COLUMN … DEFAULT …）
 db/models.rs            #[serde(default)] estimate_minutes
 db/sync_store.rs        行读写；data.rs 导入导出
 cloud/src/model.rs      TODO_FIELDS 加 ("estimateMinutes", 对应类型)

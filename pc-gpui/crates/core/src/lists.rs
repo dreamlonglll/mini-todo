@@ -10,7 +10,7 @@
 //!   去首尾空白后不区分大小写不能重名。同步造成的重名容忍，不在这里处理
 //! - 新清单 id：[`crate::ids::new_id`]（与 cloud 同一算法），撞主键换 id 重试；`sortOrder` = 现有最大值 + 1。
 //!   列表一律按 `(sortOrder, id)` 升序
-//! - 删除（[`delete`]，单事务）：其下待办全部移到默认清单（`updated_at` 严格递增，随同步传播）→ 写清单墓碑
+//! - 删除（[`delete`]，单事务）：其下待办全部移到默认清单（归属的版本 `list_updated_at` 严格递增，随同步传播）→ 写清单墓碑
 //!   （`deletedAt = max(now, 清单 updatedAt)`）→ 删清单 → 删它的窗口属性与布局、从日历筛选里移出
 
 use crate::db::models::{todo_list_from_row, TodoList, DEFAULT_LIST_CREATED_AT, TODO_LIST_COLUMNS};
@@ -110,8 +110,8 @@ pub fn rename(db: &Database, id: i64, name: &str) -> Result<TodoList, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// 删除清单（契约 §5，单事务）：其下待办（含已完成）全部移到默认清单并刷新 `updated_at` 与归属的版本
-/// `list_updated_at`（契约 §13-2），写清单墓碑，删清单，
+/// 删除清单（契约 §5，单事务）：其下待办（含已完成）全部移到默认清单并刷新归属的版本 `list_updated_at`（契约 §13-2；
+/// 不刷新 `updated_at`，否则本机还没同步的旧内容会盖掉别处刚改好的），写清单墓碑，删清单，
 /// 再删掉它的窗口属性 / 布局并从日历筛选里移出。返回移到默认清单的待办数。
 /// 默认清单报 `默认清单不能删除`；不存在报 [`LIST_NOT_FOUND`]
 pub fn delete(db: &Database, id: i64) -> Result<usize, String> {
@@ -133,7 +133,7 @@ pub fn delete(db: &Database, id: i64) -> Result<usize, String> {
         // 移进默认清单是显式设置清单：归属的版本一并刷新（契约 §13-2）
         let moved = tx.execute(
             &format!(
-                "UPDATE todos SET list_id = ?1, {SQL_SET_LIST_UPDATED_AT}, {SQL_SET_UPDATED_AT}
+                "UPDATE todos SET list_id = ?1, {SQL_SET_LIST_UPDATED_AT}
                  WHERE list_id = ?2"
             ),
             params![DEFAULT_LIST_ID, id],
@@ -392,7 +392,7 @@ mod tests {
         let work = create(&db, "工作").unwrap();
         let other = create(&db, "其他").unwrap();
         insert_todo(&db, 1, Some(work.id), "2026-01-01 00:00:00");
-        // 同步自时钟偏快的设备：移动后的版本也要严格晚于它
+        // 同步自时钟偏快的设备：移动后归属的版本也要严格晚于它（见下面写入的 list_updated_at）
         insert_todo(&db, 2, Some(work.id), "2099-01-01 08:00:00");
         insert_todo(&db, 3, Some(other.id), "2026-01-01 00:00:00");
         insert_todo(&db, 4, Some(DEFAULT_LIST_ID), "2026-01-01 00:00:00");
@@ -412,14 +412,16 @@ mod tests {
         assert_eq!(delete(&db, work.id).unwrap(), 2, "含已完成的待办");
         assert!(seq(&db) > base);
 
-        let (list_id, updated_at) = todo_row(&db, 1);
-        assert_eq!(list_id, Some(DEFAULT_LIST_ID));
-        assert!(updated_at >= before, "{updated_at}");
+        // 只换了清单：记录版本不动，别的设备刚改好的标题 / 描述才不会被本机的旧内容盖掉
+        assert_eq!(
+            todo_row(&db, 1),
+            (Some(DEFAULT_LIST_ID), "2026-01-01 00:00:00".to_string())
+        );
         assert_eq!(
             todo_row(&db, 2),
-            (Some(DEFAULT_LIST_ID), "2099-01-01 08:00:01".to_string())
+            (Some(DEFAULT_LIST_ID), "2099-01-01 08:00:00".to_string())
         );
-        // 移进默认清单是显式设置清单：归属的版本同样 max(now, 旧值 + 1 秒)（契约 §13-2）
+        // 移进默认清单是显式设置清单：归属的版本 max(now, 旧值 + 1 秒)（契约 §13-2）
         let moved_version = list_version(&db, 1).expect("移动后归属有版本");
         assert!(moved_version >= before, "{moved_version}");
         assert_eq!(list_version(&db, 2).as_deref(), Some("2099-01-01 09:00:01"));

@@ -11,14 +11,17 @@
 //! 发送失败只记日志、**不推进**（下一分钟重试）；成功后重复提醒推进到下一次，否则标记已通知。
 //! 单条提醒出错不影响同一轮的其它提醒。全部函数阻塞（读写数据库），放后台线程执行。
 //!
+//! 推进只改提醒字段，**不刷新**任何版本（`updated_at` / `remind_updated_at`，契约 `sync-protocol.md` §3.3.1）：它不是用户的意见，
+//! 刷新了的话本机还没同步的旧标题、旧提醒设置会跟着"变新"，盖掉别的设备刚改好的。写库照样让 `local_seq` 加一（触发上传、
+//! 界面刷新）；合并时同一份提醒设置取推进得更远的一边，所以推进仍会传到各端。
+//!
 //! 应用内通知窗口的摆放（右下角向上堆叠、满列向左换列）也在这里：[`notification_position`]、
 //! 槽位池 [`NOTIFICATION_SLOTS`]。
 
-use crate::db::time::{
-    format_canonical, parse_local_datetime_with, DefaultTime, SQL_SET_UPDATED_AT,
-};
+use crate::db::time::{format_canonical, parse_local_datetime_with, DefaultTime};
 use crate::db::Database;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -391,67 +394,70 @@ fn deliver_one(
         return;
     }
 
-    let advanced = if todo.repeat_enabled {
-        advance_repeat(db, todo)
-    } else {
-        mark_as_notified(db, todo.id)
-    };
-    if let Err(e) = advanced {
+    if let Err(e) = advance(db, todo) {
         log::error!("[notify] 更新待办 #{} 的提醒状态失败: {}", todo.id, e);
     }
 }
 
-/// 标记待办为已通知。刷新 updated_at：提醒状态要随同步传播到其它设备。
-/// 新时间严格晚于原值（`SQL_SET_UPDATED_AT`），同一秒内的两次写入也能分出先后。
-fn mark_as_notified(db: &Database, todo_id: i64) -> Result<(), String> {
-    db.with_connection(|conn| {
-        conn.execute(
-            &format!("UPDATE todos SET notified = 1, {SQL_SET_UPDATED_AT} WHERE id = ?"),
-            [todo_id],
-        )?;
+/// 推进刚投递的这一次：重复提醒推到下一次，没有下一次的标记已通知。
+///
+/// 投递要花时间（系统通知、弹窗），期间提醒可能被用户或同步改过，所以推进时重新读一遍：`notify_at` 已经不是投递的那一次、
+/// 或已经标成已通知（同步来的）就跳过，否则会把刚改好的时间改回去；还是那一次的，按现在的重复设置推进
+fn advance(db: &Database, delivered: &Reminder) -> Result<(), String> {
+    db.with_transaction(|tx| {
+        let current = tx
+            .query_row(
+                &format!(
+                    "SELECT {PENDING_COLUMNS} FROM todos
+                     WHERE id = ?1 AND notify_at IS ?2 AND notified = 0"
+                ),
+                params![delivered.id, delivered.notify_at],
+                pending_from_row,
+            )
+            .optional()?;
+        let Some(current) = current else {
+            log::info!(
+                "[notify] 待办 #{} 的提醒在投递期间改过，这次不推进",
+                delivered.id
+            );
+            return Ok(());
+        };
+        match next_occurrence(&current) {
+            Some((notify_at, anchor_day)) => tx.execute(
+                "UPDATE todos SET notify_at = ?1, repeat_month_day = COALESCE(repeat_month_day, ?2)
+                 WHERE id = ?3",
+                params![notify_at, anchor_day, current.id],
+            )?,
+            None => tx.execute("UPDATE todos SET notified = 1 WHERE id = ?1", [current.id])?,
+        };
         Ok(())
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e: rusqlite::Error| e.to_string())
 }
 
-/// 推进重复提醒到下一次（规范时间格式落库）。
+/// 下一次提醒：(提醒时间（规范格式）, 要写回的月重复锚点日)；不重复、重复类型未知、`notify_at` 无法解析时没有下一次——
+/// 无法解析的也必须停掉，否则它每分钟都会被选中、弹一次。
 ///
-/// `notify_at` 无法解析时标记已通知并返回错误：否则它每分钟都会被选中、弹一次。
 /// 月重复没有 `repeat_month_day` 时以当前 `notify_at` 的日为锚点，并把锚点写回
 /// `repeat_month_day`：否则 31 号推进到 2 月 28 号后，锚点就永久漂移成 28 号。
-fn advance_repeat(db: &Database, todo: &Reminder) -> Result<(), String> {
-    let Some(notify_at) = todo.notify_at.as_deref() else {
-        return mark_as_notified(db, todo.id);
-    };
+fn next_occurrence(todo: &Reminder) -> Option<(String, Option<i32>)> {
+    if !todo.repeat_enabled {
+        return None;
+    }
+    let notify_at = todo.notify_at.as_deref()?;
     let Some(current) = parse_notify_at(notify_at) else {
-        mark_as_notified(db, todo.id)?;
-        return Err(format!(
-            "无法解析重复提醒时间 {:?}，已停止该提醒（重新编辑提醒时间即可恢复）",
+        log::error!(
+            "[notify] 待办 #{} 的重复提醒时间 {:?} 无法解析，已停止该提醒（重新编辑提醒时间即可恢复）",
+            todo.id,
             notify_at
-        ));
+        );
+        return None;
     };
-
-    let now = Local::now().naive_local();
-    let Some(next) = calc_next_occurrence(current, now, todo) else {
-        return mark_as_notified(db, todo.id);
-    };
+    let next = calc_next_occurrence(current, Local::now().naive_local(), todo)?;
     let anchor_day = (todo.repeat_type.as_deref() == Some("monthly")
         && todo.repeat_month_day.is_none())
     .then(|| current.day() as i32);
-
-    db.with_connection(|conn| {
-        conn.execute(
-            &format!(
-                "UPDATE todos SET notify_at = ?1, notified = 0,
-                        repeat_month_day = COALESCE(repeat_month_day, ?2),
-                        {SQL_SET_UPDATED_AT}
-                 WHERE id = ?3"
-            ),
-            rusqlite::params![format_canonical(&next), anchor_day, todo.id],
-        )?;
-        Ok(())
-    })
-    .map_err(|e| e.to_string())
+    Some((format_canonical(&next), anchor_day))
 }
 
 /// 计算下一次重复时间（循环推进直到 > now）
@@ -584,7 +590,7 @@ const UPCOMING_MAX_STEPS: usize = 366 * 5;
 /// 选取范围同 [`run_due`]：未完成、未通知（`notified = 0`）、有 `notify_at`。
 /// - 非重复：只有一次，触发时刻 = `notify_at` − 提前量
 /// - 重复：从当前 `notify_at` 起按 [`calc_next_occurrence`] 一次推进一步（周 / 月规则、月末钳位与 PC 推进时完全相同；
-///   月重复没有 `repeat_month_day` 时以当前 `notify_at` 的日为锚点，同 [`advance_repeat`] 写回的锚点），
+///   月重复没有 `repeat_month_day` 时以当前 `notify_at` 的日为锚点，同 [`next_occurrence`] 写回的锚点），
 ///   每一次都扣除提前量。PC 每次到点后推进出的就是这串时间里的下一个，所以这里排的就是 PC 会弹的那几次。
 ///   重复类型未知时只有当前这一次（PC 弹完这次后标记已通知）
 ///
@@ -645,7 +651,7 @@ fn upcoming_fire_times(
         return out;
     }
 
-    // 锚点日在整串推进里保持不变（同 advance_repeat 第一次推进时写回的 repeat_month_day）
+    // 锚点日在整串推进里保持不变（同 next_occurrence 第一次推进时写回的 repeat_month_day）
     let mut rule = reminder.clone();
     if rule.repeat_type.as_deref() == Some("monthly") && rule.repeat_month_day.is_none() {
         rule.repeat_month_day = Some(base.day() as i32);
@@ -1053,8 +1059,8 @@ mod tests {
         let todo = pending(&db, 1);
         assert!(todo.repeat_enabled);
 
-        advance_repeat(&db, &todo).expect("推进");
-        let (notify_at, notified, month_day, updated_at) = row_state(&db, 1);
+        advance(&db, &todo).expect("推进");
+        let (notify_at, notified, month_day, _) = row_state(&db, 1);
         let notify_at = notify_at.unwrap();
         assert_eq!(notify_at.len(), 19, "规范格式: {notify_at}");
         assert!(!notify_at.contains('T'));
@@ -1067,36 +1073,47 @@ mod tests {
         );
         assert!(!notified, "重复提醒推进后等待下一次");
         assert_eq!(month_day, Some(31), "锚点日写回，之后不再漂移");
-        assert!(
-            updated_at.as_str() > "2026-01-01 00:00:00",
-            "推进要随同步传播"
-        );
     }
 
-    /// 提醒状态的写入同样要让 updated_at 严格递增：同步来的版本带着"未来"时间戳时，
-    /// 写"现在"会输给它；同一秒内两次写入时间相同，另一端在两次之间同步过就会永远停在第一次
+    /// 推进不是用户的意见：不刷新任何版本，否则本机还没同步的旧内容、旧提醒设置会盖掉别处刚改好的。
+    /// 但照样算本地变更（`local_seq` 加一）：要上传给别的设备，界面也靠它刷新
     #[test]
-    fn reminder_writes_move_updated_at_strictly_forward() {
+    fn firing_a_reminder_counts_as_a_change_but_refreshes_no_version() {
+        let versions = |db: &Database| -> Vec<(String, Option<String>, Option<String>)> {
+            db.with_connection(|c| {
+                c.prepare(
+                    "SELECT updated_at, sort_updated_at, remind_updated_at FROM todos ORDER BY id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+            })
+            .unwrap()
+        };
         let db = Database::new_in_memory().unwrap();
-        insert_reminder(&db, 1, "2020-01-01 09:00:00", "");
-        insert_reminder(&db, 2, "2020-01-01 09:00:00", "daily");
+        let yesterday = format_canonical(&(Local::now().naive_local() - chrono::Duration::days(1)));
+        for (id, repeat) in [(1, ""), (2, "daily"), (3, ""), (4, "daily")] {
+            insert_reminder(&db, id, &yesterday, repeat);
+        }
+        // 有版本的与没有版本的（旧版本写的）都一样
         db.with_connection(|c| {
-            c.execute("UPDATE todos SET updated_at = '2099-01-01 08:00:00'", [])
+            c.execute(
+                "UPDATE todos SET sort_updated_at = '2026-01-02 08:00:00',
+                                  remind_updated_at = '2026-01-03 08:00:00' WHERE id > 2",
+                [],
+            )
         })
         .unwrap();
+        let before = (versions(&db), crate::todo::change_seq(&db).unwrap());
 
-        mark_as_notified(&db, 1).unwrap();
-        assert_eq!(row_state(&db, 1).3, "2099-01-01 08:00:01");
-        mark_as_notified(&db, 1).unwrap();
-        assert_eq!(
-            row_state(&db, 1).3,
-            "2099-01-01 08:00:02",
-            "同一秒内也严格递增"
-        );
-
-        let todo = pending(&db, 2);
-        advance_repeat(&db, &todo).unwrap();
-        assert_eq!(row_state(&db, 2).3, "2099-01-01 08:00:01");
+        catch_up_missed_repeats(&db, &mut |_: &Reminder| Ok(())).unwrap();
+        run_due(&db, &mut |_: &Reminder| Ok(())).unwrap();
+        let fired: Vec<bool> = (1..=4).map(|id| row_state(&db, id).1).collect();
+        assert_eq!(fired, vec![true, false, true, false]);
+        for id in [2, 4] {
+            assert!(row_state(&db, id).0 > Some(yesterday.clone()), "推进到明天");
+        }
+        assert_eq!(versions(&db), before.0);
+        assert_eq!(crate::todo::change_seq(&db).unwrap(), before.1 + 4);
     }
 
     #[test]
@@ -1104,7 +1121,7 @@ mod tests {
         let db = Database::new_in_memory().unwrap();
         insert_reminder(&db, 1, "next tuesday", "daily");
         let todo = pending(&db, 1);
-        assert!(advance_repeat(&db, &todo).is_err());
+        advance(&db, &todo).unwrap();
         let (notify_at, notified, _, _) = row_state(&db, 1);
         assert_eq!(
             notify_at.as_deref(),
@@ -1202,6 +1219,63 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, vec![2]);
+    }
+
+    /// 投递要花时间（系统通知、弹窗），期间提醒可能正好被改过：推进只针对投递的那一次，按改后的设置来
+    #[test]
+    fn a_reminder_changed_while_being_delivered_is_not_overwritten() {
+        let yesterday = format_canonical(&(Local::now().naive_local() - chrono::Duration::days(1)));
+        // 投递中途改成 `fields`，返回推进之后的 (提醒时间, 是否已提醒, 弹了几次)
+        let deliver_during_edit = |repeat: &str, fields: serde_json::Value| {
+            let db = Database::new_in_memory().unwrap();
+            insert_reminder(&db, 1, &yesterday, repeat);
+            let request: crate::db::UpdateTodoRequest = serde_json::from_value(fields).unwrap();
+            let mut fired = 0;
+            for _ in 0..2 {
+                run_due(&db, &mut |r: &Reminder| {
+                    fired += 1;
+                    crate::todo::update(&db, r.id, &request).map(|_| ())
+                })
+                .unwrap();
+            }
+            let (notify_at, notified, _, _) = row_state(&db, 1);
+            (notify_at, notified, fired)
+        };
+
+        let tonight = "2099-01-01 21:30:00".to_string();
+        for repeat in ["", "daily"] {
+            assert_eq!(
+                deliver_during_edit(repeat, serde_json::json!({"notifyAt": tonight})),
+                (Some(tonight.clone()), false, 1),
+                "换了新时间：留下，到时再提醒（重复：{repeat:?}）"
+            );
+            assert_eq!(
+                deliver_during_edit(repeat, serde_json::json!({"clearNotifyAt": true})),
+                (None, false, 1),
+                "关掉了提醒（重复：{repeat:?}）"
+            );
+        }
+        assert_eq!(
+            deliver_during_edit("daily", serde_json::json!({"clearRepeat": true})),
+            (Some(yesterday.clone()), true, 1),
+            "关掉了重复：这一次已经提醒过，不再推到明天"
+        );
+    }
+
+    /// 投递期间待办被删掉（同步来的删除）：没有可推进的，不影响其它提醒
+    #[test]
+    fn a_todo_deleted_while_being_delivered_is_skipped() {
+        let db = Database::new_in_memory().unwrap();
+        insert_reminder(&db, 1, "2020-01-01 09:00:00", "");
+        insert_reminder(&db, 2, "2020-01-02 09:00:00", "");
+        run_due(&db, &mut |r: &Reminder| {
+            if r.id == 1 {
+                crate::todo::delete(&db, 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(row_state(&db, 2).1);
     }
 
     #[test]

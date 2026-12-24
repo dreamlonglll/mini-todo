@@ -244,9 +244,9 @@ pub fn export_json(db: &Database) -> Result<String, String> {
 ///
 /// 1. 导入前先 `VACUUM INTO` 备份当前库（`backups/`，保留最近 5 份；内存库跳过）
 /// 2. 单个事务内：清空 → 按**原 id** 插入（子任务的 parentId 以外层待办为准）→ 写设置
-/// 3. 导入的记录 `updated_at` 统一改为导入时刻：恢复备份是用户的明确意图，应当在同步
-///    合并中胜出，而不是被远端的"较新"旧数据覆盖（A11）。导入前本地已有同 id 记录、且它的
-///    时间比"现在"还新（同步自时钟偏快的设备）时，取它 + 1 秒——否则恢复的版本照样输给它
+/// 3. 导入的记录 `updated_at` 统一改为导入时刻，排序与提醒的版本（契约 `sync-protocol.md` §3.3.1）与它相同：恢复备份是
+///    用户的明确意图，应当在同步合并中胜出，而不是被远端的"较新"旧数据覆盖（A11）。导入前本地已有同 id 记录、且它的
+///    时间（含排序 / 提醒的版本）比"现在"还新（同步自时钟偏快的设备）时，取它 + 1 秒——否则恢复的版本照样输给它
 /// 4. 导入前存在、导入后不存在的记录写墓碑（时间不早于记录自己的 updated_at，理由同上），
 ///    删除随同步传播；导入后存在的记录清掉同键墓碑
 /// 5. 清单（契约 §9）：备份有 `todoLists`（4.1）时同样按上面的规则恢复（保留 id、`updated_at` 刷新、备份里没有的
@@ -277,14 +277,21 @@ fn import_records(
     import: &ExportData,
     now: &str,
 ) -> rusqlite::Result<()> {
-    // 导入前的 id → updated_at
-    let versions_of = |table: &str| -> rusqlite::Result<HashMap<i64, String>> {
-        let mut stmt = conn.prepare(&format!("SELECT id, updated_at FROM {table}"))?;
+    // 导入前的 id → 版本时间
+    let versions_of = |table: &str, version: &str| -> rusqlite::Result<HashMap<i64, String>> {
+        let mut stmt = conn.prepare(&format!("SELECT id, {version} FROM {table}"))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         rows.collect()
     };
-    let before_todos = versions_of("todos")?;
-    let before_subtasks = versions_of("subtasks")?;
+    let before_todos = versions_of("todos", "updated_at")?;
+    let before_subtasks = versions_of("subtasks", "updated_at")?;
+    // 排序、提醒的版本可能比记录还新（拖动不刷新 `updated_at`）：导入的版本要晚于其中最新的
+    let newest_todos = versions_of(
+        "todos",
+        "MAX(updated_at, COALESCE(sort_updated_at, ''), COALESCE(remind_updated_at, ''))",
+    )?;
+    let newest_subtasks =
+        versions_of("subtasks", "MAX(updated_at, COALESCE(sort_updated_at, ''))")?;
     // 导入前已知归属的版本（契约 §13）：id → list_updated_at
     let before_list_versions: HashMap<i64, String> = {
         let mut stmt = conn.prepare(
@@ -318,7 +325,9 @@ fn import_records(
         todo.list_updated_at = todo
             .list_id
             .map(|_| imported_at(&before_list_versions, todo.id));
-        todo.updated_at = imported_at(&before_todos, todo.id);
+        todo.updated_at = imported_at(&newest_todos, todo.id);
+        todo.sort_updated_at = Some(todo.updated_at.clone());
+        todo.remind_updated_at = Some(todo.updated_at.clone());
         if todo.created_at.trim().is_empty() {
             todo.created_at = now.to_string();
         }
@@ -328,7 +337,8 @@ fn import_records(
         for sub in &todo.subtasks {
             let mut sub = sub.clone();
             sub.parent_id = todo.id;
-            sub.updated_at = imported_at(&before_subtasks, sub.id);
+            sub.updated_at = imported_at(&newest_subtasks, sub.id);
+            sub.sort_updated_at = Some(sub.updated_at.clone());
             if sub.created_at.trim().is_empty() {
                 sub.created_at = now.to_string();
             }
@@ -675,6 +685,8 @@ mod tests {
             // 3.0 / 4.0 备份里的待办没有 listId
             list_id: None,
             list_updated_at: None,
+            sort_updated_at: None,
+            remind_updated_at: None,
             subtasks: Vec::new(),
         }
     }
@@ -689,6 +701,7 @@ mod tests {
             sort_order: 0,
             created_at: "2026-01-01 00:00:00".to_string(),
             updated_at: "2026-01-01 00:00:00".to_string(),
+            sort_updated_at: None,
         }
     }
 

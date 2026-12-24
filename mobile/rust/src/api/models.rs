@@ -28,6 +28,7 @@ pub struct _SubTask {
     pub sort_order: i32,
     pub created_at: String,
     pub updated_at: String,
+    pub sort_updated_at: Option<String>,
 }
 
 #[frb(mirror(Todo))]
@@ -53,6 +54,8 @@ pub struct _Todo {
     pub repeat_month_day: Option<i32>,
     pub list_id: Option<i64>,
     pub list_updated_at: Option<String>,
+    pub sort_updated_at: Option<String>,
+    pub remind_updated_at: Option<String>,
     pub subtasks: Vec<SubTask>,
 }
 

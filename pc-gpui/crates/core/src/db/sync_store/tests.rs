@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::models::{ListTombstone, Tombstone, DEFAULT_LIST_ID};
+use crate::db::models::{ListTombstone, Todo, Tombstone, DEFAULT_LIST_ID};
 use crate::db::Database;
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
@@ -1493,4 +1493,166 @@ fn parse_list_tombstone_is_lenient_but_validates() {
     ] {
         assert_eq!(parse_list_tombstone(&bad), None, "{bad}");
     }
+}
+
+// ---- 字段组：排序与提醒（契约 `sync-protocol.md` §3.3.1）----
+
+const NINE: &str = "2026-07-01 09:00:00";
+const TEN: &str = "2026-07-01 10:00:00";
+
+/// 一条待办在上传文档里的样子；`sort` = (排序, 版本)，`remind` = (提醒时间, 版本)
+fn stamped(
+    id: i64,
+    title: &str,
+    updated_at: &str,
+    sort: (i32, &str),
+    remind: (&str, &str),
+) -> Value {
+    let mut t: Todo = serde_json::from_value(todo_json(id, title, updated_at)).unwrap();
+    (t.sort_order, t.sort_updated_at) = (sort.0, at(sort.1));
+    (t.notify_at, t.remind_updated_at) = (at(remind.0), at(remind.1));
+    todo_to_value(&t).unwrap()
+}
+
+/// 本地存储的一条待办（含子任务），形式同 [`stamped`]
+fn stored(db: &Database, id: i64) -> Value {
+    let todos = db
+        .with_connection(|c| load_todos_with_subtasks(c, "id"))
+        .unwrap();
+    todo_to_value(todos.iter().find(|t| t.id == id).unwrap()).unwrap()
+}
+
+/// 记录、排序、提醒各取较新的一边，互不牵连；只采纳字段组时记录的版本不动
+#[test]
+fn record_order_and_reminder_each_come_from_the_newer_side() {
+    const RECORD: [&str; 2] = ["2026-05-01 10:00:00", "2026-05-02 10:00:00"];
+    const SORT: [&str; 2] = ["2026-05-03 10:00:00", "2026-05-04 10:00:00"];
+    const REMIND: [&str; 2] = ["2026-05-05 10:00:00", "2026-05-06 10:00:00"];
+    for bits in 0..8usize {
+        // 远端更新的是哪几部分
+        let [record, sort, remind] = [bits & 1, bits >> 1 & 1, bits >> 2];
+        let db = db();
+        let ours = stamped(
+            1,
+            "本地",
+            RECORD[1 - record],
+            (1, SORT[1 - sort]),
+            (NINE, REMIND[1 - remind]),
+        );
+        merge(&db, vec![ours], vec![]);
+        let theirs = stamped(
+            1,
+            "远端",
+            RECORD[record],
+            (2, SORT[sort]),
+            (TEN, REMIND[remind]),
+        );
+        let stats = merge(&db, vec![theirs.clone()], vec![]);
+
+        let expected = stamped(
+            1,
+            ["本地", "远端"][record],
+            RECORD[1],
+            ([1, 2][sort], SORT[1]),
+            ([NINE, TEN][remind], REMIND[1]),
+        );
+        assert_eq!(stored(&db, 1), expected, "{bits:03b}");
+        assert_eq!(stats.todos_updated, u32::from(bits != 0), "{bits:03b}");
+        assert_eq!(merge(&db, vec![theirs], vec![]), MergeStats::default());
+    }
+}
+
+/// 内容相同、只有版本更新：要存下来（之后的改动得排在它后面），但界面上没有变化，不算更新
+#[test]
+fn a_newer_version_of_the_same_content_is_stored_but_not_counted() {
+    let db = db();
+    let (old, new) = ("2026-05-01 10:00:00", "2026-05-02 10:00:00");
+    let copy = |version: &str| {
+        let mut sub = sub_json(11, 1, "子", old);
+        sub["sortStamp"] = json!(format!("{version}|0"));
+        with_subs(
+            stamped(1, "一", old, (3, version), (NINE, version)),
+            vec![sub],
+        )
+    };
+    merge(&db, vec![copy(old)], vec![]);
+    assert_eq!(stored(&db, 1), copy(old));
+    let stats = merge(&db, vec![copy(new)], vec![]);
+    assert_eq!(stored(&db, 1), copy(new));
+    assert_eq!(stats, MergeStats::default());
+}
+
+/// 子任务的正文与排序各取较新的一边
+#[test]
+fn subtask_text_and_order_each_come_from_the_newer_side() {
+    let (old, new) = ("2026-05-01 10:00:00", "2026-05-02 10:00:00");
+    let copy = |title: &str, updated_at: &str, order: i32, version: &str| {
+        let mut sub = sub_json(11, 1, title, updated_at);
+        sub["sortOrder"] = json!(order);
+        sub["sortStamp"] = json!(format!("{version}|{order}"));
+        with_subs(todo_json(1, "父", old), vec![sub])
+    };
+    let cases = [
+        // 远端改了正文、本机拖动过
+        (
+            copy("本地", old, 1, new),
+            copy("远端", new, 2, old),
+            copy("远端", new, 1, new),
+        ),
+        // 反过来
+        (
+            copy("本地", new, 1, old),
+            copy("远端", old, 2, new),
+            copy("本地", new, 2, new),
+        ),
+    ];
+    for (ours, theirs, expected) in cases {
+        let db = db();
+        merge(&db, vec![ours], vec![]);
+        let stats = merge(&db, vec![theirs], vec![]);
+        assert_eq!(stored(&db, 1)["subtasks"], expected["subtasks"]);
+        assert_eq!((stats.todos_updated, stats.subtasks_updated), (0, 1));
+    }
+}
+
+/// 被墓碑隔开的两个版本不互相借：本地那一版被删掉、又被远端更新的编辑救回来，排序与提醒就是远端的；
+/// 远端那一版被墓碑压制、本地删除后又编辑过，本地的不动。与归属不同（[`tombstones_do_not_hide_assignment_versions`]）
+#[test]
+fn versions_hidden_by_tombstones_take_no_part_in_groups() {
+    let db = db();
+    let (early, late) = ("2026-05-01 10:00:00", "2026-05-09 10:00:00");
+    let kept = stamped(
+        2,
+        "删后又改",
+        "2026-05-08 10:00:00",
+        (1, early),
+        (NINE, early),
+    );
+    merge(
+        &db,
+        vec![
+            stamped(1, "本地", "2026-05-02 10:00:00", (1, late), (NINE, late)),
+            kept.clone(),
+        ],
+        vec![],
+    );
+    db.with_transaction(|tx| record_tombstone(tx, EntityKind::Todo, 2, "2026-05-05 10:00:00"))
+        .unwrap();
+    let revived = stamped(
+        1,
+        "删后又改",
+        "2026-05-04 10:00:00",
+        (2, early),
+        (TEN, early),
+    );
+    merge(
+        &db,
+        vec![
+            revived.clone(),
+            stamped(2, "远端旧版", "2026-05-04 10:00:00", (2, late), (TEN, late)),
+        ],
+        vec![tomb("todo", 1, "2026-05-03 10:00:00")],
+    );
+    assert_eq!(stored(&db, 1), revived);
+    assert_eq!(stored(&db, 2), kept);
 }

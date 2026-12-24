@@ -6,7 +6,7 @@ use crate::db::paths::{self, is_safe_image_name};
 use crate::db::sync_store;
 use crate::db::time::{
     normalize_datetime, now_local, parse_local_datetime_with, DefaultTime, SQL_SET_LIST_UPDATED_AT,
-    SQL_SET_LIST_UPDATED_AT_IF_MOVED, SQL_SET_UPDATED_AT,
+    SQL_SET_SORT_UPDATED_AT,
 };
 use crate::db::{
     subtask_from_row, todo_from_row, CreateSubTaskRequest, CreateTodoRequest, Database, SubTask,
@@ -15,7 +15,7 @@ use crate::db::{
 use crate::ids;
 use crate::lists::{self, LIST_NOT_FOUND};
 use crate::reminder;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
 /// 待办列表顺序：未完成在前，其次手动排序，最后新建的在前
@@ -57,12 +57,7 @@ pub fn change_seq(db: &Database) -> Result<i64, String> {
 }
 
 fn load_todo(conn: &Connection, id: i64) -> rusqlite::Result<Option<Todo>> {
-    let todo_sql = format!("SELECT {} FROM todos WHERE id = ?1", TODO_COLUMNS);
-    let Some(mut todo) = conn
-        .prepare_cached(&todo_sql)?
-        .query_row([id], todo_from_row)
-        .optional()?
-    else {
+    let Some(mut todo) = sync_store::load_todo_row(conn, id)? else {
         return Ok(None);
     };
     let subtask_sql = format!(
@@ -76,8 +71,7 @@ fn load_todo(conn: &Connection, id: i64) -> rusqlite::Result<Option<Todo>> {
 }
 
 fn load_subtask(conn: &Connection, id: i64) -> rusqlite::Result<SubTask> {
-    let sql = format!("SELECT {} FROM subtasks WHERE id = ?1", SUBTASK_COLUMNS);
-    conn.prepare_cached(&sql)?.query_row([id], subtask_from_row)
+    sync_store::load_subtask_row(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// K1：把界面 / 外部传来的时间统一成 `YYYY-MM-DD HH:MM:SS`。
@@ -147,11 +141,12 @@ fn create_with_ids(
             [],
             |row| row.get(0),
         )?;
-        // 新建总是显式设置清单：归属已知，版本取现在（契约 §13-2）
+        // 新建总是显式设置清单：归属已知，版本取现在（契约 §13-2）；排序、提醒的版本 = created_at（契约 §3.3.1，
+        // 同一条语句里的 'now' 是同一个值）
         let id = ids::insert_with_fresh_id(next_id, |id| {
             tx.execute(
-                "INSERT INTO todos (id, title, description, color, quadrant, notify_at, notify_before, start_time, end_time, sort_order, list_id, list_updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now', 'localtime'))",
+                "INSERT INTO todos (id, title, description, color, quadrant, notify_at, notify_before, start_time, end_time, sort_order, list_id, list_updated_at, sort_updated_at, remind_updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now', 'localtime'), datetime('now', 'localtime'), datetime('now', 'localtime'))",
                 rusqlite::params![
                     id,
                     data.title,
@@ -174,181 +169,173 @@ fn create_with_ids(
 }
 
 /// 只更新给出的字段（`clear_*` 标志清空；改提醒时间重置已通知，只改提前量时见 [`notify_before_rearms`]；
-/// 开启重复提醒时提前量归零，关掉重复提醒时没给提前量也归零），`updated_at` 严格晚于原值（`update_todo`）。
-/// `list_id: Some` 且清单真的变了（含未知 → 已知）时，归属的版本 `list_updated_at` 同样严格递增；
-/// `None` 时归属与它的版本都不动（契约 §13-2）
+/// 开启重复提醒时提前量归零，关掉重复提醒时没给提前量也归零）（`update_todo`）。
+///
+/// 版本按**实际变化**刷新（[`sync_store::settle_todo_versions`]，契约 `sync-protocol.md` §3.3.1）：排序、提醒、清单归属
+/// 各自真的变了才刷新各自的版本，除了排序与归属之外还有变化时 `updated_at` 严格递增；给出的值都与库里相同时什么都不写。
+/// `list_id: None` 时归属与它的版本都不动（契约 §13-2）
 pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, String> {
     let times = TodoTimes::normalize(
         data.notify_at.as_deref(),
         data.start_time.as_deref(),
         data.end_time.as_deref(),
     )?;
-
-    let mut updates = Vec::new();
-    let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-    if let Some(ref title) = data.title {
-        updates.push("title = ?");
-        params.push(Box::new(title.clone()));
-    }
-    if let Some(ref desc) = data.description {
-        updates.push("description = ?");
-        params.push(Box::new(desc.clone()));
-    }
-    if let Some(ref color) = data.color {
-        updates.push("color = ?");
-        params.push(Box::new(color.clone()));
-    }
-    if let Some(quadrant) = data.quadrant {
-        updates.push("quadrant = ?");
-        params.push(Box::new(quadrant));
-    }
-    let notify_at_touched = data.clear_notify_at || times.notify_at.is_some();
-    // 明确清除通知时间
-    if data.clear_notify_at {
-        updates.push("notify_at = NULL");
-        updates.push("notified = 0");
-    } else if let Some(notify_at) = times.notify_at {
-        updates.push("notify_at = ?");
-        params.push(Box::new(notify_at));
-        // 设置新通知时间时，重置已通知状态
-        updates.push("notified = 0");
-    }
-    if let Some(notify_before) = data.notify_before {
-        updates.push("notify_before = ?");
-        params.push(Box::new(notify_before));
-    }
-    if let Some(completed) = data.completed {
-        updates.push("completed = ?");
-        params.push(Box::new(if completed { 1 } else { 0 }));
-    }
-    if let Some(sort_order) = data.sort_order {
-        updates.push("sort_order = ?");
-        params.push(Box::new(sort_order));
-    }
-    // 开始时间
-    if data.clear_start_time {
-        updates.push("start_time = NULL");
-    } else if let Some(start_time) = times.start_time {
-        updates.push("start_time = ?");
-        params.push(Box::new(start_time));
-    }
-    // 截止时间
-    if data.clear_end_time {
-        updates.push("end_time = NULL");
-    } else if let Some(end_time) = times.end_time {
-        updates.push("end_time = ?");
-        params.push(Box::new(end_time));
-    }
-    // 重复提醒
-    if data.clear_repeat {
-        updates.push("repeat_enabled = 0");
-        updates.push("repeat_type = NULL");
-        updates.push("repeat_interval = 1");
-        updates.push("repeat_weekdays = NULL");
-        updates.push("repeat_month_day = NULL");
-        // 同时选了提前量时以请求为准（上面已写）：同一列赋值两次，SQLite 取后一个
-        if data.notify_before.is_none() {
-            updates.push("notify_before = 0");
-        }
-    } else {
-        if let Some(enabled) = data.repeat_enabled {
-            updates.push("repeat_enabled = ?");
-            params.push(Box::new(if enabled { 1i32 } else { 0 }));
-            if enabled {
-                updates.push("notify_before = 0");
-            }
-        }
-        if let Some(ref repeat_type) = data.repeat_type {
-            updates.push("repeat_type = ?");
-            params.push(Box::new(repeat_type.clone()));
-        }
-        if let Some(interval) = data.repeat_interval {
-            updates.push("repeat_interval = ?");
-            params.push(Box::new(interval));
-        }
-        if let Some(ref weekdays) = data.repeat_weekdays {
-            updates.push("repeat_weekdays = ?");
-            params.push(Box::new(weekdays.clone()));
-        }
-        if let Some(month_day) = data.repeat_month_day {
-            updates.push("repeat_month_day = ?");
-            params.push(Box::new(month_day));
-        }
-    }
-    if let Some(list_id) = data.list_id {
-        // 归属的版本只在清单真的变了时刷新（契约 §13-2；片段里的 list_id 是更新前的值）
-        updates.push(SQL_SET_LIST_UPDATED_AT_IF_MOVED);
-        params.push(Box::new(list_id));
-        updates.push("list_id = ?");
-        params.push(Box::new(list_id));
-    }
-
-    if updates.is_empty() {
+    if is_empty_update(data, &times) {
         return Err("No fields to update".to_string());
     }
-
-    // 严格晚于原值：同一秒内的两次修改、或原值来自时钟偏快的设备时，新版本仍然胜出
-    updates.push(SQL_SET_UPDATED_AT);
-    params.push(Box::new(id));
-
-    db.with_connection(|conn| -> rusqlite::Result<Result<Option<Todo>, String>> {
+    db.with_transaction(|tx| -> rusqlite::Result<Result<Todo, String>> {
         if let Some(list_id) = data.list_id {
-            if !lists::is_valid_target(conn, list_id)? {
+            if !lists::is_valid_target(tx, list_id)? {
                 return Ok(Err(LIST_NOT_FOUND.to_string()));
             }
         }
-        if !notify_at_touched && notify_before_rearms(conn, id, data)? {
-            updates.push("notified = 0");
+        let Some(old) = sync_store::load_todo_row(tx, id)? else {
+            return Ok(Err("待办不存在".to_string()));
+        };
+        let mut new = old.clone();
+        apply_update(&mut new, data, times);
+        sync_store::settle_todo_versions(&old, &mut new, &now_local());
+        if new != old {
+            sync_store::update_todo_row(tx, &new)?;
         }
-        let sql = format!("UPDATE todos SET {} WHERE id = ?", updates.join(", "));
-        let params_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        conn.execute(&sql, params_refs.as_slice())?;
-        Ok(Ok(load_todo(conn, id)?))
+        Ok(load_todo(tx, id)?.ok_or_else(|| "待办不存在".to_string()))
     })
-    .map_err(|e| e.to_string())??
-    .ok_or_else(|| "待办不存在".to_string())
+    .map_err(|e| e.to_string())?
+}
+
+/// 请求里什么都没给（空的时间字符串视为没给）
+fn is_empty_update(data: &UpdateTodoRequest, times: &TodoTimes) -> bool {
+    let touches_times = data.clear_notify_at
+        || data.clear_start_time
+        || data.clear_end_time
+        || times.notify_at.is_some()
+        || times.start_time.is_some()
+        || times.end_time.is_some();
+    let touches_repeat = data.clear_repeat
+        || data.repeat_enabled.is_some()
+        || data.repeat_type.is_some()
+        || data.repeat_interval.is_some()
+        || data.repeat_weekdays.is_some()
+        || data.repeat_month_day.is_some();
+    !(touches_times
+        || touches_repeat
+        || data.title.is_some()
+        || data.description.is_some()
+        || data.color.is_some()
+        || data.quadrant.is_some()
+        || data.notify_before.is_some()
+        || data.completed.is_some()
+        || data.sort_order.is_some()
+        || data.list_id.is_some())
+}
+
+/// 把请求给出的字段套到 `todo`（库里的旧值）上；版本由调用方定
+fn apply_update(todo: &mut Todo, data: &UpdateTodoRequest, times: TodoTimes) {
+    // 比的是改之前的提醒，要在下面改掉它们之前判断
+    let rearms = notify_before_rearms(todo, data);
+
+    if let Some(title) = &data.title {
+        todo.title = title.clone();
+    }
+    if let Some(description) = &data.description {
+        todo.description = Some(description.clone());
+    }
+    if let Some(color) = &data.color {
+        todo.color = color.clone();
+    }
+    if let Some(quadrant) = data.quadrant {
+        todo.quadrant = quadrant;
+    }
+    if data.clear_notify_at {
+        // 明确清除通知时间
+        todo.notify_at = None;
+        todo.notified = false;
+    } else if times.notify_at.is_some() {
+        // 设置新通知时间时，重置已通知状态
+        todo.notify_at = times.notify_at;
+        todo.notified = false;
+    } else if rearms {
+        todo.notified = false;
+    }
+    if let Some(notify_before) = data.notify_before {
+        todo.notify_before = notify_before;
+    }
+    if let Some(completed) = data.completed {
+        todo.completed = completed;
+    }
+    if let Some(sort_order) = data.sort_order {
+        todo.sort_order = sort_order;
+    }
+    if data.clear_start_time {
+        todo.start_time = None;
+    } else if times.start_time.is_some() {
+        todo.start_time = times.start_time;
+    }
+    if data.clear_end_time {
+        todo.end_time = None;
+    } else if times.end_time.is_some() {
+        todo.end_time = times.end_time;
+    }
+    // 重复提醒
+    if data.clear_repeat {
+        todo.repeat_enabled = false;
+        todo.repeat_type = None;
+        todo.repeat_interval = 1;
+        todo.repeat_weekdays = None;
+        todo.repeat_month_day = None;
+        // 同时选了提前量时以请求为准（上面已写）
+        if data.notify_before.is_none() {
+            todo.notify_before = 0;
+        }
+    } else {
+        if let Some(enabled) = data.repeat_enabled {
+            todo.repeat_enabled = enabled;
+            if enabled {
+                todo.notify_before = 0;
+            }
+        }
+        if let Some(repeat_type) = &data.repeat_type {
+            todo.repeat_type = Some(repeat_type.clone());
+        }
+        if let Some(interval) = data.repeat_interval {
+            todo.repeat_interval = interval;
+        }
+        if let Some(weekdays) = &data.repeat_weekdays {
+            todo.repeat_weekdays = Some(weekdays.clone());
+        }
+        if let Some(month_day) = data.repeat_month_day {
+            todo.repeat_month_day = Some(month_day);
+        }
+    }
+    if let Some(list_id) = data.list_id {
+        todo.list_id = Some(list_id);
+    }
 }
 
 /// 没动提醒时间、只改了提前量时，这次更新是否要把 `notified` 复位（已经提前提醒过的，到新的时刻再提醒一次）：
-/// 提前量与库里的不同（NULL 按 0）、更新后不是重复提醒、提醒时间合法，且新的触发时刻还没到。
+/// 提前量与库里的（`old`）不同、更新后不是重复提醒、提醒时间合法，且新的触发时刻还没到。
 ///
 /// 必须比较旧值：界面每次保存都会带上提前量，不比较的话改个标题就会重新提醒。新的触发时刻已经过去时不复位，
 /// 否则一保存就立刻弹。cloud 的 `PATCH /todos/:id` 是同一条规则，改这里两边一起改
-fn notify_before_rearms(
-    conn: &Connection,
-    id: i64,
-    data: &UpdateTodoRequest,
-) -> rusqlite::Result<bool> {
+fn notify_before_rearms(old: &Todo, data: &UpdateTodoRequest) -> bool {
     let Some(notify_before) = data.notify_before else {
-        return Ok(false);
+        return false;
     };
-    let stored = conn
-        .prepare_cached("SELECT notify_at, notify_before, repeat_enabled FROM todos WHERE id = ?1")?
-        .query_row([id], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<i32>>(1)?.unwrap_or(0),
-                row.get::<_, i32>(2).unwrap_or(0) != 0,
-            ))
-        })
-        .optional()?;
-    let Some((notify_at, old_notify_before, was_repeating)) = stored else {
-        return Ok(false);
-    };
-    let repeating = !data.clear_repeat && data.repeat_enabled.unwrap_or(was_repeating);
-    if repeating || notify_before == old_notify_before {
-        return Ok(false);
+    let repeating = !data.clear_repeat && data.repeat_enabled.unwrap_or(old.repeat_enabled);
+    if repeating || notify_before == old.notify_before {
+        return false;
     }
-    Ok(notify_at
-        .and_then(|at| parse_local_datetime_with(&at, DefaultTime::Notify))
+    old.notify_at
+        .as_deref()
+        .and_then(|at| parse_local_datetime_with(at, DefaultTime::Notify))
         .and_then(|at| reminder::fire_time_of(at, notify_before))
-        .is_some_and(|fire_at| fire_at > chrono::Local::now().naive_local()))
+        .is_some_and(|fire_at| fire_at > chrono::Local::now().naive_local())
 }
 
-/// 把待办移到另一个清单（右键「移动到」）：只改 `list_id`，它的版本 `list_updated_at`（契约 §13-2）与
-/// `updated_at` 都严格递增（随同步传播）；存储的已经是这个清单时什么都不改。归属未知（契约 §12）时显式移动总会写成
-/// 已知——目标是默认清单也一样。目标清单不存在报"清单不存在"，待办不存在报"待办不存在"
+/// 把待办移到另一个清单（右键「移动到」）：只改 `list_id` 与它自己的版本 `list_updated_at`（严格递增，契约 §13-2），
+/// 归属随同步按这个版本传播。不刷新 `updated_at`——其它字段没动过，刷新了会拿本机的旧内容盖掉别处刚改好的。
+/// 存储的已经是这个清单时什么都不改。归属未知（契约 §12）时显式移动总会写成已知——目标是默认清单也一样。
+/// 目标清单不存在报"清单不存在"，待办不存在报"待办不存在"
 pub fn move_to_list(db: &Database, id: i64, list_id: i64) -> Result<Todo, String> {
     db.with_connection(|conn| -> rusqlite::Result<Result<Todo, String>> {
         if !lists::is_valid_target(conn, list_id)? {
@@ -356,7 +343,7 @@ pub fn move_to_list(db: &Database, id: i64, list_id: i64) -> Result<Todo, String
         }
         conn.execute(
             &format!(
-                "UPDATE todos SET list_id = ?1, {SQL_SET_LIST_UPDATED_AT}, {SQL_SET_UPDATED_AT}
+                "UPDATE todos SET list_id = ?1, {SQL_SET_LIST_UPDATED_AT}
                  WHERE id = ?2 AND list_id IS NOT ?1"
             ),
             rusqlite::params![list_id, id],
@@ -395,8 +382,8 @@ enum OrderTable {
 
 /// 把 `ids` 的下标写成 sort_order，只更新 sort_order 真正变化的行，返回更新的行数。
 ///
-/// 只有这些行刷新 updated_at（排序也要随同步传播，新时间严格晚于原值）。以前每次拖拽把传入的
-/// 所有行都刷成"现在"，在记录级 LWW 下会压掉其它设备 / AI 刚对这些待办做的修改（A7）。
+/// 只刷新这些行的排序版本 `sort_updated_at`（严格递增，排序按它随同步传播），不刷新 `updated_at`：拖一条会改动一串
+/// 待办的位置，都刷成"现在"的话，本机还没同步的旧标题、旧描述会盖掉别的设备 / AI 刚对它们做的修改。
 /// 调用方提供事务。
 fn apply_order(conn: &Connection, table: OrderTable, ids: &[i64]) -> rusqlite::Result<usize> {
     let table_name = match table {
@@ -404,7 +391,7 @@ fn apply_order(conn: &Connection, table: OrderTable, ids: &[i64]) -> rusqlite::R
         OrderTable::Subtasks => "subtasks",
     };
     let sql = format!(
-        "UPDATE {table_name} SET sort_order = ?1, {SQL_SET_UPDATED_AT}
+        "UPDATE {table_name} SET sort_order = ?1, {SQL_SET_SORT_UPDATED_AT}
          WHERE id = ?2 AND sort_order IS NOT ?1"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -458,55 +445,47 @@ fn insert_subtask_row(
 ) -> rusqlite::Result<i64> {
     ids::insert_with_fresh_id(next_id, |id| {
         conn.execute(
-            "INSERT INTO subtasks (id, parent_id, title, content, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO subtasks (id, parent_id, title, content, sort_order, sort_updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now', 'localtime'))",
             rusqlite::params![id, parent_id, title, content, sort_order],
         )
         .map(|_| ())
     })
 }
 
-/// 只更新给出的字段，`updated_at` 严格晚于原值（`update_subtask`）
+/// 只更新给出的字段（`update_subtask`）；版本按实际变化刷新，规则同 [`update`]（只变了排序时不动 `updated_at`）
 pub fn update_subtask(
     db: &Database,
     id: i64,
     data: &UpdateSubTaskRequest,
 ) -> Result<SubTask, String> {
-    db.with_connection(|conn| {
-        let mut updates = Vec::new();
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-
-        if let Some(ref title) = data.title {
-            updates.push("title = ?");
-            params.push(Box::new(title.clone()));
+    if data.title.is_none()
+        && data.content.is_none()
+        && data.completed.is_none()
+        && data.sort_order.is_none()
+    {
+        return Err("No fields to update".to_string());
+    }
+    db.with_transaction(|tx| -> rusqlite::Result<SubTask> {
+        let old = load_subtask(tx, id)?;
+        let mut new = old.clone();
+        if let Some(title) = &data.title {
+            new.title = title.clone();
         }
-        if let Some(ref content) = data.content {
-            updates.push("content = ?");
-            params.push(Box::new(content.clone()));
+        if let Some(content) = &data.content {
+            new.content = Some(content.clone());
         }
         if let Some(completed) = data.completed {
-            updates.push("completed = ?");
-            params.push(Box::new(if completed { 1 } else { 0 }));
+            new.completed = completed;
         }
         if let Some(sort_order) = data.sort_order {
-            updates.push("sort_order = ?");
-            params.push(Box::new(sort_order));
+            new.sort_order = sort_order;
         }
-
-        if updates.is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "No fields to update".to_string(),
-            ));
+        sync_store::settle_subtask_versions(&old, &mut new, &now_local());
+        if new != old {
+            sync_store::update_subtask_row(tx, &new)?;
         }
-
-        updates.push(SQL_SET_UPDATED_AT);
-
-        let sql = format!("UPDATE subtasks SET {} WHERE id = ?", updates.join(", "));
-        params.push(Box::new(id));
-
-        let params_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        conn.execute(&sql, params_refs.as_slice())?;
-
-        load_subtask(conn, id)
+        Ok(new)
     })
     .map_err(|e| e.to_string())
 }
@@ -1206,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_todo_between_lists_bumps_its_version_once() {
+    fn moving_a_todo_between_lists_only_changes_its_assignment() {
         let db = db();
         let work = lists::create(&db, "工作").unwrap();
         let todo = create(&db, &create_request("a")).unwrap();
@@ -1220,12 +1199,21 @@ mod tests {
 
         let moved = move_to_list(&db, todo.id, work.id).unwrap();
         assert_eq!(moved.list_id, Some(work.id));
-        assert!(moved.updated_at.as_str() > "2026-01-01 00:00:00");
+        assert!(moved.list_updated_at > todo.list_updated_at);
+        assert_eq!(
+            moved,
+            Todo {
+                list_id: moved.list_id,
+                list_updated_at: moved.list_updated_at.clone(),
+                updated_at: "2026-01-01 00:00:00".to_string(),
+                ..todo.clone()
+            },
+            "记录版本、排序与提醒的版本都不动"
+        );
 
         // 已在目标清单：什么都不改
         let base = seq(&db);
-        let again = move_to_list(&db, todo.id, work.id).unwrap();
-        assert_eq!(again.updated_at, moved.updated_at);
+        assert_eq!(move_to_list(&db, todo.id, work.id).unwrap(), moved);
         assert_eq!(seq(&db), base);
 
         assert_eq!(move_to_list(&db, todo.id, 999).unwrap_err(), "清单不存在");
@@ -1285,11 +1273,10 @@ mod tests {
             .unwrap();
         assert_eq!(get(&db, todo.id).unwrap().list_id, None, "排序也不动归属");
 
-        // 显式移到默认清单：未知变成已知的 1（版本前进，随同步传播）
-        let before = get(&db, todo.id).unwrap().updated_at;
+        // 显式移到默认清单：未知变成已知的 1，有了自己的版本（随同步传播）
         let moved = move_to_list(&db, todo.id, DEFAULT_LIST_ID).unwrap();
         assert_eq!(moved.list_id, Some(DEFAULT_LIST_ID));
-        assert!(moved.updated_at > before);
+        assert!(moved.list_updated_at.is_some());
 
         // 编辑时改了清单：同样变成已知
         db.with_connection(|c| {
@@ -1623,6 +1610,233 @@ mod tests {
         }
     }
 
+    /// 记录、排序、提醒、归属四个版本。取未来的时刻：改过的恰好 + 1 秒，不用和"现在"比
+    type Versions = (String, Option<String>, Option<String>, Option<String>);
+
+    const EDITED: &str = "2099-01-01 08:00:00";
+    const SORTED: &str = "2099-02-01 08:00:00";
+    const REMINDED: &str = "2099-03-01 08:00:00";
+    const MOVED: &str = "2099-04-01 08:00:00";
+
+    fn after(version: &str) -> String {
+        crate::db::time::superseding("", version)
+    }
+
+    fn versions(t: &Todo) -> Versions {
+        (
+            t.updated_at.clone(),
+            t.sort_updated_at.clone(),
+            t.remind_updated_at.clone(),
+            t.list_updated_at.clone(),
+        )
+    }
+
+    /// `update` 刷新哪几个版本（同步契约 §3.3.1「谁刷新什么」）：只看库里的值是不是真的变了，请求里带没带不算——
+    /// 编辑表单会把没改的字段一起提交
+    #[test]
+    fn update_refreshes_only_the_versions_of_what_really_changed() {
+        let db = db();
+        let work = lists::create(&db, "工作").unwrap();
+        // 库里这条：已提醒过、不重复、在默认清单、排第 3
+        let reset = |versions: [Option<&str>; 2]| {
+            db.with_connection(|c| {
+                c.execute("DELETE FROM todos", [])?;
+                c.execute(
+                    "INSERT INTO todos (id, title, sort_order, notify_at, notified, list_id,
+                                        updated_at, sort_updated_at, remind_updated_at, list_updated_at)
+                     VALUES (1, '标题', 3, '2026-05-01 09:00:00', 1, 1, ?1, ?2, ?3, ?4)",
+                    rusqlite::params![EDITED, versions[0], versions[1], MOVED],
+                )
+            })
+            .unwrap();
+        };
+        // (请求, 记录 / 排序 / 提醒 / 归属里哪几个该刷新)
+        let cases = [
+            (serde_json::json!({"title": "新标题"}), "记录"),
+            (serde_json::json!({"completed": true}), "记录"),
+            (serde_json::json!({"startTime": "2026-05-02"}), "记录"),
+            (serde_json::json!({"sortOrder": 5}), "排序"),
+            (serde_json::json!({"listId": work.id}), "归属"),
+            (
+                serde_json::json!({"sortOrder": 5, "listId": work.id}),
+                "排序 归属",
+            ),
+            (
+                serde_json::json!({"sortOrder": 5, "title": "新标题"}),
+                "记录 排序",
+            ),
+            (
+                serde_json::json!({"listId": work.id, "title": "新标题"}),
+                "记录 归属",
+            ),
+            (
+                serde_json::json!({"notifyAt": "2099-05-01 09:00:00"}),
+                "记录 提醒",
+            ),
+            // 时间没变，但重新设置会复位"已提醒"
+            (
+                serde_json::json!({"notifyAt": "2026-05-01T09:00"}),
+                "记录 提醒",
+            ),
+            (serde_json::json!({"clearNotifyAt": true}), "记录 提醒"),
+            (serde_json::json!({"notifyBefore": 15}), "记录 提醒"),
+            (
+                serde_json::json!({"repeatEnabled": true, "repeatType": "daily"}),
+                "记录 提醒",
+            ),
+            // 带着和库里一样的值：什么都没变
+            (
+                serde_json::json!({"title": "标题", "completed": false, "sortOrder": 3, "listId": 1,
+                                   "notifyBefore": 0, "repeatInterval": 1, "clearStartTime": true}),
+                "",
+            ),
+            (serde_json::json!({"clearRepeat": true}), ""),
+            // 空串与没有值是一回事
+            (
+                serde_json::json!({"repeatType": "", "repeatWeekdays": ""}),
+                "",
+            ),
+        ];
+        for (request, changed) in &cases {
+            let request_text = request.to_string();
+            let data: UpdateTodoRequest = serde_json::from_value(request.clone()).unwrap();
+            let bump = |name: &str, version: &str| {
+                if changed.contains(name) {
+                    after(version)
+                } else {
+                    version.to_string()
+                }
+            };
+
+            reset([Some(SORTED), Some(REMINDED)]);
+            let base = seq(&db);
+            let updated = update(&db, 1, &data).unwrap();
+            assert_eq!(
+                versions(&updated),
+                (
+                    bump("记录", EDITED),
+                    Some(bump("排序", SORTED)),
+                    Some(bump("提醒", REMINDED)),
+                    Some(bump("归属", MOVED)),
+                ),
+                "{request_text}"
+            );
+            assert_eq!(
+                seq(&db) - base,
+                i64::from(!changed.is_empty()),
+                "{request_text}：什么都没变时不写库"
+            );
+
+            // 还没有版本的（旧版本写的）：改到的晚于改之前的记录版本；没改到的，记录要换新版本时先定为改之前的记录版本，
+            // 否则会跟着记录一起"变新"，盖掉别处的修改
+            reset([None, None]);
+            let updated = update(&db, 1, &data).unwrap();
+            let group = |name: &str| match (changed.contains(name), changed.contains("记录")) {
+                (true, _) => Some(after(EDITED)),
+                (false, true) => Some(EDITED.to_string()),
+                (false, false) => None,
+            };
+            assert_eq!(
+                versions(&updated),
+                (
+                    bump("记录", EDITED),
+                    group("排序"),
+                    group("提醒"),
+                    Some(bump("归属", MOVED)),
+                ),
+                "没有版本 {request_text}"
+            );
+        }
+    }
+
+    /// 子任务同 [`update_refreshes_only_the_versions_of_what_really_changed`]，只有排序一组
+    #[test]
+    fn update_subtask_refreshes_only_the_versions_of_what_really_changed() {
+        let db = db();
+        let todo = create(&db, &create_request("a")).unwrap();
+        let cases = [
+            (serde_json::json!({"title": "新"}), true, false),
+            (
+                serde_json::json!({"content": "x", "completed": true}),
+                true,
+                false,
+            ),
+            (serde_json::json!({"sortOrder": 7}), false, true),
+            (
+                serde_json::json!({"sortOrder": 7, "title": "新"}),
+                true,
+                true,
+            ),
+            (
+                serde_json::json!({"title": "子任务", "completed": false, "sortOrder": 0}),
+                false,
+                false,
+            ),
+        ];
+        for (request, edited, sorted) in &cases {
+            for sort_version in [Some(SORTED), None] {
+                db.with_connection(|c| {
+                    c.execute("DELETE FROM subtasks", [])?;
+                    c.execute(
+                        "INSERT INTO subtasks (id, parent_id, title, updated_at, sort_updated_at)
+                         VALUES (1, ?1, '子任务', ?2, ?3)",
+                        rusqlite::params![todo.id, EDITED, sort_version],
+                    )
+                })
+                .unwrap();
+                let data: UpdateSubTaskRequest = serde_json::from_value(request.clone()).unwrap();
+                let updated = update_subtask(&db, 1, &data).unwrap();
+                assert_eq!(get_subtask(&db, 1).unwrap(), updated, "返回值就是库里的");
+                let expected_edit = if *edited {
+                    after(EDITED)
+                } else {
+                    EDITED.into()
+                };
+                let expected_sort = match (sorted, sort_version) {
+                    (true, version) => Some(after(version.unwrap_or(EDITED))),
+                    (false, Some(version)) => Some(version.to_string()),
+                    (false, None) => edited.then(|| EDITED.to_string()),
+                };
+                assert_eq!(
+                    (updated.updated_at, updated.sort_updated_at),
+                    (expected_edit, expected_sort),
+                    "{request} {sort_version:?}"
+                );
+            }
+        }
+    }
+
+    /// 新建的待办、子任务（含从文件导入的）：排序与提醒的版本就是新建那一刻
+    #[cfg(feature = "export")]
+    #[test]
+    fn new_records_carry_versions_equal_to_their_creation_time() {
+        let db = db();
+        let todo = create(&db, &create_request("a")).unwrap();
+        let created_at = Some(todo.created_at.clone());
+        assert_eq!(
+            (&todo.sort_updated_at, &todo.remind_updated_at),
+            (&created_at, &created_at)
+        );
+        let dir = temp_dir("versions");
+        std::fs::write(dir.join("一.md"), "正文").unwrap();
+        import_subtasks_from_paths(&db, todo.id, &[dir.to_string_lossy().into_owned()]).unwrap();
+        create_subtask(
+            &db,
+            &CreateSubTaskRequest {
+                parent_id: todo.id,
+                title: "二".to_string(),
+                content: None,
+            },
+        )
+        .unwrap();
+        let subtasks = get(&db, todo.id).unwrap().subtasks;
+        assert_eq!(subtasks.len(), 2);
+        for sub in subtasks {
+            assert_eq!(sub.sort_updated_at, Some(sub.created_at));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// 同步来的版本带着比本机时钟还新的时间戳（对端时钟偏快 / cloud timezone 配错）时，
     /// 本机的修改仍要晚于它，否则下次同步就被它要取代的旧版本覆盖
     #[test]
@@ -1643,10 +1857,17 @@ mod tests {
         update(&db, 1, &upd).unwrap();
         assert_eq!(updated_at_of(&db, "todos", 1), "2099-01-01 08:00:01");
 
+        // 排序只刷新自己的版本；还没有版本的，那时的排序跟着记录走，要晚于（改之前的）记录版本
         db.with_transaction(|tx| apply_order(tx, OrderTable::Todos, &[2, 1]))
             .unwrap();
-        assert_eq!(updated_at_of(&db, "todos", 1), "2099-01-01 08:00:02");
-        assert_eq!(updated_at_of(&db, "todos", 2), "2099-01-01 08:00:01");
+        for id in [1, 2] {
+            assert_eq!(
+                get(&db, id).unwrap().sort_updated_at.as_deref(),
+                Some("2099-01-01 08:00:01")
+            );
+        }
+        assert_eq!(updated_at_of(&db, "todos", 1), "2099-01-01 08:00:01");
+        assert_eq!(updated_at_of(&db, "todos", 2), "2099-01-01 08:00:00");
 
         let sub = update_subtask(
             &db,
@@ -1699,22 +1920,15 @@ mod tests {
         assert_eq!(changed, 2);
         assert_eq!(seq(&db), before + 2, "只有变化的两行计入本地变更");
 
-        let rows: Vec<(i64, i32, String)> = db
-            .with_connection(|c| {
-                let mut stmt =
-                    c.prepare("SELECT id, sort_order, updated_at FROM todos ORDER BY id")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                rows.collect()
-            })
-            .unwrap();
-        assert_eq!((rows[0].0, rows[0].1), (10, 1));
-        assert_eq!((rows[1].0, rows[1].1), (11, 0));
-        assert!(rows[0].2.as_str() > "2026-01-01 00:00:00");
-        assert!(rows[1].2.as_str() > "2026-01-01 00:00:00");
-        assert_eq!(
-            rows[2].2, "2026-01-01 00:00:00",
-            "位置没变的行不刷新 updated_at"
-        );
+        let rows: Vec<Todo> = [10, 11, 12].map(|id| get(&db, id).unwrap()).into();
+        assert_eq!((rows[0].sort_order, rows[1].sort_order), (1, 0));
+        for moved in &rows[..2] {
+            assert!(moved.sort_updated_at.as_deref() > Some("2026-01-01 00:00:00"));
+        }
+        assert_eq!(rows[2].sort_updated_at, None, "位置没变的行不刷新");
+        for row in &rows {
+            assert_eq!(row.updated_at, "2026-01-01 00:00:00", "只挪了位置");
+        }
 
         // 再次提交同样的顺序：什么都不改
         let changed = db

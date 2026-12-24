@@ -2,12 +2,12 @@ use rusqlite::Row;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const SUBTASK_COLUMNS: &str =
-    "id, parent_id, title, content, completed, sort_order, created_at, updated_at";
+    "id, parent_id, title, content, completed, sort_order, created_at, updated_at, sort_updated_at";
 
 pub const TODO_COLUMNS: &str = "id, title, description, color, quadrant, notify_at, notify_before,
      notified, completed, sort_order, start_time, end_time, created_at, updated_at,
      repeat_enabled, repeat_type, repeat_interval, repeat_weekdays, repeat_month_day, list_id,
-     list_updated_at";
+     list_updated_at, sort_updated_at, remind_updated_at";
 
 pub fn subtask_from_row(row: &Row) -> rusqlite::Result<SubTask> {
     Ok(SubTask {
@@ -19,6 +19,7 @@ pub fn subtask_from_row(row: &Row) -> rusqlite::Result<SubTask> {
         sort_order: row.get(5)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
+        sort_updated_at: row.get(8)?,
     })
 }
 
@@ -52,6 +53,8 @@ pub fn todo_from_row(row: &Row) -> rusqlite::Result<Todo> {
             None
         },
         list_id,
+        sort_updated_at: row.get(21)?,
+        remind_updated_at: row.get(22)?,
         subtasks: Vec::new(),
     })
 }
@@ -167,6 +170,13 @@ pub struct Todo {
         deserialize_with = "de_lenient_time"
     )]
     pub list_updated_at: Option<String>,
+    /// `sortOrder` 自己的版本（字段组版本，契约 `sync-protocol.md` §3.3.1，规范时间）；`None` = 没有版本，跟着 `updatedAt` 走。
+    /// 不在记录的 JSON 里：同步文档写的是带内容的章 `sortStamp`（`db::sync_store` 生成上传文档时按当前字段盖），导出文件没有
+    #[serde(skip)]
+    pub sort_updated_at: Option<String>,
+    /// 提醒那组字段（时间、提前量、是否已提醒、重复规则）自己的版本，规则同上；同步文档里是 `remindStamp`
+    #[serde(skip)]
+    pub remind_updated_at: Option<String>,
     #[serde(default)]
     pub subtasks: Vec<SubTask>,
 }
@@ -197,6 +207,9 @@ pub struct SubTask {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// `sortOrder` 自己的版本，同 [`Todo::sort_updated_at`]
+    #[serde(skip)]
+    pub sort_updated_at: Option<String>,
 }
 
 /// 删除墓碑（K2）：同步时用来阻止已删除的记录被另一端"复活"。

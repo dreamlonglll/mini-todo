@@ -3065,3 +3065,6 @@ fn list_value_merge_follows_lww_tombstones_and_union() {
         "看不懂的远端记录原样带上，被墓碑压制的丢掉"
     );
 }
+
+/// 字段组版本（排序 / 提醒各有自己的版本，契约 §3.3.1）
+mod field_groups;
