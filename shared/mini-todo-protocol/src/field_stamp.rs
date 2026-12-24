@@ -31,8 +31,9 @@ pub const REMIND_STAMP_KEY: &str = "remindStamp";
 /// 待办的提醒字段组：这 8 个字段总是一起取自同一边，不会拼出"甲的时间 + 乙的重复规则"。
 ///
 /// 缺失值按 PC 模型的默认值填（`notifyBefore` 0、`notified` / `repeatEnabled` false、`repeatInterval` 1），
-/// `notify_at` 用规范时间（`YYYY-MM-DD HH:MM:SS`）
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `notify_at` 用规范时间（`YYYY-MM-DD HH:MM:SS`）。空串与没有值是一回事：旧数据里两种写法都有，cloud 的 `PATCH` 会把空串写成
+/// `null`；当成不同的话两端会各自认为对方落后、一直互相上传
+#[derive(Debug, Clone)]
 pub struct RemindFields {
     pub notify_at: Option<String>,
     pub notify_before: i64,
@@ -78,12 +79,22 @@ impl RemindFields {
     }
 }
 
+impl PartialEq for RemindFields {
+    /// 与次序、章的内容用同一口径
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RemindFields {}
+
 impl Ord for RemindFields {
     /// 先比提醒时间、再比是否已提醒：同一设置下推进只会让它变大（重复提醒推到下一次、单次提醒变成已提醒）。
     /// 其余字段只用来在同一秒改出不同设置时选出确定的一边
     fn cmp(&self, other: &Self) -> Ordering {
-        self.notify_at
-            .cmp(&other.notify_at)
+        let notify_at = |f: &Self| f.notify_at.clone().unwrap_or_default();
+        notify_at(self)
+            .cmp(&notify_at(other))
             .then_with(|| self.notified.cmp(&other.notified))
             .then_with(|| self.content().cmp(&other.content()))
     }
@@ -437,6 +448,29 @@ mod tests {
             ..ours
         };
         assert!(resolve_remind(ours, theirs).theirs);
+    }
+
+    #[test]
+    fn blank_and_missing_values_are_the_same_content() {
+        let missing = RemindFields::default();
+        let blank = RemindFields {
+            notify_at: Some(String::new()),
+            repeat_type: Some(String::new()),
+            repeat_weekdays: Some(String::new()),
+            ..RemindFields::default()
+        };
+        assert_eq!(missing, blank);
+        assert_eq!(missing.cmp(&blank), Ordering::Equal);
+        assert_eq!(missing.content(), blank.content());
+        for (a, b) in [(&missing, &blank), (&blank, &missing)] {
+            let side = |value| Side {
+                updated_at: T[0],
+                at: Some(T[0]),
+                value,
+            };
+            assert!(!resolve_remind(side(a), side(b)).theirs);
+            assert!(!needs_upload(Some(T[0]), a, Some(T[0]), b), "不能来回上传");
+        }
     }
 
     #[test]
