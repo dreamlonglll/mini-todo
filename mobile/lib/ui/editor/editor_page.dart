@@ -9,10 +9,12 @@
 // 保存规则同 PC `editor/save.rs`：防重入；空标题拦下；新建 → `createTodo`（重复提醒没保存上时提示并原地切成"编辑该待办"，
 // 再点保存走更新、不会重复建）→ 逐个建暂存子任务（失败即停，剩下的下次保存重试）；编辑 → `saveTodo(id, 表单, 加载时的整张表单)`，
 // 只写改过的字段（改没改在 Rust 里判断）。有未保存修改时返回要确认，无未保存修改允许原生预测性返回。
+// 编辑中点「完成任务」/「重新打开」而有未保存的修改：按同一条路径先存下来再标，不弹确认；没存成就不标、留在页面里。
 //
 // 页面开着时这条待办可能在别处被改（同步、提醒到点）：`AppState.loadedChangeSeq` 变了，只读详情整个换成新内容；编辑中只刷新
 // 子任务与完成状态，不动表单（不打断输入）。点「编辑」先重读一次。被别处删掉时保持现在显示的内容。
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -102,6 +104,7 @@ class _EditorPageState extends State<EditorPage> {
   final TextEditingController _title = TextEditingController();
   final TextEditingController _desc = TextEditingController();
   final TextEditingController _addSubtask = TextEditingController();
+  final GlobalKey _titleKey = GlobalKey();
   String? _titleError;
   String _color = kDefaultTodoColor;
   int _quadrant = 4;
@@ -132,6 +135,9 @@ class _EditorPageState extends State<EditorPage> {
   bool _hasUnsavedChanges = false;
   bool _saving = false;
   bool _updatingComplete = false;
+
+  /// 正在保存或标完成：两者做完都会关页，不能同时进行
+  bool get _busy => _saving || _updatingComplete;
 
   // ---- 子任务 ----
   final List<DraftSubtask> _drafts = [];
@@ -375,23 +381,26 @@ class _EditorPageState extends State<EditorPage> {
   // ------------------------------------------------------------------
 
   Future<void> _save() async {
-    if (_saving) return;
-    if (_title.text.trim().isEmpty) {
-      setState(() => _titleError = '请输入待办标题');
-      return;
-    }
-    setState(() {
-      _saving = true;
-      _titleError = null;
-    });
-    final form = _form();
+    if (_busy || !_checkTitle()) return;
+    setState(() => _saving = true);
     final id = _todoId;
     if (id == null) {
-      await _saveNew(form);
+      await _saveNew(_form());
     } else {
-      await _saveExisting(id, form);
+      await _saveExisting(id);
     }
     if (mounted) setState(() => _saving = false);
+  }
+
+  /// 标题不能为空：在标题框下面提示，并滚到看得见的地方（底部的按钮在任何滚动位置都能点）
+  bool _checkTitle() {
+    final ok = _title.text.trim().isNotEmpty;
+    setState(() => _titleError = ok ? null : '请输入待办标题');
+    final field = _titleKey.currentContext;
+    if (!ok && field != null) {
+      unawaited(Scrollable.ensureVisible(field, duration: AppMotion.fast));
+    }
+    return ok;
   }
 
   Future<void> _saveNew(TodoForm form) async {
@@ -421,15 +430,25 @@ class _EditorPageState extends State<EditorPage> {
     Navigator.of(context).pop();
   }
 
-  Future<void> _saveExisting(int id, TodoForm form) async {
+  Future<void> _saveExisting(int id) async {
+    final wrote = await _persist(id);
+    if (wrote == null || !mounted) return;
+    // 什么都没改：没有写库，直接关闭
+    if (wrote) showMessage(context, '待办已保存', kind: MessageKind.success);
+    Navigator.of(context).pop();
+  }
+
+  /// 把表单与暂存的子任务写进库，页面留着。返回有没有写过东西；没写成时返回 `null`（已提示，没写进去的还在页面里）
+  Future<bool?> _persist(int id) async {
+    final form = _form();
     final Todo? updated;
     try {
       updated = await _state.saveTodo(id, form, _loaded);
     } catch (e) {
       if (mounted) showError(context, '保存待办失败', e);
-      return;
+      return null;
     }
-    if (!mounted) return;
+    if (!mounted) return null;
     if (updated != null) {
       final todo = updated;
       setState(() => _enterEditState(todo, form));
@@ -437,14 +456,9 @@ class _EditorPageState extends State<EditorPage> {
     final hadPending = _drafts.isNotEmpty;
     if (hadPending && !await _flushPending(id)) {
       await _refreshTodo();
-      return;
+      return null;
     }
-    if (!mounted) return;
-    // 什么都没改：没有写库，直接关闭
-    if (updated != null || hadPending) {
-      showMessage(context, '待办已保存', kind: MessageKind.success);
-    }
-    Navigator.of(context).pop();
+    return updated != null || hadPending;
   }
 
   /// 暂存子任务按顺序逐个建：成功一个移除一个，失败即停（剩下的下次保存重试）
@@ -477,17 +491,34 @@ class _EditorPageState extends State<EditorPage> {
     return true;
   }
 
+  /// 「完成任务」/「重新打开」：编辑中有没保存的修改就先存下来，存成了才标
   Future<void> _setCompleted(bool completed) async {
     final id = _todoId;
-    if (id == null || _updatingComplete || _todo?.completed == completed) {
-      return;
-    }
+    if (id == null || _busy || _todo?.completed == completed) return;
+    final dirty = !_viewMode && _dirty;
+    if (dirty && !_checkTitle()) return;
     setState(() => _updatingComplete = true);
+    var saved = false;
     try {
+      if (dirty) {
+        final wrote = await _persist(id);
+        if (wrote == null) return;
+        saved = wrote;
+      }
       await _state.setCompleted(id, completed);
-      if (mounted) Navigator.of(context).pop();
+      if (!mounted) return;
+      if (saved) {
+        showMessage(
+          context,
+          completed ? '修改已保存，待办已完成' : '修改已保存，待办已重新打开',
+          kind: MessageKind.success,
+        );
+      }
+      Navigator.of(context).pop();
     } catch (e) {
-      if (mounted) showError(context, completed ? '标记完成失败' : '重新打开失败', e);
+      if (!mounted) return;
+      final failed = completed ? '标记完成失败' : '重新打开失败';
+      showError(context, saved ? '修改已保存，但$failed' : failed, e);
     } finally {
       if (mounted) setState(() => _updatingComplete = false);
     }
@@ -742,7 +773,7 @@ class _EditorPageState extends State<EditorPage> {
         ),
       if (!_viewMode)
         TextButton(
-          onPressed: _saving || _loading ? null : _save,
+          onPressed: _busy || _loading ? null : _save,
           child: _saving
               ? const SizedBox(
                   width: 16,
@@ -846,7 +877,7 @@ class _EditorPageState extends State<EditorPage> {
                           ),
                           minimumSize: const Size.fromHeight(46),
                         ),
-                        onPressed: _updatingComplete
+                        onPressed: _busy
                             ? null
                             : () => _setCompleted(!todo.completed),
                         icon: EpIcon(
@@ -988,6 +1019,7 @@ class _EditorPageState extends State<EditorPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FormItem(
+          key: _titleKey,
           label: '标题',
           required: true,
           child: TextField(

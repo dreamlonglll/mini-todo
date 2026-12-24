@@ -1,5 +1,6 @@
 // 编辑页：新建（预设清单 / 象限、暂存子任务保存后再建、重复提醒没保存上时转成编辑）、只读详情 → 编辑 → 保存
-// （连同加载时的整张表单传回）、页面开着时别处改了这条待办（详情跟着刷新、保存不盖掉）、未保存修改的确认、插入图片。
+// （连同加载时的整张表单传回）、页面开着时别处改了这条待办（详情跟着刷新、保存不盖掉）、未保存修改的确认、
+// 编辑中点「完成任务」先保存再标完成、插入图片。
 
 import 'dart:typed_data';
 
@@ -344,6 +345,152 @@ void main() {
     await tester.tap(find.text('继续编辑'));
     await tester.pumpAndSettle();
     expect(find.text('新建待办'), findsOneWidget);
+  });
+
+  // ---- 底部的「完成任务」/「重新打开」----
+
+  /// 打开这条待办的编辑态并改标题
+  Future<void> editTitle(
+    WidgetTester tester,
+    FakeRepository repo,
+    String title,
+  ) async {
+    final state = await loadedState(repo);
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(todoId: 2, startInEdit: true),
+    );
+    await tester.enterText(_field('请输入待办标题'), title);
+    await tester.pumpAndSettle();
+    repo.calls.clear();
+  }
+
+  List<String> writes(FakeRepository repo) => [
+    for (final c in repo.calls)
+      if (const {'saveTodo', 'createSubtask', 'setTodoCompleted'}.contains(c))
+        c,
+  ];
+
+  testWidgets('编辑中有修改时点「完成任务」：先存下修改再标完成，不弹确认', (tester) async {
+    final repo = _repo();
+    await editTitle(tester, repo, '写周报（终稿）');
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), ['saveTodo', 'setTodoCompleted']);
+    expect(repo.todos.first.title, '写周报（终稿）');
+    expect(repo.todos.first.completed, isTrue);
+    expect(find.text('编辑待办'), findsNothing, reason: '成功后返回');
+    expect(find.text('修改已保存，待办已完成'), findsOneWidget);
+    expect(find.text('有未保存的修改，确定放弃并关闭吗？'), findsNothing);
+  });
+
+  testWidgets('编辑中有修改时点「重新打开」：先存下修改再重新打开', (tester) async {
+    final repo = _repo();
+    repo.changeElsewhere(2, (t) => t.copyWith(completed: true));
+    await editTitle(tester, repo, '写周报（终稿）');
+    await tester.tap(find.text('重新打开'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), ['saveTodo', 'setTodoCompleted']);
+    expect(repo.todos.first.title, '写周报（终稿）');
+    expect(repo.todos.first.completed, isFalse);
+    expect(find.text('修改已保存，待办已重新打开'), findsOneWidget);
+  });
+
+  testWidgets('点「完成任务」时保存失败：留在页面里、不标完成、内容还在', (tester) async {
+    final repo = _repo();
+    await editTitle(tester, repo, '写周报（终稿）');
+    repo.failures['saveTodo'] = '磁盘已满';
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), ['saveTodo']);
+    expect(find.text('保存待办失败：磁盘已满'), findsOneWidget);
+    expect(find.text('编辑待办'), findsOneWidget);
+    expect(find.text('写周报（终稿）'), findsOneWidget);
+    expect(repo.todos.first.completed, isFalse);
+  });
+
+  testWidgets('修改存下了、标完成失败：留在页面里，再点一次只标完成', (tester) async {
+    final repo = _repo();
+    await editTitle(tester, repo, '写周报（终稿）');
+    repo.failures['setTodoCompleted'] = '磁盘已满';
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(find.text('修改已保存，但标记完成失败：磁盘已满'), findsOneWidget);
+    expect(find.text('编辑待办'), findsOneWidget);
+    expect(repo.todos.first.title, '写周报（终稿）');
+    expect(repo.todos.first.completed, isFalse);
+
+    repo.calls.clear();
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), ['setTodoCompleted']);
+    expect(repo.todos.first.completed, isTrue);
+    expect(find.text('编辑待办'), findsNothing);
+  });
+
+  testWidgets('标题改空后点「完成任务」：同「保存」一样提示（滚到看得见的地方），不标完成', (tester) async {
+    final repo = _repo();
+    await editTitle(tester, repo, '');
+    await _scrollTo(tester, _field('添加子任务...'));
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), isEmpty);
+    expect(repo.todos.first.completed, isFalse);
+    expect(find.text('编辑待办'), findsOneWidget);
+    final title = tester.widget<TextField>(_field('请输入待办标题'));
+    expect(title.decoration!.errorText, '请输入待办标题');
+    expect(_field('请输入待办标题').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('没有修改时点「完成任务」（只读详情、编辑态）：只标完成，直接返回', (tester) async {
+    for (final edit in [false, true]) {
+      final repo = _repo();
+      final state = await loadedState(repo);
+      await pumpPage(tester, state, EditorPage(todoId: 2, startInEdit: edit));
+      repo.calls.clear();
+      await tester.tap(find.text('完成任务'));
+      await tester.pumpAndSettle();
+      expect(writes(repo), ['setTodoCompleted']);
+      expect(repo.todos.first.completed, isTrue);
+      expect(find.byType(EditorPage), findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('还有没建成的暂存子任务时点「完成任务」：先建完再标，建不成就不标', (tester) async {
+    final repo = _repo()..createRepeatError = '重复设置无效';
+    final state = await loadedState(repo);
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(preset: NewTodoPreset(listId: 1)),
+    );
+    await tester.enterText(_field('请输入待办标题'), '每天喝水');
+    await _scrollTo(tester, _field('添加子任务...'));
+    await tester.enterText(_field('添加子任务...'), '上午一杯');
+    await tester.tap(find.text('添加'));
+    await tester.pumpAndSettle();
+    // 待办建好了、重复提醒没保存上：页面变成编辑该待办，子任务还没建
+    await tester.tap(find.text('创建'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑待办'), findsOneWidget);
+    repo.calls.clear();
+
+    repo.failures['createSubtask'] = '磁盘已满';
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(writes(repo), isNot(contains('setTodoCompleted')));
+    expect(find.text('编辑待办'), findsOneWidget);
+    expect(find.text('1 个子任务尚未创建，点击「保存」重试'), findsOneWidget);
+
+    await tester.tap(find.text('完成任务'));
+    await tester.pumpAndSettle();
+    expect(repo.todos.first.subtasks.single.title, '上午一杯');
+    expect(repo.todos.first.completed, isTrue);
+    expect(find.text('修改已保存，待办已完成'), findsOneWidget);
+    expect(find.text('编辑待办'), findsNothing);
   });
 
   testWidgets('详情里勾选子任务直接写库', (tester) async {
