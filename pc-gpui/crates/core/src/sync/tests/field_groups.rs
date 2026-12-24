@@ -550,7 +550,7 @@ fn an_old_pc_writing_back_a_stale_order_is_repaired_by_one_upload() {
     let (pc, phone) = (fx.engine(), device(&fx, &phone_db, "phone"));
     let mut old = OldDevice::new(false);
     let ids: Vec<i64> = at(&fx.db, T[0], || {
-        (0..3)
+        (0..4)
             .map(|i| create(&fx.db, &format!("第 {i} 条"), None))
             .collect()
     });
@@ -558,10 +558,12 @@ fn an_old_pc_writing_back_a_stale_order_is_repaired_by_one_upload() {
     phone.sync(false).unwrap();
     assert!(!old.sync_with(&fx), "第一次只是拿到数据");
 
-    let on_top = vec![ids[2], ids[0], ids[1]];
+    // 旧版本改的是没挪位置的最后一条：改挪过的，它的旧位置会随那次编辑胜出，两条排序值相同，
+    // 先后只看 id，而同一毫秒里建的几条 id 先后是随机的
+    let on_top = vec![ids[2], ids[0], ids[1], ids[3]];
     at(&fx.db, T[1], || todo::reorder(&fx.db, &on_top).unwrap());
     pc.sync(false).unwrap();
-    old.edit(ids[1], T[2], json!({"title": "旧版本改的标题"}));
+    old.edit(ids[3], T[2], json!({"title": "旧版本改的标题"}));
     assert!(old.sync_with(&fx));
     let written = todo_of(&fx.remote(), ids[2]);
     assert_eq!(written["sortOrder"], 2, "前提：旧排序被写了回去");
@@ -574,7 +576,7 @@ fn an_old_pc_writing_back_a_stale_order_is_repaired_by_one_upload() {
     assert_eq!(fx.count(PUT_DOC), 1, "补传一次");
     for db in [&fx.db, &phone_db] {
         assert_eq!(order(db), on_top);
-        assert_eq!(get(db, ids[1]).title, "旧版本改的标题");
+        assert_eq!(get(db, ids[3]).title, "旧版本改的标题");
     }
     // 旧版本拿到补传的文档：`updatedAt` 都一样，它不采纳、也不会再写回去
     for _ in 0..3 {
