@@ -233,7 +233,7 @@ impl Reminder {
 }
 
 /// 某一次提醒时间扣除提前量后的触发时刻；提前量为负时 `None`
-fn fire_time_of(notify_at: NaiveDateTime, notify_before: i32) -> Option<NaiveDateTime> {
+pub(crate) fn fire_time_of(notify_at: NaiveDateTime, notify_before: i32) -> Option<NaiveDateTime> {
     (notify_before >= 0).then(|| notify_at - chrono::Duration::minutes(i64::from(notify_before)))
 }
 

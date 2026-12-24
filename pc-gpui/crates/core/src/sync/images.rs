@@ -22,7 +22,9 @@ pub(super) struct ImageTransfer<'a> {
     dir: &'a Path,
     /// 已确认存在于远端的图片名（PROPFIND 列表 + 本次上传成功的）
     remote_known: BTreeSet<String>,
-    upload_done: bool,
+    /// 本次上传的结果：`None` = 本次没有核对过，`Some(true)` = 还有图片没能确认已在远端
+    /// （同步收尾时落库，见 `settings::KEY_IMAGES_PENDING`）
+    pub upload_pending: Option<bool>,
     tried_download: HashSet<String>,
     pub uploaded: u32,
     pub downloaded: u32,
@@ -34,17 +36,19 @@ impl<'a> ImageTransfer<'a> {
             client,
             dir,
             remote_known: BTreeSet::new(),
-            upload_done: false,
+            upload_pending: None,
             tried_download: HashSet::new(),
             uploaded: 0,
             downloaded: 0,
         }
     }
 
-    /// 本地图片目录里名字安全的文件
-    fn local_names(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.dir) else {
-            return Vec::new();
+    /// 本地图片目录里名字安全的文件；目录还没建 = 没有图片
+    fn local_names(&self) -> std::io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         let mut names: Vec<String> = entries
             .flatten()
@@ -59,7 +63,7 @@ impl<'a> ImageTransfer<'a> {
             })
             .collect();
         names.sort();
-        names
+        Ok(names)
     }
 
     /// 下载远端列出、本地缺失、且仍被本地待办 / 子任务引用的图片（最多 4 路有限并发）；失败只记日志。
@@ -130,19 +134,36 @@ impl<'a> ImageTransfer<'a> {
     ///
     /// 未被引用的本地孤儿图片（如草稿取消保存或删除待办后残留）不上传，避免污染只增不减的远端
     /// `images` 清单；引用扫描失败时退回上传全部合法本地图片。远端清单用一次 PROPFIND Depth 1，
-    /// 失败时退化为逐个 HEAD；单张失败只记日志，不阻断同步。
+    /// 失败时退化为逐个 HEAD；单张失败只记日志，不阻断同步，结果记在 [`Self::upload_pending`]。
+    /// 真的要开始传之前先调 `before_upload`（落下"待上传"标记）。
     pub(super) fn upload_missing(
         &mut self,
         referenced: impl FnOnce() -> Result<HashSet<String>, String>,
+        before_upload: impl FnOnce(),
     ) {
-        if self.upload_done {
-            return;
+        if self.upload_pending.is_none() {
+            let pending = self.try_upload_missing(referenced, before_upload);
+            self.upload_pending = Some(pending);
         }
-        self.upload_done = true;
+    }
 
-        let mut names = self.local_names();
+    /// [`Self::upload_missing`] 本体；返回是否还有没能确认已在远端的图片。
+    ///
+    /// 每次都按"现在本地有、且仍被引用"重新算要传哪些，不记具体文件名：引用没了、本地文件删了的图片自然不再算遗留
+    fn try_upload_missing(
+        &mut self,
+        referenced: impl FnOnce() -> Result<HashSet<String>, String>,
+        before_upload: impl FnOnce(),
+    ) -> bool {
+        let mut names = match self.local_names() {
+            Ok(names) => names,
+            Err(e) => {
+                log::warn!("[sync] 读取本地图片目录失败，本次不上传图片: {}", e);
+                return true;
+            }
+        };
         if names.is_empty() {
-            return;
+            return false;
         }
         match referenced() {
             Ok(set) => {
@@ -156,7 +177,7 @@ impl<'a> ImageTransfer<'a> {
             Err(e) => log::warn!("[sync] {e}，按目录清单上传全部本地图片"),
         }
         if names.is_empty() {
-            return;
+            return false;
         }
         let listing: Option<HashSet<String>> = match self.client.list_names(REMOTE_IMAGES_DIR) {
             Ok(list) => Some(list.into_iter().collect()),
@@ -170,6 +191,7 @@ impl<'a> ImageTransfer<'a> {
                 .extend(list.iter().filter(|n| is_safe_image_name(n)).cloned());
         }
 
+        let mut unchecked = false;
         let mut to_upload: Vec<String> = Vec::new();
         for name in names {
             let present = match &listing {
@@ -178,6 +200,7 @@ impl<'a> ImageTransfer<'a> {
                     Ok(present) => present,
                     Err(e) => {
                         log::warn!("[sync] 检查远端图片 {} 失败，本次跳过: {}", name, e);
+                        unchecked = true;
                         continue;
                     }
                 },
@@ -189,13 +212,15 @@ impl<'a> ImageTransfer<'a> {
             }
         }
         if to_upload.is_empty() {
-            return;
+            return unchecked;
         }
+        before_upload();
         // 多图并发上传前先确保远端目录已存在，避免多个线程同时触发 404 → MKCOL 竞争
         if to_upload.len() > 1 {
             let _ = self.client.ensure_dir(REMOTE_IMAGES_DIR);
         }
-        let workers = to_upload.len().min(IMAGE_TRANSFER_CONCURRENCY);
+        let wanted = to_upload.len();
+        let workers = wanted.min(IMAGE_TRANSFER_CONCURRENCY);
         let queue = std::sync::Mutex::new(to_upload.into_iter());
         let uploaded_names = std::sync::Mutex::new(Vec::<String>::new());
         let client = self.client;
@@ -224,8 +249,22 @@ impl<'a> ImageTransfer<'a> {
         let done = uploaded_names
             .into_inner()
             .unwrap_or_else(|e| e.into_inner());
+        let failed = done.len() < wanted;
         self.uploaded += done.len() as u32;
         self.remote_known.extend(done);
+        unchecked || failed
+    }
+
+    /// 本次核对 / 上传图片之后，是否需要为它们再传一次文档：其它设备（含旧版本）只按文档的 `images` 清单下载，
+    /// 远端文档没变时它们连清单都不会再看
+    pub(super) fn needs_doc_upload(&self, remote: &SyncData) -> bool {
+        if self.uploaded > 0 {
+            return true;
+        }
+        let listed: HashSet<&str> = remote.images.iter().map(String::as_str).collect();
+        self.remote_known
+            .iter()
+            .any(|name| !listed.contains(name.as_str()))
     }
 
     /// 上传文档里的图片清单：远端原清单 ∪ 已知存在于远端的图片（只保留安全文件名）

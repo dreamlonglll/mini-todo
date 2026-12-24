@@ -16,7 +16,7 @@
 //! 互斥（同一时刻只允许一个同步，含强制拉取 / 推送）
 //! 最多 4 轮：
 //!   本地有未同步变更（local_seq ≠ synced_seq，或设置版本 > 基准里的 settingsUpdatedAt）、
-//!   手动同步（`full: true`）或每第 FULL_GET_EVERY 轮 → 无条件 GET；
+//!   有图片没传完（或还没核对过）、手动同步（`full: true`）或每第 FULL_GET_EVERY 轮 → 无条件 GET；
 //!   否则基准里有 ETag 时带 If-None-Match 的条件 GET，304 → 无变化，结束
 //!     （不用 If-Modified-Since：nginx 按整秒比较，同一秒内的写入会被漏掉；
 //!      nginx 的 ETag 也只到秒，同秒等长的改写同样 304，所以要定期无条件 GET 兜底）
@@ -25,6 +25,7 @@
 //!     待办清单（`todoLists` / `listTombstones`，v31）同一套规则，被删清单的窗口记录随之清理
 //!   下载远端列出、本地缺失的图片
 //!   生成上传文档：本地 ∪ 远端（墓碑压制），保留远端的未知顶层键与本地无法识别的记录
+//!   有图片没传完（或还没核对过）→ 先补传；补上的要写进文档的 images 清单，算作需要上传
 //!   不需要上传（无本地变更且文档与远端等价）→ 记基准，结束
 //!   先传缺失图片，再条件 PUT（知道 ETag → If-Match: "<opaque>"，否则不带条件；
 //!   绝不发 If-Unmodified-Since：Apache 拿亚秒 mtime 比较，永远 412）
@@ -38,6 +39,11 @@
 //! 基准（`webdav_remote_etag` / `webdav_last_modified` / `webdav_synced_settings_at`）只在
 //! "远端内容已完整合并且本地没有需要上传的东西"或"上传成功"之后才落库：永远不会把一个
 //! 没合并过的 GET 记成基准（A2 / A4）。条件请求只用 ETag；Last-Modified 只作记录。
+//!
+//! 图片没传上去不影响文档同步，但 `synced_seq` 随之追平，之后没有本地变更就不会再走到上传图片那一步，所以另记一个
+//! 设备本地的标记 `webdav_images_pending`：开始传之前先落下（中途被杀也能补上），收尾时与 `synced_seq` 同一事务里
+//! 按实际结果改写；没有遗留时每次同步不多发请求、不扫图片目录。键不存在 = 还没核对过（没有这个标记的旧版本可能已经
+//! 漏传过图片），同样核对一次，之后就有确定值了。
 //!
 //! 删除通过墓碑传播；正常同步里没有"缺席即删除"。手动导入走 [`crate::data::import_json`]。
 
@@ -59,12 +65,15 @@ use images::REMOTE_IMAGES_DIR;
 
 pub use settings::{get_settings, save_settings, test_connection, SyncSettings};
 use settings::{
-    load_connection, KEY_LAST_MODIFIED, KEY_LAST_SYNC_AT, KEY_REMOTE_ETAG, KEY_SYNCED_SETTINGS_AT,
+    load_connection, KEY_IMAGES_PENDING, KEY_LAST_MODIFIED, KEY_LAST_SYNC_AT, KEY_REMOTE_ETAG,
+    KEY_SYNCED_SETTINGS_AT,
 };
 
 use crate::data::{adopt_settings_json, read_app_settings, settings_version};
 use crate::db::paths;
-use crate::db::settings_kv::{get_setting, get_setting_or, set_setting};
+use crate::db::settings_kv::{
+    get_bool_setting, get_setting, get_setting_or, set_bool_setting, set_setting,
+};
 use crate::db::sync_store::{self, MergeStats};
 use crate::db::time::now_local;
 use crate::db::Database;
@@ -288,6 +297,8 @@ struct PreState {
     base: RemoteVersion,
     /// 从未与当前远端成功同步过（新设备 / 换了服务器）：远端设置优先
     first_sync: bool,
+    /// 之前有图片没传完，或还没核对过（[`KEY_IMAGES_PENDING`]）
+    images_pending: bool,
 }
 
 impl PreState {
@@ -329,6 +340,7 @@ impl SyncEngine<'_> {
                     synced_seq: sync_store::synced_seq(conn)?,
                     settings_version: settings_version(conn)?.unwrap_or_default(),
                     first_sync: last_sync_at.is_empty() && synced_settings_at.is_empty(),
+                    images_pending: get_bool_setting(conn, KEY_IMAGES_PENDING, true),
                     synced_settings_at,
                     base: RemoteVersion {
                         etag: non_empty(KEY_REMOTE_ETAG)?,
@@ -379,14 +391,30 @@ impl SyncEngine<'_> {
             .map_err(|e| format!("读取本地数据失败: {}", e))
     }
 
+    /// 上传远端缺的图片（一次同步只做一次）；真的有要传的就先落下"没传完"标记
+    fn upload_images(&self, images: &mut ImageTransfer<'_>) {
+        images.upload_missing(
+            || crate::todo::referenced_image_names(self.db),
+            || {
+                let marked = self
+                    .db
+                    .with_connection(|conn| set_bool_setting(conn, KEY_IMAGES_PENDING, true));
+                if let Err(e) = marked {
+                    log::warn!("[sync] 记录待上传图片标记失败: {}", e);
+                }
+            },
+        );
+    }
+
     /// 同步成功收尾：记基准、synced_seq、设置基准、同步时间，清理过期的待办 / 子任务墓碑
-    /// （清单墓碑永不过期，契约 §13-10）
+    /// （清单墓碑永不过期，契约 §13-10）。`images_pending`：图片是否没传完，`None` = 本次没核对过，标记保持原样
     fn finish(
         &self,
         base: &RemoteVersion,
         synced_seq: i64,
         synced_settings_at: &str,
         cutoff: &str,
+        images_pending: Option<bool>,
     ) -> Result<String, String> {
         let at = iso_now();
         self.db
@@ -400,6 +428,9 @@ impl SyncEngine<'_> {
                 set_setting(tx, KEY_SYNCED_SETTINGS_AT, synced_settings_at)?;
                 set_setting(tx, KEY_LAST_SYNC_AT, &at)?;
                 sync_store::set_synced_seq(tx, synced_seq)?;
+                if let Some(pending) = images_pending {
+                    set_bool_setting(tx, KEY_IMAGES_PENDING, pending)?;
+                }
                 sync_store::purge_tombstones_before(tx, cutoff)?;
                 Ok(())
             })
@@ -496,16 +527,23 @@ impl SyncEngine<'_> {
             let dirty = pre.dirty();
             let cutoff = sync_store::retention_cutoff();
 
-            // 本地有变更时反正要拿到远端全文来合并，直接无条件 GET；手动同步 / 兜底轮也无条件
+            // 本地有变更时反正要拿到远端全文来合并，直接无条件 GET；手动同步 / 兜底轮也无条件。
+            // 有图片要补传时同样：补上之后要更新远端文档的 images 清单，得先有全文
             let conditional =
-                (!full && !dirty && attempt == 0 && pre.base.etag.is_some()).then_some(&pre.base);
+                (!full && !dirty && !pre.images_pending && attempt == 0 && pre.base.etag.is_some())
+                    .then_some(&pre.base);
             let (remote, version, remote_encrypted) = match self
                 .client
                 .get(SYNC_DATA_FILE, conditional)?
             {
                 GetOutcome::NotModified => {
-                    let at =
-                        self.finish(&pre.base, pre.local_seq, &pre.synced_settings_at, &cutoff)?;
+                    let at = self.finish(
+                        &pre.base,
+                        pre.local_seq,
+                        &pre.synced_settings_at,
+                        &cutoff,
+                        images.upload_pending,
+                    )?;
                     report.finalize(false, at, &images);
                     return Ok(report);
                 }
@@ -539,9 +577,17 @@ impl SyncEngine<'_> {
                 .as_deref()
                 .is_some_and(|p| !p.is_empty());
             let format_changed = want_encrypted != remote_encrypted;
+            if pre.images_pending {
+                self.upload_images(&mut images);
+            }
             let need_upload = match &remote {
                 None => true,
-                Some(r) => dirty || format_changed || doc_differs(&doc, r, &cutoff),
+                Some(r) => {
+                    dirty
+                        || format_changed
+                        || images.needs_doc_upload(r)
+                        || doc_differs(&doc, r, &cutoff)
+                }
             };
 
             if !need_upload {
@@ -549,13 +595,19 @@ impl SyncEngine<'_> {
                     .as_ref()
                     .and_then(|r| r.settings_updated_at.clone())
                     .unwrap_or_default();
-                let at = self.finish(&version, local.records.seq, &synced_settings_at, &cutoff)?;
+                let at = self.finish(
+                    &version,
+                    local.records.seq,
+                    &synced_settings_at,
+                    &cutoff,
+                    images.upload_pending,
+                )?;
                 report.finalize(false, at, &images);
                 return Ok(report);
             }
 
             // K5：先传缺失且被引用的本地图片，再传 sync-data
-            images.upload_missing(|| crate::todo::referenced_image_names(self.db));
+            self.upload_images(&mut images);
             doc.images = images.merged_list(remote.as_ref());
 
             let precondition = if remote.is_some() {
@@ -570,6 +622,7 @@ impl SyncEngine<'_> {
                         local.records.seq,
                         doc.settings_updated_at.as_deref().unwrap_or(""),
                         &cutoff,
+                        images.upload_pending,
                     )?;
                     report.finalize(true, at, &images);
                     return Ok(report);
@@ -640,7 +693,14 @@ impl SyncEngine<'_> {
         });
 
         let synced_settings_at = remote.settings_updated_at.clone().unwrap_or_default();
-        let at = self.finish(&version, seq, &synced_settings_at, &cutoff)?;
+        // 强制拉取不传图片（没核对过，`None`）：之前的遗留留给下一次智能同步
+        let at = self.finish(
+            &version,
+            seq,
+            &synced_settings_at,
+            &cutoff,
+            images.upload_pending,
+        )?;
         report.finalize(false, at, &images);
         Ok(report)
     }
@@ -694,7 +754,7 @@ impl SyncEngine<'_> {
                 &self.device_id,
                 &cutoff,
             );
-            images.upload_missing(|| crate::todo::referenced_image_names(self.db));
+            self.upload_images(&mut images);
             doc.images = images.merged_list(remote.as_ref());
 
             let precondition = choose_put_precondition(&version);
@@ -705,6 +765,7 @@ impl SyncEngine<'_> {
                         local.records.seq,
                         doc.settings_updated_at.as_deref().unwrap_or(""),
                         &cutoff,
+                        images.upload_pending,
                     )?;
                     report.finalize(true, at, &images);
                     return Ok(report);

@@ -5,7 +5,7 @@
 use crate::db::paths::{self, is_safe_image_name};
 use crate::db::sync_store;
 use crate::db::time::{
-    normalize_datetime, now_local, DefaultTime, SQL_SET_LIST_UPDATED_AT,
+    normalize_datetime, now_local, parse_local_datetime_with, DefaultTime, SQL_SET_LIST_UPDATED_AT,
     SQL_SET_LIST_UPDATED_AT_IF_MOVED, SQL_SET_UPDATED_AT,
 };
 use crate::db::{
@@ -14,6 +14,7 @@ use crate::db::{
 };
 use crate::ids;
 use crate::lists::{self, LIST_NOT_FOUND};
+use crate::reminder;
 use rusqlite::{Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
@@ -172,9 +173,10 @@ fn create_with_ids(
     .map_err(|e| e.to_string())?
 }
 
-/// 只更新给出的字段（`clear_*` 标志清空；改提醒时间重置已通知；开启重复提醒时提前量归零），
-/// `updated_at` 严格晚于原值（`update_todo`）。`list_id: Some` 且清单真的变了（含未知 → 已知）时，归属的版本
-/// `list_updated_at` 同样严格递增；`None` 时归属与它的版本都不动（契约 §13-2）
+/// 只更新给出的字段（`clear_*` 标志清空；改提醒时间重置已通知，只改提前量时见 [`notify_before_rearms`]；
+/// 开启重复提醒时提前量归零，关掉重复提醒时没给提前量也归零），`updated_at` 严格晚于原值（`update_todo`）。
+/// `list_id: Some` 且清单真的变了（含未知 → 已知）时，归属的版本 `list_updated_at` 同样严格递增；
+/// `None` 时归属与它的版本都不动（契约 §13-2）
 pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, String> {
     let times = TodoTimes::normalize(
         data.notify_at.as_deref(),
@@ -201,6 +203,7 @@ pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, 
         updates.push("quadrant = ?");
         params.push(Box::new(quadrant));
     }
+    let notify_at_touched = data.clear_notify_at || times.notify_at.is_some();
     // 明确清除通知时间
     if data.clear_notify_at {
         updates.push("notify_at = NULL");
@@ -244,7 +247,10 @@ pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, 
         updates.push("repeat_interval = 1");
         updates.push("repeat_weekdays = NULL");
         updates.push("repeat_month_day = NULL");
-        updates.push("notify_before = 0");
+        // 同时选了提前量时以请求为准（上面已写）：同一列赋值两次，SQLite 取后一个
+        if data.notify_before.is_none() {
+            updates.push("notify_before = 0");
+        }
     } else {
         if let Some(enabled) = data.repeat_enabled {
             updates.push("repeat_enabled = ?");
@@ -284,7 +290,6 @@ pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, 
 
     // 严格晚于原值：同一秒内的两次修改、或原值来自时钟偏快的设备时，新版本仍然胜出
     updates.push(SQL_SET_UPDATED_AT);
-    let sql = format!("UPDATE todos SET {} WHERE id = ?", updates.join(", "));
     params.push(Box::new(id));
 
     db.with_connection(|conn| -> rusqlite::Result<Result<Option<Todo>, String>> {
@@ -293,12 +298,52 @@ pub fn update(db: &Database, id: i64, data: &UpdateTodoRequest) -> Result<Todo, 
                 return Ok(Err(LIST_NOT_FOUND.to_string()));
             }
         }
+        if !notify_at_touched && notify_before_rearms(conn, id, data)? {
+            updates.push("notified = 0");
+        }
+        let sql = format!("UPDATE todos SET {} WHERE id = ?", updates.join(", "));
         let params_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
         conn.execute(&sql, params_refs.as_slice())?;
         Ok(Ok(load_todo(conn, id)?))
     })
     .map_err(|e| e.to_string())??
     .ok_or_else(|| "待办不存在".to_string())
+}
+
+/// 没动提醒时间、只改了提前量时，这次更新是否要把 `notified` 复位（已经提前提醒过的，到新的时刻再提醒一次）：
+/// 提前量与库里的不同（NULL 按 0）、更新后不是重复提醒、提醒时间合法，且新的触发时刻还没到。
+///
+/// 必须比较旧值：界面每次保存都会带上提前量，不比较的话改个标题就会重新提醒。新的触发时刻已经过去时不复位，
+/// 否则一保存就立刻弹。cloud 的 `PATCH /todos/:id` 是同一条规则，改这里两边一起改
+fn notify_before_rearms(
+    conn: &Connection,
+    id: i64,
+    data: &UpdateTodoRequest,
+) -> rusqlite::Result<bool> {
+    let Some(notify_before) = data.notify_before else {
+        return Ok(false);
+    };
+    let stored = conn
+        .prepare_cached("SELECT notify_at, notify_before, repeat_enabled FROM todos WHERE id = ?1")?
+        .query_row([id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i32>>(1)?.unwrap_or(0),
+                row.get::<_, i32>(2).unwrap_or(0) != 0,
+            ))
+        })
+        .optional()?;
+    let Some((notify_at, old_notify_before, was_repeating)) = stored else {
+        return Ok(false);
+    };
+    let repeating = !data.clear_repeat && data.repeat_enabled.unwrap_or(was_repeating);
+    if repeating || notify_before == old_notify_before {
+        return Ok(false);
+    }
+    Ok(notify_at
+        .and_then(|at| parse_local_datetime_with(&at, DefaultTime::Notify))
+        .and_then(|at| reminder::fire_time_of(at, notify_before))
+        .is_some_and(|fire_at| fire_at > chrono::Local::now().naive_local()))
 }
 
 /// 把待办移到另一个清单（右键「移动到」）：只改 `list_id`，它的版本 `list_updated_at`（契约 §13-2）与
@@ -965,6 +1010,7 @@ fn insert_imported_subtasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::time::format_canonical;
 
     fn db() -> Database {
         Database::new_in_memory().expect("内存库")
@@ -1365,6 +1411,144 @@ mod tests {
             .unwrap_err(),
             "待办不存在"
         );
+    }
+
+    // ---- 提前量 ----
+
+    /// 建一条已经提醒过的待办（`notified = 1`）：提醒时间在 `minutes` 分钟之后，提前量 `before`（`None` = 库里是 NULL）
+    fn reminded_todo(db: &Database, minutes: i64, before: Option<i32>) -> i64 {
+        let mut req = create_request("a");
+        req.notify_at = Some(minutes_from_now(minutes));
+        let id = create(db, &req).unwrap().id;
+        db.with_connection(|c| {
+            c.execute(
+                "UPDATE todos SET notified = 1, notify_before = ?1 WHERE id = ?2",
+                rusqlite::params![before, id],
+            )
+        })
+        .unwrap();
+        id
+    }
+
+    fn minutes_from_now(minutes: i64) -> String {
+        format_canonical(&(chrono::Local::now().naive_local() + chrono::Duration::minutes(minutes)))
+    }
+
+    /// 关掉重复的同时选了提前量：以请求为准；没给时归零（重复提醒本来就没有提前量）
+    #[test]
+    fn clearing_repeat_keeps_the_requested_notify_before() {
+        let db = db();
+        for (requested, expected) in [(Some(15), 15), (Some(0), 0), (None, 0)] {
+            let id = reminded_todo(&db, 60, Some(5));
+            db.with_connection(|c| {
+                c.execute(
+                    "UPDATE todos SET repeat_enabled = 1, repeat_type = 'daily' WHERE id = ?1",
+                    [id],
+                )
+            })
+            .unwrap();
+            let mut upd = update_request();
+            upd.clear_repeat = true;
+            upd.notify_before = requested;
+            let todo = update(&db, id, &upd).unwrap();
+            assert_eq!(todo.notify_before, expected, "{requested:?}");
+            assert!(!todo.repeat_enabled);
+            assert_eq!(todo.repeat_type, None);
+        }
+
+        // 开启重复时提前量照旧归零
+        let id = reminded_todo(&db, 60, Some(5));
+        let mut upd = update_request();
+        upd.repeat_enabled = Some(true);
+        upd.notify_before = Some(15);
+        assert_eq!(update(&db, id, &upd).unwrap().notify_before, 0);
+    }
+
+    /// 已经提前提醒过，再把提前量改到还没到点的时刻：到点要再提醒一次。
+    /// 提前量没变（界面每次保存都会带上它）、新的触发时刻已经过去时都不复位，否则改个标题就会再弹
+    #[test]
+    fn changing_notify_before_rearms_only_when_the_new_time_is_ahead() {
+        let db = db();
+        let set_before = |id: i64, before: i32| {
+            let mut upd = update_request();
+            upd.title = Some("b".to_string());
+            upd.notify_before = Some(before);
+            update(&db, id, &upd).unwrap()
+        };
+
+        let todo = set_before(reminded_todo(&db, 30, Some(60)), 15);
+        assert_eq!((todo.notified, todo.notify_before), (false, 15));
+
+        let todo = set_before(reminded_todo(&db, 30, Some(15)), 15);
+        assert!(todo.notified, "提前量没变");
+        let todo = set_before(reminded_todo(&db, 30, None), 0);
+        assert!(todo.notified, "库里的 NULL 就是 0");
+        let todo = set_before(reminded_todo(&db, 30, None), 5);
+        assert!(!todo.notified);
+
+        let todo = set_before(reminded_todo(&db, 30, Some(60)), 45);
+        assert_eq!((todo.notified, todo.notify_before), (true, 45));
+        let todo = set_before(reminded_todo(&db, -1, Some(60)), 0);
+        assert!(todo.notified, "提醒时间本身已经过了");
+        let todo = set_before(reminded_todo(&db, 30, Some(60)), -5);
+        assert!(todo.notified, "提前量为负时永远不会到点");
+
+        // 没有合法的提醒时间
+        for bad in [None, Some("看不懂")] {
+            let id = reminded_todo(&db, 30, Some(60));
+            db.with_connection(|c| {
+                c.execute(
+                    "UPDATE todos SET notify_at = ?1 WHERE id = ?2",
+                    rusqlite::params![bad, id],
+                )
+            })
+            .unwrap();
+            assert!(set_before(id, 15).notified, "{bad:?}");
+        }
+
+        let mut upd = update_request();
+        upd.notify_before = Some(15);
+        assert_eq!(update(&db, 999, &upd).unwrap_err(), "待办不存在");
+    }
+
+    /// 同时改 / 清除了提醒时间时照旧总是复位；重复提醒由调度器推进，不受提前量影响；
+    /// 关掉重复之后就是普通提醒，按上面的规则
+    #[test]
+    fn rearming_leaves_notify_at_changes_and_repeats_alone() {
+        let db = db();
+        let mut upd = update_request();
+        upd.notify_before = Some(45);
+        upd.notify_at = Some(minutes_from_now(30));
+        let todo = update(&db, reminded_todo(&db, 90, Some(60)), &upd).unwrap();
+        assert!(!todo.notified, "改了提醒时间：总是复位");
+
+        let mut upd = update_request();
+        upd.notify_before = Some(45);
+        upd.clear_notify_at = true;
+        let todo = update(&db, reminded_todo(&db, 90, Some(60)), &upd).unwrap();
+        assert_eq!((todo.notified, todo.notify_at), (false, None));
+
+        let repeating = || {
+            let id = reminded_todo(&db, 30, Some(60));
+            db.with_connection(|c| {
+                c.execute(
+                    "UPDATE todos SET repeat_enabled = 1, repeat_type = 'daily' WHERE id = ?1",
+                    [id],
+                )
+            })
+            .unwrap();
+            id
+        };
+        let mut upd = update_request();
+        upd.notify_before = Some(15);
+        assert!(update(&db, repeating(), &upd).unwrap().notified);
+        upd.clear_repeat = true;
+        assert!(!update(&db, repeating(), &upd).unwrap().notified);
+        let mut upd = update_request();
+        upd.notify_before = Some(15);
+        upd.repeat_enabled = Some(true);
+        let todo = update(&db, reminded_todo(&db, 30, Some(60)), &upd).unwrap();
+        assert!(todo.notified);
     }
 
     // ---- 单条读取 / 变更计数 ----

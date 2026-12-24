@@ -64,6 +64,8 @@ mod mock {
         pub put_preconditions: Vec<(Option<String>, Option<String>)>,
         /// 每次 GET sync-data 收到的 (If-None-Match, If-Modified-Since)
         pub get_conditions: Vec<(Option<String>, Option<String>)>,
+        /// 故障注入：对 (方法, 路径) 返回 true 的请求一律回 503，不落盘
+        pub fault: Option<fn(&str, &str) -> bool>,
     }
 
     fn http_date(secs: u64) -> String {
@@ -181,6 +183,9 @@ mod mock {
         let mut st = state.lock().unwrap();
         st.log.push(format!("{} {}", method, path));
         let key = path.trim_end_matches('/').to_string();
+        if st.fault.is_some_and(|fails| fails(&method, &key)) {
+            return respond(503, Vec::new(), &[]);
+        }
 
         match method.as_str() {
             "GET" | "HEAD" => {
@@ -1389,6 +1394,395 @@ fn cleaned_up_images_are_not_downloaded_again() {
     assert_eq!(fx.count("GET /mini-todo/images/old.png"), 0);
 }
 
+// ---- 图片没传完：记下来，之后的同步补传 ----
+
+const GET_DOC: &str = "GET /mini-todo/sync-data.json.gz";
+const PUT_IMAGE: &str = "PUT /mini-todo/images/a.png";
+
+fn image_puts_fail(method: &str, path: &str) -> bool {
+    method == "PUT" && path.starts_with(REMOTE_IMAGES_DIR)
+}
+
+/// 本机有一条引用 a.png 的待办，图片也在；远端目录都已建好
+fn fixture_with_image(tag: &str) -> Fixture {
+    let fx = Fixture::new(tag);
+    std::fs::write(fx.dir.join("a.png"), b"local-image").unwrap();
+    add_local_todo_with_description(
+        &fx.db,
+        1,
+        "2026-09-01 10:00:00",
+        "![a](minitodo-image://a.png)",
+    );
+    fx.server().dirs = [REMOTE_DIR.to_string(), REMOTE_IMAGES_DIR.to_string()].into();
+    fx
+}
+
+/// 同上，且第一次同步时图片没传上去、文档照常上传
+fn fixture_with_failed_image(tag: &str) -> Fixture {
+    let fx = fixture_with_image(tag);
+    fx.server().fault = Some(image_puts_fail);
+    let report = fx.engine().sync(false).expect("图片失败不影响文档同步");
+    assert_eq!(report.status, SyncStatus::Pushed);
+    assert_eq!(report.images_uploaded, 0);
+    assert_eq!(remote_ids(&fx.remote()), vec![1]);
+    assert_eq!(fx.remote()["images"], json!([]), "没传上去的不写进清单");
+    assert!(images_pending(&fx.db));
+    fx
+}
+
+/// 标记的值；没有键（还没核对过）时 panic——智能同步 / 强制推送成功之后必须已经落成确定值
+fn images_pending(db: &Database) -> bool {
+    match images_flag(db).as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        other => panic!("标记没有落成确定值: {other:?}"),
+    }
+}
+
+fn images_flag(db: &Database) -> Option<String> {
+    db.with_connection(|c| get_setting(c, "webdav_images_pending"))
+        .unwrap()
+}
+
+/// 退回到没有这个标记的旧版本留下的状态：上一次同步已经收尾（基准、变更计数都在），只是没有这个键
+fn forget_images_flag(fx: &Fixture) {
+    fx.db
+        .with_connection(|c| {
+            c.execute(
+                "DELETE FROM settings WHERE key = 'webdav_images_pending'",
+                [],
+            )
+        })
+        .unwrap();
+    let pre = fx.engine().read_pre_state().unwrap();
+    assert!(
+        !pre.dirty() && pre.base.etag.is_some(),
+        "前提：没有未同步的变更，有基准"
+    );
+}
+
+fn remote_has_image(fx: &Fixture) -> bool {
+    fx.server().files.contains_key("/mini-todo/images/a.png")
+}
+
+/// 回归：图片 PUT 失败一次、文档照常上传之后，没有新的本地变更就再也不补传，其它设备上一直是裂图。
+/// 现在下一次自动同步（远端没变）就补传，并带着一次条件 PUT 把它写进远端文档的 images 清单
+#[test]
+fn a_failed_image_upload_is_retried_by_the_next_sync() {
+    let fx = fixture_with_failed_image("image-retry");
+
+    fx.server().fault = None;
+    fx.clear_log();
+    let etag = fx.server().files[SYNC_DATA_FILE].etag.clone();
+    let report = fx.engine().sync(false).expect("补传");
+    assert_eq!(report.status, SyncStatus::Pushed);
+    assert_eq!(report.images_uploaded, 1);
+    assert!(remote_has_image(&fx));
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert_eq!(
+        fx.server().put_preconditions.last(),
+        Some(&(Some(etag), None)),
+        "走同一套条件 PUT"
+    );
+    assert!(!images_pending(&fx.db));
+
+    // 没有遗留之后：304 就结束，不列远端目录
+    fx.clear_log();
+    assert_eq!(
+        fx.engine().sync(false).unwrap().status,
+        SyncStatus::NoChanges
+    );
+    assert_eq!(fx.log(), vec![GET_DOC.to_string()]);
+}
+
+/// 一直传不上去：标记留着、每次都再试，同步照常成功，远端的变化照常合并，文档不会反复上传
+#[test]
+fn an_image_that_keeps_failing_does_not_block_the_sync() {
+    let fx = fixture_with_failed_image("image-keeps-failing");
+    fx.clear_log();
+    for full in [false, true] {
+        let report = fx.engine().sync(full).expect("同步仍然成功");
+        assert_eq!(report.status, SyncStatus::NoChanges);
+        assert_eq!(report.images_uploaded, 0);
+        assert!(images_pending(&fx.db));
+    }
+    assert_eq!(fx.count(PUT_IMAGE), 2);
+    assert_eq!(fx.count(PUT_DOC), 0);
+
+    let mut other = fx.remote();
+    other["todos"]
+        .as_array_mut()
+        .unwrap()
+        .push(todo_json(2, "远端", "2026-09-02 10:00:00"));
+    fx.other_device_writes(&other);
+    assert_eq!(fx.engine().sync(false).unwrap().status, SyncStatus::Pulled);
+    assert_eq!(local_titles(&fx.db).len(), 2);
+    assert!(images_pending(&fx.db));
+
+    fx.server().fault = None;
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert_eq!(remote_ids(&fx.remote()), vec![1, 2]);
+}
+
+/// 补传之后上传文档遇到 412：照常重新合并再传，图片不重传、不丢清单
+#[test]
+fn retried_images_survive_a_conflicting_write() {
+    let mut fx = fixture_with_failed_image("image-retry-412");
+    fx.retry_delay = std::time::Duration::from_millis(10);
+    let mut concurrent = fx.remote();
+    concurrent["todos"].as_array_mut().unwrap().push(todo_json(
+        9,
+        "并发写入",
+        "2026-09-06 11:00:00",
+    ));
+    {
+        let mut st = fx.server();
+        st.fault = None;
+        st.concurrent_write =
+            Some(gzip_compress(&serde_json::to_vec(&concurrent).unwrap()).unwrap());
+    }
+    fx.clear_log();
+    let report = fx.engine().sync(false).expect("412 后重试应成功");
+    assert_eq!(report.status, SyncStatus::Merged);
+    assert_eq!((fx.count(PUT_DOC), fx.count(PUT_IMAGE)), (2, 1));
+    assert_eq!(remote_ids(&fx.remote()), vec![1, 9]);
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert!(!images_pending(&fx.db));
+}
+
+/// 没能确认图片在不在远端也算没传完；列目录失败但逐个检查都有结果的不算
+#[test]
+fn unknown_remote_images_count_as_pending() {
+    let fx = fixture_with_image("image-check-failed");
+    fx.server().fault = Some(|method, path| method != "PUT" && path.starts_with(REMOTE_IMAGES_DIR));
+    let report = fx.engine().sync(false).expect("同步仍然成功");
+    assert_eq!(report.images_uploaded, 0);
+    assert_eq!(fx.count(PUT_IMAGE), 0);
+    assert!(images_pending(&fx.db));
+
+    fx.server().fault = Some(|method, path| method == "PROPFIND" && path == REMOTE_IMAGES_DIR);
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert!(!images_pending(&fx.db));
+}
+
+/// 服务端其实收下了图片、本机却没拿到成功响应：下次在远端目录里看到它，不重传，只补进文档的清单
+#[test]
+fn an_image_already_on_the_remote_only_needs_to_be_listed() {
+    let fx = fixture_with_failed_image("image-already-there");
+    {
+        let mut st = fx.server();
+        st.fault = None;
+        st.write("/mini-todo/images/a.png", b"local-image".to_vec());
+    }
+    fx.clear_log();
+    let report = fx.engine().sync(false).unwrap();
+    assert_eq!(report.status, SyncStatus::Pushed);
+    assert_eq!(fx.count(PUT_IMAGE), 0);
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert!(!images_pending(&fx.db));
+}
+
+/// 图片不再被引用、或本地文件已经没了：没有要传的，标记随之清掉
+#[test]
+fn pending_images_that_vanished_do_not_stay_pending() {
+    let fx = fixture_with_failed_image("image-file-gone");
+    std::fs::remove_file(fx.dir.join("a.png")).unwrap();
+    assert_eq!(
+        fx.engine().sync(false).unwrap().status,
+        SyncStatus::NoChanges
+    );
+    assert!(!images_pending(&fx.db));
+
+    let fx = fixture_with_failed_image("image-reference-gone");
+    let mut upd: crate::db::UpdateTodoRequest = serde_json::from_value(json!({})).unwrap();
+    upd.description = Some("图片删了".to_string());
+    crate::todo::update(&fx.db, 1, &upd).unwrap();
+    fx.clear_log();
+    fx.engine().sync(false).unwrap();
+    assert_eq!(fx.count(PUT_IMAGE), 0);
+    assert!(!images_pending(&fx.db));
+}
+
+/// 旧版本（没有这个标记）已经漏传的图片：文档上传过、变更计数追平、没有新的本地变更。
+/// 升级后第一次自动同步核对一次并补上，之后没有遗留就只剩一个条件 GET
+#[test]
+fn images_lost_by_an_older_version_are_uploaded_after_upgrading() {
+    let fx = fixture_with_failed_image("image-upgrade");
+    fx.server().fault = None;
+    forget_images_flag(&fx);
+
+    let report = fx.engine().sync(false).unwrap();
+    assert_eq!(report.status, SyncStatus::Pushed);
+    assert_eq!(report.images_uploaded, 1);
+    assert!(remote_has_image(&fx));
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert!(!images_pending(&fx.db));
+
+    fx.clear_log();
+    assert_eq!(
+        fx.engine().sync(false).unwrap().status,
+        SyncStatus::NoChanges
+    );
+    assert_eq!(fx.log(), vec![GET_DOC.to_string()]);
+}
+
+/// 升级后没有漏传的：核对一次就落成"没有遗留"，不上传任何东西；本地没有图片时连远端目录都不列
+#[test]
+fn an_unchecked_device_with_nothing_missing_settles_after_one_sync() {
+    let listed = fixture_with_image("image-upgrade-complete");
+    listed.engine().sync(false).unwrap();
+    let no_images = Fixture::new("image-upgrade-none");
+    add_local_todo(&no_images.db, 1, "本地", "2026-09-01 10:00:00");
+    no_images.engine().sync(false).unwrap();
+
+    let list_images = "PROPFIND /mini-todo/images/";
+    for (fx, expected) in [
+        (&listed, vec![GET_DOC, list_images]),
+        (&no_images, vec![GET_DOC]),
+    ] {
+        forget_images_flag(fx);
+        for requests in [expected, vec![GET_DOC]] {
+            fx.clear_log();
+            assert_eq!(
+                fx.engine().sync(false).unwrap().status,
+                SyncStatus::NoChanges
+            );
+            assert_eq!(fx.log(), requests);
+            assert!(!images_pending(&fx.db));
+        }
+    }
+}
+
+/// 升级后第一次核对与别的情况撞在一起：远端文档没了（404）、刚启用加密口令。都只多传该传的一次，之后回到一个 GET
+#[test]
+fn the_first_image_check_combines_with_a_missing_or_reencrypted_remote() {
+    for (case, passphrase) in [("404", None), ("encrypted", Some("口令"))] {
+        let fx = fixture_with_failed_image(&format!("image-upgrade-{case}"));
+        fx.server().fault = None;
+        forget_images_flag(&fx);
+        if passphrase.is_none() {
+            fx.server().files.remove(SYNC_DATA_FILE);
+        }
+        let mut engine = fx.engine();
+        engine.sync_passphrase = passphrase.map(str::to_string);
+
+        fx.clear_log();
+        let report = engine.sync(false).unwrap();
+        assert_eq!(report.images_uploaded, 1, "{case}");
+        assert_eq!((fx.count(PUT_IMAGE), fx.count(PUT_DOC)), (1, 1), "{case}");
+        let body = fx.server().files[SYNC_DATA_FILE].body.clone();
+        assert_eq!(
+            mini_todo_protocol::crypto::is_encrypted(&body),
+            passphrase.is_some()
+        );
+        let uploaded = decode_sync_doc_with_passphrase(&body, passphrase).unwrap();
+        assert_eq!(uploaded.images, vec!["a.png".to_string()], "{case}");
+        assert!(!images_pending(&fx.db));
+
+        fx.clear_log();
+        assert_eq!(engine.sync(false).unwrap().status, SyncStatus::NoChanges);
+        assert_eq!(fx.log(), vec![GET_DOC.to_string()], "{case}");
+    }
+}
+
+/// 新装设备的首次同步本来就要核对图片：不因为"还没核对过"多出请求或多一轮
+#[test]
+fn a_first_sync_sends_no_extra_requests_for_the_image_check() {
+    let fx = fixture_with_image("image-first-sync");
+    assert_eq!(images_flag(&fx.db), None);
+    fx.engine().sync(false).unwrap();
+    assert_eq!(
+        fx.log(),
+        vec![GET_DOC, "PROPFIND /mini-todo/images/", PUT_IMAGE, PUT_DOC]
+    );
+    assert!(!images_pending(&fx.db));
+}
+
+/// 强制拉取不核对图片：没有键的仍然没有键，留给下一次智能同步
+#[test]
+fn a_force_pull_leaves_an_unchecked_device_unchecked() {
+    let fx = fixture_with_failed_image("image-upgrade-force-pull");
+    fx.server().fault = None;
+    forget_images_flag(&fx);
+    fx.engine().force_pull().unwrap();
+    assert_eq!(images_flag(&fx.db), None);
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert!(!images_pending(&fx.db));
+}
+
+/// 强制推送同样记下没传完的图片；强制拉取不上传，遗留原样留给下一次智能同步
+#[test]
+fn force_operations_keep_track_of_pending_images() {
+    let fx = fixture_with_image("image-force");
+    fx.server().fault = Some(image_puts_fail);
+    assert_eq!(fx.engine().force_push().unwrap().images_uploaded, 0);
+    assert!(images_pending(&fx.db));
+
+    fx.server().fault = None;
+    fx.clear_log();
+    fx.engine().force_pull().unwrap();
+    assert_eq!(fx.count(PUT_IMAGE), 0);
+    assert!(images_pending(&fx.db), "强制拉取没有核对过图片");
+
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert_eq!(fx.remote()["images"], json!(["a.png"]));
+    assert!(!images_pending(&fx.db));
+
+    fx.server().files.remove("/mini-todo/images/a.png");
+    assert_eq!(fx.engine().force_push().unwrap().images_uploaded, 1);
+    assert!(!images_pending(&fx.db));
+}
+
+/// 上传到一半中止（进程被杀、随后的文档上传失败）：同步收尾没有执行，标记在开始传之前已经落库，下次补上。
+/// 用没有本地变更时的强制推送模拟——这时没有别的东西会让下一次同步再去看图片
+#[test]
+fn an_interrupted_image_upload_is_picked_up_later() {
+    let fx = fixture_with_image("image-interrupted");
+    fx.engine().sync(false).unwrap();
+    assert!(!images_pending(&fx.db));
+
+    fx.server().files.remove("/mini-todo/images/a.png");
+    fx.server().fault = Some(|method, _| method == "PUT");
+    assert!(fx.engine().force_push().is_err());
+    assert!(!fx.engine().read_pre_state().unwrap().dirty());
+    assert!(images_pending(&fx.db));
+
+    fx.server().fault = None;
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert!(remote_has_image(&fx));
+    assert!(!images_pending(&fx.db));
+}
+
+/// 标记是设备本地状态：不进同步键 / 设置版本 / 变更计数，不进同步文档与导出文件
+#[test]
+fn the_pending_images_flag_stays_device_local() {
+    let fx = fixture_with_failed_image("image-flag-local");
+    let state = |fx: &Fixture| {
+        fx.db
+            .with_connection(|c| Ok((settings_version(c)?, sync_store::local_seq(c)?)))
+            .unwrap()
+    };
+    let before = state(&fx);
+    fx.db
+        .with_connection(|c| set_setting(c, "webdav_images_pending", "false").map(|_| ()))
+        .unwrap();
+    assert_eq!(state(&fx), before);
+    assert!(!crate::db::settings_kv::is_synced_setting(
+        "webdav_images_pending"
+    ));
+    for text in [
+        fx.remote().to_string(),
+        crate::data::export_json(&fx.db).unwrap(),
+    ] {
+        assert!(
+            !text.contains("imagesPending") && !text.contains("images_pending"),
+            "{text}"
+        );
+    }
+}
+
 // ------------------------------------------------------------------
 // 文档拼装 / 解析（不走网络）
 // ------------------------------------------------------------------
@@ -1763,17 +2157,36 @@ fn changing_server_resets_sync_base() {
     db.with_transaction(|tx| -> rusqlite::Result<()> {
         set_setting(tx, KEY_REMOTE_ETAG, "\"x\"")?;
         set_setting(tx, KEY_LAST_SYNC_AT, "2026-09-01T00:00:00+08:00")?;
+        set_setting(tx, "webdav_images_pending", "false")?;
         sync_store::set_synced_seq(tx, 99)
     })
     .unwrap();
 
     save_sync_settings_inner(&db, &sync_settings("https://a.example.com", "")).unwrap();
     assert_eq!(setting(&db, KEY_REMOTE_ETAG), "\"x\"", "同一服务器不重置");
+    assert!(!images_pending(&db));
 
     save_sync_settings_inner(&db, &sync_settings("https://b.example.com", "")).unwrap();
     assert_eq!(setting(&db, KEY_REMOTE_ETAG), "");
     assert_eq!(setting(&db, KEY_LAST_SYNC_AT), "");
     assert_eq!(db.with_connection(sync_store::synced_seq).unwrap(), 0);
+    assert!(images_pending(&db), "新的远端上有没有这些图片还不知道");
+}
+
+/// 换了服务器后先做强制拉取（新远端的文档是从旧远端拷过去的，图片没拷）：强制拉取把变更计数追平，
+/// 之后没有本地变更，仍要把新远端缺的图片补上
+#[test]
+fn images_missing_on_a_new_server_are_uploaded_after_a_force_pull() {
+    let fx = fixture_with_image("image-new-server");
+    fx.engine().sync(false).unwrap();
+    fx.server().files.remove("/mini-todo/images/a.png");
+    save_sync_settings_inner(&fx.db, &sync_settings("https://b.example.com", "")).unwrap();
+
+    fx.engine().force_pull().unwrap();
+    assert!(!fx.engine().read_pre_state().unwrap().dirty());
+    assert_eq!(fx.engine().sync(false).unwrap().images_uploaded, 1);
+    assert!(remote_has_image(&fx));
+    assert!(!images_pending(&fx.db));
 }
 
 #[test]

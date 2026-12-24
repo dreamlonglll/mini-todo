@@ -20,6 +20,11 @@ pub(super) const KEY_DEVICE_ID: &str = "webdav_device_id";
 pub(super) const KEY_REMOTE_ETAG: &str = "webdav_remote_etag";
 pub(super) const KEY_LAST_MODIFIED: &str = "webdav_last_modified";
 pub(super) const KEY_SYNCED_SETTINGS_AT: &str = "webdav_synced_settings_at";
+/// 有图片没能确认已经在远端（上传失败、中途被杀、检查失败、换了服务器）：之后每次智能同步都再核对、补传一次，
+/// 直到全部传完，写成 false。设备本地状态，不同步、不导出。
+///
+/// 没有迁移：键不存在 = 还没核对过，按有遗留处理——没有这个标记的旧版本可能已经漏传过图片，升级后第一次智能同步补上
+pub(super) const KEY_IMAGES_PENDING: &str = "webdav_images_pending";
 
 fn default_sync_interval() -> i32 {
     15
@@ -185,6 +190,8 @@ pub(super) fn save_sync_settings_inner(
                 set_setting(tx, key, "")?;
             }
             sync_store::set_synced_seq(tx, 0)?;
+            // 新的远端上有没有这些图片还不知道。只靠 synced_seq 归零不够：先做强制拉取会把它追平，而强制拉取不传图片
+            set_bool_setting(tx, KEY_IMAGES_PENDING, true)?;
         } else if passphrase_changed {
             // 改了加密口令：清除 ETag 让下一次同步做无条件 GET，及时按新口令重写远端格式
             set_setting(tx, KEY_REMOTE_ETAG, "")?;

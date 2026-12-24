@@ -121,7 +121,7 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 | `get(db, id) -> R<Todo>` | 单条（含按 `sort_order, id` 排序的子任务）；不存在 `"待办不存在"` | `get_todo` |
 | `change_seq(db) -> R<i64>` | 本地变更计数（触发器维护，含清单），app 的 5s 轮询（`block_windows`），变了才 `list` | `get_change_seq` |
 | `create(db, &CreateTodoRequest) -> R<Todo>` | 时间规范化（仅日期：提醒 09:00 / 开始 00:00 / 截止 23:59），排在未完成最后；`list_id` 缺省写默认清单 1（新建总是已知，`list_updated_at` = 现在），指定的清单不存在报 `清单不存在`；id 由 `ids::new_id` 生成（不用 SQLite 自增，撞主键换 id 重试，绝不覆盖已有记录） | `create_todo` |
-| `update(db, id, &UpdateTodoRequest) -> R<Todo>` | 只改给出字段；`clear_*` 清空；改提醒重置 `notified`；`updated_at` 严格递增；`list_id: Some` 移到另一个清单（必须存在；清单真的变了才刷新 `list_updated_at`），`None` 不动归属（未知保持未知——界面只有用户真的改了清单才传 `Some`） | `update_todo` |
+| `update(db, id, &UpdateTodoRequest) -> R<Todo>` | 只改给出字段；`clear_*` 清空；改提醒重置 `notified`；只改提前量（与库里不同、不是重复提醒）且新的触发时刻还没到时也重置（与 cloud `PATCH /todos/:id` 同一规则）；`clear_repeat` 时没给 `notify_before` 才归零；`updated_at` 严格递增；`list_id: Some` 移到另一个清单（必须存在；清单真的变了才刷新 `list_updated_at`），`None` 不动归属（未知保持未知——界面只有用户真的改了清单才传 `Some`） | `update_todo` |
 | `move_to_list(db, id, list_id) -> R<Todo>` | 只改归属（行右键「移动到」）：`list_updated_at` 与 `updated_at` 都严格递增；存储的已是该清单时不改；未知时显式移动总会写成已知；`sort_order` 不变 | （新增） |
 | `delete(db, id) -> R<()>` | 连带子任务，写墓碑 | `delete_todo` |
 | `reorder(db, &[i64]) -> R<()>` | 下标即 `sort_order`，只更新变化的行 | `reorder_todos` |
@@ -194,10 +194,10 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 |---|---|---|
 | `SyncSettings { webdav_url, webdav_username, webdav_password, has_password, auto_sync, sync_interval, last_sync_at, device_id, clear_password }` | 读取时 `webdav_password` 恒空；保存时空 = 保留、`clear_password` = 清空 | |
 | `get_settings(db) -> R<SyncSettings>` | 设备 id 不存在时生成 | `get_sync_settings` |
-| `save_settings(db, &SyncSettings) -> R<()>` | 密码 Windows 上 DPAPI 加密；换服务器 / 账号清基准与 `synced_seq`；间隔至少 1 | `save_sync_settings` |
+| `save_settings(db, &SyncSettings) -> R<()>` | 密码 Windows 上 DPAPI 加密；换服务器 / 账号清基准与 `synced_seq`、标记图片待核对（`webdav_images_pending`）；间隔至少 1 | `save_sync_settings` |
 | `test_connection(db, url, username, password: Option<&str>) -> R<bool>` | 密码为空用已保存的 | `webdav_test_connection` |
 | `enum SyncMode { Smart { full: bool }, ForcePull, ForcePush }` | `full: true` = 标题栏按钮 / 设置页"立即同步"（无条件 GET）；自动同步传 `false`（每第 10 轮自动无条件） | |
-| `run(db, SyncMode) -> R<SyncReport>` | 单同步互斥（`"同步正在进行中"`）；未配置 `"未配置 WebDAV 服务器"`；返回后见"旧事件 → 返回值" | `webdav_sync` / `webdav_force_pull` / `webdav_force_push` |
+| `run(db, SyncMode) -> R<SyncReport>` | 单同步互斥（`"同步正在进行中"`）；未配置 `"未配置 WebDAV 服务器"`；返回后见"旧事件 → 返回值"；图片没传完只记日志、不算失败，标记 `webdav_images_pending`（设备本地；键不存在 = 还没核对过，升级后第一次智能同步核对一次），之后每次智能同步补传，补上后带着一次文档上传 | `webdav_sync` / `webdav_force_pull` / `webdav_force_push` |
 | `SyncReport { status, last_sync_at, todos_*/subtasks_*/lists_* inserted/updated/deleted, records_skipped, images_uploaded/downloaded, settings_applied }`、`SyncReport::local_changed()`（含清单）/ `lists_changed()`、`SyncStatus { NoChanges, Pulled, Pushed, Merged }` | 结果（界面提示文案按旧 `utils/syncReport.ts`）；只采纳归属也计入 `todos_updated`（升级后第一次同步会学到存量待办的归属） | |
 | `FULL_GET_EVERY = 10`、`SyncData`（`todo_lists` / `list_tombstones` 是显式字段，不进 `extra`） | 常量 / 同步文档结构 | |
 
