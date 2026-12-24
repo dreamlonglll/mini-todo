@@ -5,6 +5,9 @@
 //! - 新建待办里尚未落库的暂存子任务（负数 id）：编辑窗口持有 [`DraftSubtasks`]，这里直接读写同一个实体
 //!   （PRD D5：旧版的 `subtask-memory-ready / -init / -save` 事件握手改为同进程直接共享）。
 //!
+//! 已落库的子任务在窗口开着时可能在别处被改（同步、别的窗口）：只读时跟着刷新（`AppState::data_revision`）；编辑时表单不动，
+//! 保存只提交改过的标题 / 内容（[`changes`]），没改就不写库、直接关窗。被别处删掉时保持现在显示的内容。
+//!
 //! 布局：标题栏（53 高，最大化 + 关闭）→ 内容（标题输入 + Markdown 内容，`gap 16`）→ 底部栏（右对齐 default
 //! 尺寸按钮，间距 20）。Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存（只读时无效）。
 
@@ -142,6 +145,36 @@ enum Source {
     },
 }
 
+/// 窗口里的内容（标题去首尾空白，内容是存储形式的 Markdown）
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SubtaskValues {
+    title: String,
+    content: String,
+}
+
+impl SubtaskValues {
+    fn of(title: &str, content: &str) -> Self {
+        Self {
+            title: title.trim().to_string(),
+            content: image_ref::to_storage_markdown(content),
+        }
+    }
+}
+
+/// 编辑已落库的子任务：`loaded`（加载时的值）→ `edited` 要提交的修改，只带改过的字段；`None` = 没有要写的
+fn changes(loaded: &SubtaskValues, edited: &SubtaskValues) -> Option<UpdateSubTaskRequest> {
+    let changed = |loaded: &str, edited: &str| (loaded != edited).then(|| edited.to_string());
+    let title = changed(&loaded.title, &edited.title);
+    // 清空时发空串：缺省是"不修改"
+    let content = changed(&loaded.content, &edited.content);
+    (title.is_some() || content.is_some()).then_some(UpdateSubTaskRequest {
+        title,
+        content,
+        completed: None,
+        sort_order: None,
+    })
+}
+
 /// 子任务窗口视图
 pub struct SubtaskWindow {
     source: Source,
@@ -149,7 +182,12 @@ pub struct SubtaskWindow {
     title: Entity<InputState>,
     content: Entity<MarkdownEditor>,
     saving: bool,
-    clean_snapshot: String,
+    /// 加载时的值，从控件里读出来的。与它不同 = 有未保存的修改；保存时只提交不同的字段
+    loaded: SubtaskValues,
+    /// 只采用最后一次读到的
+    load_seq: u64,
+    /// 上次读这条子任务时的 `AppState::data_revision`
+    seen_revision: u64,
     focus: FocusHandle,
     image_viewer: Option<Entity<ImageViewer>>,
     _subscriptions: Vec<Subscription>,
@@ -170,7 +208,15 @@ impl SubtaskWindow {
             editor.set_readonly(readonly, cx);
             editor
         });
+        let app_state = AppState::global(cx);
         let subscriptions = vec![
+            cx.observe_in(&app_state, window, |this, state, window, cx| {
+                let revision = state.read(cx).data_revision();
+                if this.is_view_mode() && this.seen_revision != revision {
+                    this.seen_revision = revision;
+                    this.load(false, window, cx);
+                }
+            }),
             cx.subscribe_in(&title, window, |_, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -188,15 +234,15 @@ impl SubtaskWindow {
             title,
             content,
             saving: false,
-            clean_snapshot: String::new(),
+            loaded: SubtaskValues::default(),
+            load_seq: 0,
+            seen_revision: app_state.read(cx).data_revision(),
             focus,
             image_viewer: None,
             _subscriptions: subscriptions,
         };
         this.install_image_click(cx);
-        // 先按空值拍一次（加载完成前按 Esc 不会误报）
-        this.clean_snapshot = this.snapshot(cx);
-        this.load(window, cx);
+        this.load(true, window, cx);
         this
     }
 
@@ -204,13 +250,11 @@ impl SubtaskWindow {
         self.mode == SubtaskMode::View
     }
 
-    /// `[title.trim(), toStorageMarkdown(content)]`
-    fn snapshot(&self, cx: &App) -> String {
-        serde_json::json!([
-            self.title.read(cx).value().trim(),
-            self.content.read(cx).value(cx)
-        ])
-        .to_string()
+    fn values(&self, cx: &App) -> SubtaskValues {
+        SubtaskValues::of(
+            &self.title.read(cx).value(),
+            &self.content.read(cx).value(cx),
+        )
     }
 
     fn fill(&mut self, title: &str, content: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,11 +263,12 @@ impl SubtaskWindow {
         });
         self.content
             .update(cx, |editor, cx| editor.set_value(content, window, cx));
-        self.clean_snapshot = self.snapshot(cx);
+        self.loaded = self.values(cx);
         cx.notify();
     }
 
-    fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 读出子任务填进窗口。`first`：刚打开；否则是跟着库里的变化刷新，读不到（被别处删掉）时保持现在显示的内容
+    fn load(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
         match &self.source {
             Source::Draft { drafts, id } => {
                 let draft = drafts.read(cx).get(*id).cloned();
@@ -238,17 +283,29 @@ impl SubtaskWindow {
             }
             Source::Db(id) => {
                 let id = *id;
+                self.load_seq += 1;
+                let seq = self.load_seq;
                 let task = spawn_db(cx, move |db| mini_todo_core::todo::get_subtask(db, id));
                 cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
                     let result = task.await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
-                        Ok(subtask) => this.fill(
-                            &subtask.title,
-                            subtask.content.as_deref().unwrap_or_default(),
-                            window,
-                            cx,
-                        ),
-                        Err(e) => message::error_with(window, cx, "加载子任务失败", &e),
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.load_seq != seq {
+                            return;
+                        }
+                        match result {
+                            Ok(subtask) => {
+                                let content = subtask.content.as_deref().unwrap_or_default();
+                                // 没变就不重填（免得选中的文字平白丢掉）
+                                let latest = SubtaskValues::of(&subtask.title, content);
+                                if first || latest != this.loaded {
+                                    this.fill(&subtask.title, content, window, cx);
+                                }
+                            }
+                            Err(e) if first => {
+                                message::error_with(window, cx, "加载子任务失败", &e)
+                            }
+                            Err(e) => log::warn!("[subtask] 刷新子任务 {id} 失败: {e}"),
+                        }
                     });
                 })
                 .detach();
@@ -286,30 +343,27 @@ impl SubtaskWindow {
 
     /// 旧 `handleSave()`
     fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.title.read(cx).value().trim().to_string();
-        if self.is_view_mode() || self.saving || title.is_empty() {
+        let values = self.values(cx);
+        if self.is_view_mode() || self.saving || values.title.is_empty() {
             return;
         }
-        let content = image_ref::to_storage_markdown(&self.content.read(cx).value(cx));
         match &self.source {
             Source::Draft { drafts, id } => {
                 let id = *id;
                 drafts.update(cx, |drafts, cx| {
-                    drafts.save(id, title, content);
+                    drafts.save(id, values.title, values.content);
                     cx.notify();
                 });
                 crate::platform::remove_window(window, cx);
             }
             Source::Db(id) => {
                 let id = *id;
+                let Some(request) = changes(&self.loaded, &values) else {
+                    crate::platform::remove_window(window, cx);
+                    return;
+                };
                 self.saving = true;
                 cx.notify();
-                let request = UpdateSubTaskRequest {
-                    title: Some(title),
-                    content: Some(content),
-                    completed: None,
-                    sort_order: None,
-                };
                 let task = AppState::global(cx)
                     .update(cx, |state, cx| state.update_subtask(id, request, cx));
                 cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
@@ -342,7 +396,7 @@ impl SubtaskWindow {
         if self.saving {
             return;
         }
-        if !self.is_view_mode() && self.snapshot(cx) != self.clean_snapshot {
+        if !self.is_view_mode() && self.values(cx) != self.loaded {
             message_box::confirm(
                 window,
                 cx,
@@ -608,6 +662,32 @@ pub fn open_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_sends_only_the_changed_fields() {
+        let loaded = SubtaskValues {
+            title: "收集数据".into(),
+            content: "- 销售额".into(),
+        };
+        assert!(changes(&loaded, &loaded).is_none());
+        // 只改了标题：不带内容，别处刚写的内容不会被打开时的旧内容盖掉
+        let edited = SubtaskValues {
+            title: "收集全部数据".into(),
+            ..loaded.clone()
+        };
+        let request = changes(&loaded, &edited).unwrap();
+        assert_eq!(request.title.as_deref(), Some("收集全部数据"));
+        assert_eq!(request.content, None);
+        // 清空内容要发空串
+        let edited = SubtaskValues {
+            content: String::new(),
+            ..loaded.clone()
+        };
+        let request = changes(&loaded, &edited).unwrap();
+        assert_eq!(request.title, None);
+        assert_eq!(request.content.as_deref(), Some(""));
+        assert_eq!((request.completed, request.sort_order), (None, None));
+    }
 
     #[test]
     fn drafts_use_negative_ids_and_keep_order() {

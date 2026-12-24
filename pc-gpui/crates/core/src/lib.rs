@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`db`] | SQLite 连接、迁移 v1~v31、模型、设置键值、同步存储、时间格式、路径、备份 |
 //! | [`todo`](mod@todo) | 待办 / 子任务 CRUD、排序、移到别的清单、图片保存、从文件导入子任务 |
+//! | [`todo_form`] | 编辑表单 → 写库请求：只提交改过的字段（PC 编辑窗口与手机编辑页共用） |
 //! | [`lists`] | 待办清单（v31）：CRUD、名称校验、删除时待办移到默认清单、有效清单（读侧兜底） |
 //! | [`window_prefs`] | 清单窗口 / 日历窗口的设备本地属性与按屏幕组合的布局（v31，不同步） |
 //! | [`ids`] | 新建同步记录的 id（毫秒 × 1000 + 随机，与 cloud 同一算法） |
@@ -35,6 +36,7 @@ pub mod services;
 pub mod settings;
 pub mod sync;
 pub mod todo;
+pub mod todo_form;
 pub mod window_logic;
 pub mod window_prefs;
 

@@ -15,12 +15,13 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px,
 };
 use mini_todo_core::db::{Todo, TodoList};
+use mini_todo_core::todo_form::empty_update;
 
 use super::editor::EditorMode;
 use super::{ChildOf, WindowKind, WindowManager, WindowSpec, logical_size};
 use crate::assets::{AppIcon, EpIcon};
 use crate::db::spawn_db;
-use crate::state::{AppState, update_request};
+use crate::state::AppState;
 use crate::theme::{self, editor_theme, hex, light};
 use crate::ui::icon::icon;
 use crate::ui::title_bar::drag_region;
@@ -165,7 +166,7 @@ impl CompletedWindow {
     fn restore(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let request = mini_todo_core::db::UpdateTodoRequest {
             completed: Some(false),
-            ..update_request()
+            ..empty_update()
         };
         let task = AppState::global(cx).update(cx, |state, cx| state.update_todo(id, request, cx));
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {

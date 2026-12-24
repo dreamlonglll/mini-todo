@@ -150,38 +150,6 @@ pub fn split_date_time(value: Option<&str>, kind: DateTimeKind) -> Option<DateTi
     })
 }
 
-fn is_blank(value: Option<&str>) -> bool {
-    value.is_none_or(str::is_empty)
-}
-
-/// 两个时间是否落在同一分钟（任意 K1 形态）。都为空视为相同；只有一边为空或无法识别视为不同。
-///
-/// 编辑器的时间选择器只精确到分钟，用它判断"用户有没有改过这个时间"
-pub fn is_same_minute(a: Option<&str>, b: Option<&str>, kind: DateTimeKind) -> bool {
-    is_same_minute_in(a, b, kind, &Local)
-}
-
-fn is_same_minute_in<Tz: TimeZone>(
-    a: Option<&str>,
-    b: Option<&str>,
-    kind: DateTimeKind,
-    tz: &Tz,
-) -> bool {
-    if is_blank(a) && is_blank(b) {
-        return true;
-    }
-    let parse = |v: Option<&str>| {
-        v.filter(|v| !v.is_empty())
-            .and_then(|v| parse_in(v, kind, tz))
-    };
-    match (parse(a), parse(b)) {
-        (Some(a), Some(b)) => {
-            a.and_utc().timestamp().div_euclid(60) == b.and_utc().timestamp().div_euclid(60)
-        }
-        _ => false,
-    }
-}
-
 /// 墙钟时间 → 本地日期键 `YYYY-MM-DD`
 pub fn format_date_key(date: &NaiveDateTime) -> String {
     date.format("%Y-%m-%d").to_string()
@@ -506,63 +474,6 @@ mod tests {
     fn split_converts_offsets_to_local_time_before_splitting() {
         let d = parse("2026-10-01T20:00:00Z", DateTimeKind::Generic).unwrap();
         assert_eq!(format_pattern(&d, "YYYY-MM-DD HH:mm"), "2026-10-02 04:00");
-    }
-
-    #[test]
-    fn same_minute_ignores_seconds_and_spelling() {
-        use DateTimeKind::*;
-        let tz = shanghai();
-        let same = |a: Option<&str>, b: Option<&str>, k| is_same_minute_in(a, b, k, &tz);
-        assert!(same(
-            Some("2026-10-02 09:00:30"),
-            Some("2026-10-02 09:00:00"),
-            Generic
-        ));
-        assert!(same(
-            Some("2026-10-02T09:00"),
-            Some("2026-10-02 09:00:59"),
-            Generic
-        ));
-        assert!(same(
-            Some("2026-10-02T01:00:00Z"),
-            Some("2026-10-02 09:00:00"),
-            Generic
-        ));
-        // 仅日期按字段默认时刻
-        assert!(same(
-            Some("2026-10-02"),
-            Some("2026-10-02 09:00:00"),
-            Notify
-        ));
-        assert!(!same(
-            Some("2026-10-02"),
-            Some("2026-10-02 09:00:00"),
-            Start
-        ));
-        // 分钟 / 日期 / 有无的变化
-        assert!(!same(
-            Some("2026-10-02 09:01:00"),
-            Some("2026-10-02 09:00:00"),
-            Generic
-        ));
-        assert!(!same(
-            Some("2026-10-03 09:00:00"),
-            Some("2026-10-02 09:00:00"),
-            Generic
-        ));
-        assert!(!same(Some("2026-10-02 09:00:00"), None, Generic));
-        assert!(!same(None, Some("2026-10-02 09:00:00"), Generic));
-        // 两边都空相同，无法识别不同
-        assert!(same(None, None, Generic));
-        assert!(same(Some(""), None, Generic));
-        assert!(!same(Some("garbage"), Some("garbage"), Generic));
-        // 本机时区版本的基本行为
-        assert!(is_same_minute(None, Some(""), Generic));
-        assert!(is_same_minute(
-            Some("2026-10-02 09:00:30"),
-            Some("2026-10-02 09:00:00"),
-            Generic
-        ));
     }
 
     #[test]

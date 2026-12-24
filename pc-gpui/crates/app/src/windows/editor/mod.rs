@@ -10,9 +10,13 @@
 //! | 编辑已有 | 已有 id | 编辑待办 | [`form`] | 完成任务 / 重新打开 + 取消 + 保存 | 全功能（含导入） |
 //! | 新建 | 无 id | 新建待办 | [`form`]（标题自动聚焦） | 取消 + 创建 | 暂存在内存（[`DraftSubtasks`]） |
 //!
-//! 只读详情点 [编辑] 原地切换（不重新加载、不重拍快照），没有切回只读的入口。保存规则（只在变化时发送提醒时间、
-//! 描述总是发送、新建时第二次 update 写重复设置、新建后续步骤失败时原地切成编辑该待办……）见 [`save`]。
+//! 只读详情点 [编辑] 原地切换（先重新读这条、重拍「加载时的值」），没有切回只读的入口。保存规则（只提交改过的字段、
+//! 新建时第二次 update 写重复设置、新建后续步骤失败时原地切成编辑该待办……）见 [`save`]。
 //! 快捷键：Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存（只读时无效），子任务窗口打开期间全部失效。
+//!
+//! 窗口开着时这条待办可能在别处被改（同步、提醒到点、别的窗口）：`AppState::data_revision` 变了就重新读这一条
+//! （[`Load::Follow`]）。只读详情整个跟着刷新；编辑中只刷新子任务面板与完成状态，表单不动（不打断输入），保存时只提交改过的
+//! 字段。被别处删掉时保持现在显示的内容，保存会提示"待办不存在"。
 //!
 //! 「清单」下拉（PRD R8，表单里在「四象限」下面）：新建预选打开方的清单（清单窗口的 FAB / Ctrl+N / 双击空白 = 本清单，
 //! 日历双击某天 = 筛选恰好选了一个清单时是它、否则默认清单，托盘 = 默认清单），
@@ -41,6 +45,7 @@ use gpui_kit::{
     Styled as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, relative,
 };
 use mini_todo_core::db::{Todo, TodoList};
+use mini_todo_core::todo_form::TodoForm;
 
 use super::block::DEFAULT_LIST_ID;
 use super::subtask::{DraftSubtasks, SubtaskMode};
@@ -291,6 +296,19 @@ pub fn parse_weekdays(value: Option<&str>) -> Vec<u8> {
         .collect()
 }
 
+/// 重新读这条待办的原因，按"结果要做的事"从少到多排序：读取在途时又要读，合并成要做得多的那个（只采用最后一次读到的）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Load {
+    /// 库里的数据变了（同步、提醒、别的窗口）：跟着刷新；读不到（被别处删掉）就保持现在显示的内容
+    Follow,
+    /// 本窗口改了子任务，或保存只成功了一半：同样只是刷新，读不到要提示
+    Refresh,
+    /// 刚打开：填表单
+    Open,
+    /// 点了「编辑」：填上最新的内容再进编辑态，读不到就留在只读
+    Edit,
+}
+
 /// 编辑窗口视图
 pub struct EditorWindow {
     // ---- 身份与模式 ----
@@ -312,9 +330,6 @@ pub struct EditorWindow {
     list_select: Entity<EpSelect<i64>>,
     /// 下拉现在选的清单（新建时建到它）
     list_id: i64,
-    /// 预选的清单：新建 = 打开方（清单窗口的 FAB：本清单；托盘 / 日历：默认清单），已有待办 = 加载时的有效清单。
-    /// 保存已有待办时只有选择与它不同才带 `list_id`（契约 §12-6：归属未知的待办预选默认清单，没改就不能写成 1）
-    original_list_id: i64,
     /// 下拉选项对应的清单（id、名称），判断清单列表有没有变
     known_lists: Vec<(i64, String)>,
     notify_before: i32,
@@ -333,10 +348,15 @@ pub struct EditorWindow {
     repeat_interval: Entity<EpInputNumber>,
     repeat_weekdays: Vec<u8>,
     repeat_month_day: Entity<EpInputNumber>,
-    original_notify_at: Option<String>,
-    original_start_time: Option<String>,
-    original_end_time: Option<String>,
-    clean_snapshot: String,
+    /// 加载完（新建：填好预设）那一刻的整张表单，从控件里读出来的。与它不同 = 有未保存的修改；保存已有待办时只提交不同的
+    /// 字段。`list_id` 是「清单」预选的清单：新建 = 打开方（清单窗口的 FAB：本清单；托盘 / 日历：默认清单），已有待办 =
+    /// 加载时的有效清单（归属未知的预选默认清单，没改就不能写成 1；契约 §12-6）
+    loaded: TodoForm,
+    /// 在途的读取（合并后的原因）与序号：只采用最后一次读到的
+    loading: Option<Load>,
+    load_seq: u64,
+    /// 上次读这条待办时的 `AppState::data_revision`
+    seen_revision: u64,
     saving: bool,
     updating_complete: bool,
 
@@ -498,8 +518,8 @@ impl EditorWindow {
                     }
                 },
             ),
-            cx.observe(&app_state, |this, state, cx| {
-                this.on_app_state_changed(state, cx)
+            cx.observe_in(&app_state, window, |this, state, window, cx| {
+                this.on_app_state_changed(state, window, cx)
             }),
             cx.subscribe_in(
                 &repeat_interval,
@@ -570,7 +590,6 @@ impl EditorWindow {
             quadrant,
             list_select,
             list_id,
-            original_list_id: list_id,
             known_lists,
             notify_before: 15,
             is_custom_notify_before: false,
@@ -588,10 +607,10 @@ impl EditorWindow {
             repeat_interval,
             repeat_weekdays: Vec::new(),
             repeat_month_day,
-            original_notify_at: None,
-            original_start_time: None,
-            original_end_time: None,
-            clean_snapshot: String::new(),
+            loaded: TodoForm::default(),
+            loading: None,
+            load_seq: 0,
+            seen_revision: app_state.read(cx).data_revision(),
             saving: false,
             updating_complete: false,
             drafts,
@@ -617,11 +636,11 @@ impl EditorWindow {
         this.sync_controls(window, cx);
         this.install_image_click(cx);
         // 组件创建时先按空表单（新建：含预设）拍一次：加载完成前、新建没改过预设时按 Esc 不会误报
-        this.clean_snapshot = this.form_snapshot(cx);
+        this.loaded = this.form_values(cx);
 
         if todo_id.is_some() {
             window.focus(&this.focus, cx);
-            this.load_todo(true, window, cx);
+            this.load_todo(Load::Open, window, cx);
         } else {
             this.title.update(cx, |state, cx| state.focus(window, cx));
         }
@@ -697,76 +716,42 @@ impl EditorWindow {
         self.description.read(cx).value(cx)
     }
 
-    /// 旧 `formSnapshot()`：与加载后的快照比较判断是否有未保存修改
-    fn form_snapshot(&self, cx: &App) -> String {
-        let mut weekdays = self.repeat_weekdays.clone();
-        weekdays.sort_unstable();
-        let pending: Vec<serde_json::Value> = self
-            .drafts
-            .read(cx)
-            .items
-            .iter()
-            .map(|s| serde_json::json!([s.title, s.content, s.completed]))
-            .collect();
-        serde_json::json!([
-            self.title.read(cx).value().to_string(),
-            self.description_value(cx),
-            self.color,
-            self.quadrant,
-            // 清单只看"改没改"：预选的清单被删除、两者一起回到默认清单时不算修改
-            self.list_change(),
-            self.form_notify_at(cx),
-            if self.is_custom_notify_before {
-                self.custom_before(cx)
-            } else {
-                self.notify_before
-            },
-            self.form_start_time(cx),
-            self.form_end_time(cx),
-            self.repeat_enabled,
-            self.repeat_type.as_str(),
-            self.repeat_interval_value(cx),
-            weekdays,
-            self.repeat_month_day_value(cx),
-            pending,
-        ])
-        .to_string()
-    }
-
-    /// 旧 `markFormClean()`
-    fn mark_clean(&mut self, cx: &App) {
-        self.clean_snapshot = self.form_snapshot(cx);
-    }
-
+    /// 有未保存的修改（含还没建成的暂存子任务）
     fn is_dirty(&self, cx: &App) -> bool {
-        self.form_snapshot(cx) != self.clean_snapshot
+        self.form_values(cx) != self.loaded || !self.drafts.read(cx).items.is_empty()
     }
 
-    /// 用户改了「清单」下拉：改到的清单（与预选相同时 `None`）
-    fn list_change(&self) -> Option<i64> {
-        save::list_change(self.list_id, self.original_list_id)
-    }
-
-    /// 清单列表或待办变了：刷新「清单」下拉的选项，选中 / 预选的清单被删除时按 [`reconcile_list_choice`] 退回；
-    /// 只读详情跟着待办现在的有效清单（别的窗口「移动到」、同步改了归属）
-    fn on_app_state_changed(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
+    /// 清单列表或待办变了：库里的数据变了就重新读这一条（[`Load::Follow`]）；刷新「清单」下拉的选项，选中 / 预选的清单被删除时按
+    /// [`reconcile_list_choice`] 退回；只读详情显示待办现在的有效清单
+    fn on_app_state_changed(
+        &mut self,
+        state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = state.read(cx).data_revision();
+        if self.seen_revision != revision {
+            self.seen_revision = revision;
+            self.load_todo(Load::Follow, window, cx);
+        }
         let (lists, live) = {
             let state = state.read(cx);
+            // 按本窗口读到的那条算：开着本窗口时 `AppState` 里的待办不重拉，可能是旧的
             let live = self
-                .todo_id
+                .todo
+                .as_ref()
                 .filter(|_| self.is_view_mode)
-                .and_then(|id| state.todo(id))
                 .map(|todo| state.effective_list_id(todo));
             (list_entries(&state.lists), live)
         };
         let (selected, original) = match live {
             Some(live) => (live, live),
-            None => reconcile_list_choice(self.list_id, self.original_list_id, |id| {
+            None => reconcile_list_choice(self.list_id, self.loaded.list_id, |id| {
                 lists.iter().any(|(l, _)| *l == id)
             }),
         };
         let lists_changed = lists != self.known_lists;
-        if !lists_changed && selected == self.list_id && original == self.original_list_id {
+        if !lists_changed && selected == self.list_id && original == self.loaded.list_id {
             return;
         }
         if lists_changed {
@@ -776,7 +761,8 @@ impl EditorWindow {
             self.known_lists = lists;
         }
         self.list_id = selected;
-        self.original_list_id = original;
+        // 清单只看"改没改"：预选的清单被删除、两者一起回到默认清单时不算修改
+        self.loaded.list_id = original;
         self.list_select
             .update(cx, |select, cx| select.set_value(Some(selected), cx));
         cx.notify();
@@ -860,30 +846,51 @@ impl EditorWindow {
     // 加载
     // ------------------------------------------------------------------
 
-    /// 旧 `loadTodo(refreshForm)`：`refresh_form = false` 只更新 `todo`（子任务、完成态），不重建表单
-    fn load_todo(&mut self, refresh_form: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// 从库里重新读这条待办。子任务面板与完成状态总是换成最新的；表单在刚打开、只读、点「编辑」时按最新的重填并重拍
+    /// 「加载时的值」，编辑中不动
+    fn load_todo(&mut self, load: Load, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.todo_id else {
             return;
         };
+        let load = self.loading.map_or(load, |pending| pending.max(load));
+        self.loading = Some(load);
+        self.load_seq += 1;
+        let seq = self.load_seq;
         let task = spawn_db(cx, move |db| mini_todo_core::todo::get(db, id));
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(todo) => {
-                    if refresh_form {
-                        this.fill_form(&todo, window, cx);
-                    }
-                    this.todo = Some(todo);
-                    if refresh_form {
-                        // 等一帧让控件把时间规范化后再拍快照
-                        cx.on_next_frame(window, |this, _, cx| this.mark_clean(cx));
-                    }
-                    cx.notify();
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.load_seq != seq {
+                    return;
                 }
-                Err(e) => message::error_with(window, cx, "加载待办失败", &e),
+                this.loading = None;
+                let todo = match result {
+                    Ok(todo) => todo,
+                    Err(e) if load == Load::Follow => {
+                        log::warn!("[editor] 刷新待办 {id} 失败: {e}");
+                        return;
+                    }
+                    Err(e) => return message::error_with(window, cx, "加载待办失败", &e),
+                };
+                // 没变就不重填（免得只读详情里选中的文字、滚动位置平白丢掉）
+                let stale = this.is_view_mode && this.todo.as_ref() != Some(&todo);
+                if stale || load >= Load::Open {
+                    this.fill_form(&todo, window, cx);
+                    this.loaded = this.form_values(cx);
+                }
+                if load == Load::Edit {
+                    this.is_view_mode = false;
+                }
+                this.todo = Some(todo);
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// 只读详情的「编辑」
+    fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_todo(Load::Edit, window, cx);
     }
 
     /// 用加载的待办重建表单
@@ -896,13 +903,8 @@ impl EditorWindow {
         self.color = Some(todo.color.clone());
         self.quadrant = todo.quadrant;
         // 有效清单（归属未知 / 清单不存在 → 默认清单）；没改就不提交（契约 §12-6）
-        let list_id = AppState::global(cx).read(cx).effective_list_id(todo);
-        self.list_id = list_id;
-        self.original_list_id = list_id;
+        self.list_id = AppState::global(cx).read(cx).effective_list_id(todo);
         self.notify_before = todo.notify_before;
-        self.original_notify_at = todo.notify_at.clone();
-        self.original_start_time = todo.start_time.clone();
-        self.original_end_time = todo.end_time.clone();
 
         for (value, kind, date, time) in [
             (
@@ -946,9 +948,11 @@ impl EditorWindow {
         }
 
         self.repeat_enabled = todo.repeat_enabled;
-        if let Some(t) = todo.repeat_type.as_deref().and_then(RepeatType::parse) {
-            self.repeat_type = t;
-        }
+        self.repeat_type = todo
+            .repeat_type
+            .as_deref()
+            .and_then(RepeatType::parse)
+            .unwrap_or_default();
         let interval = if todo.repeat_interval > 0 {
             todo.repeat_interval
         } else {
@@ -963,13 +967,10 @@ impl EditorWindow {
         self.sync_controls(window, cx);
     }
 
-    /// 旧 `enterEditState`：新建 / 保存成功后视为"编辑该待办"（它已经在选中的清单里，再保存不重复提交清单）
-    fn enter_edit_state(&mut self, todo: Todo) {
+    /// 旧 `enterEditState`：新建 / 保存成功后视为"编辑该待办"。`saved` = 已经写进库的表单值，之后再保存只提交与它不同的
+    fn enter_edit_state(&mut self, todo: Todo, saved: TodoForm) {
         self.todo_id = Some(todo.id);
-        self.original_list_id = self.list_id;
-        self.original_notify_at = todo.notify_at.clone();
-        self.original_start_time = todo.start_time.clone();
-        self.original_end_time = todo.end_time.clone();
+        self.loaded = saved;
         self.todo = Some(todo);
     }
 
@@ -1172,7 +1173,7 @@ impl EditorWindow {
             let editor_window = window.window_handle();
             WindowManager::on_closed(cx, handle, move |cx| {
                 let _ = editor_window.update(cx, |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.load_todo(false, window, cx));
+                    let _ = weak.update(cx, |this, cx| this.load_todo(Load::Refresh, window, cx));
                 });
             });
         }
@@ -1375,6 +1376,16 @@ mod tests {
         assert_eq!(reconcile_list_choice(8, 8, exists(&[1, 7])), (1, 1));
         // 用户改到的清单还在：保留
         assert_eq!(reconcile_list_choice(7, 8, exists(&[1, 7])), (7, 1));
+    }
+
+    #[test]
+    fn overlapping_loads_keep_the_strongest_reason() {
+        // 点「编辑」后数据又变了（或反过来）：合并后仍然要进编辑态
+        assert_eq!(Load::Follow.max(Load::Edit), Load::Edit);
+        assert_eq!(Load::Edit.max(Load::Follow), Load::Edit);
+        // 刚打开还没读完就变了：仍按刚打开处理（要填表单，读不到要提示）
+        assert_eq!(Load::Open.max(Load::Follow), Load::Open);
+        assert_eq!(Load::Refresh.max(Load::Follow), Load::Refresh);
     }
 
     #[test]

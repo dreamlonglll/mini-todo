@@ -166,16 +166,16 @@ cx.observe(&state, |_, _, cx| cx.notify()).detach();         // 视图跟着刷�
 | `load_initial(cx) -> Task<()>` | 启动时 `run()` 已调用：读设置 → 拉待办与清单 |
 | `reload_app_settings(cx) -> Task<()>` | 旧 `reloadAppSettings`（含运行时偏好） |
 | `fetch_todos(cx) -> Shared<Task<bool>>` / `reload_todos(cx)` | **单飞 + 过期丢弃**（拉取期间有本地写操作则丢弃并补拉）；连续失败只发一次 `加载待办失败：…` 事件 |
-| `refresh_if_changed(cx)` | 5s 轮询用：`change_seq` 变了才拉（模态子窗口打开期间调用方跳过） |
+| `refresh_if_changed(cx)` | 5s 轮询用：`change_seq` 变了才拉（模态子窗口打开期间调用方改用 `watch_changes`） |
+| `watch_changes(cx)` / `data_revision()` | `watch_changes`：只读 `change_seq`、不重拉列表（模态子窗口打开期间的 5s 轮询与同步完成后用）。`data_revision`：本机写成功或发现变更计数变了就变；待办详情 / 子任务窗口观察它，变了就重新读自己那一条，不等推迟的列表重拉 |
 | `create_todo(req)` / `update_todo(id, req)` / `toggle_complete(id)` / `update_todo_quadrant(id, q, color)` / `delete_todo(id)` / `reorder_todos(ids)` | 后台执行，成功后更新本地副本；返回 `Task<Result<_, String>>`（core 原始错误文本，调用方加前缀提示，如 `更新待办失败`）。`UpdateTodoRequest.list_id` 只在用户真的改了清单时给 `Some`（否则归属未知的待办会被写成 1） |
 | `move_todo_to_list(id, list_id)` | 行右键「移动到」：**先改本地副本**（本窗口里随即消失、目标窗口出现），后台 `core::todo::move_to_list`，失败把归属改回去；`sortOrder` 不变 |
 | `create_list(name: Option<String>)` / `rename_list(id, name)` / `delete_list(id)` | 清单 CRUD（core `lists`）；`create_list(None)` 自动取名"清单 / 清单 2…"（`state::next_list_name`）并建好显示中的窗口记录；`delete_list` 成功后清理内存里的日历筛选 |
 | `set_window_dark(key, b)` / `set_window_view_mode(key, mode)` / `toggle_window_expand_all(key)` / `set_window_hidden(key, b)` / `set_calendar_filter(Option<Vec<i64>>)`（`None` = 全部） | 窗口属性：先改内存、后台写 core `window_prefs`，失败回滚；`set_calendar_filter` 带写入计数，连续点选时晚到的结果不覆盖后一次 |
 | `create_subtask(req)` / `update_subtask(id, req)` / `delete_subtask(id)` / `reorder_subtasks(ids)` / `reload_todo(id)` | 子任务（同步到父待办的 `subtasks`）；`reload_todo` = 旧 `loadTodo(false)` |
-| `state::update_request() -> UpdateTodoRequest` | 全空的更新请求（`..state::update_request()`） |
 | `set_auto_hide_enabled(b)` / `set_top_on_wake(b)` / `set_fixed_embed_desktop(b)` / `set_window_background(color, alpha)` | 先改状态再写库；失败回滚，`Err` 已是完整提示文本，直接 `message::error(window, cx, text)` |
 | `set_todo_font(family, size)` / `set_notification_type(t)` / `reload_screen_configs()` / `rename_screen_config(id, name)` | |
-| `apply_sync_report(&report)` | 由 `run_sync` 调用（同一份报告只处理一次；本地数据（含清单）变了且没有清单 / 日历窗口开着模态子窗口 → 重新拉待办与清单） |
+| `apply_sync_report(&report)` | 由 `run_sync` 调用（同一份报告只处理一次；本地数据（含清单）变了且没有清单 / 日历窗口开着模态子窗口 → 重新拉待办与清单；开着时 `watch_changes`，清单变了另外重读清单） |
 
 锁定与几何不在 `AppState`：`window_mode::is_fixed / is_classic_fixed / toggle_fixed(cx, key)`、`save_window_state(cx, key)`（§4.2）。
 
@@ -216,8 +216,8 @@ editor::open(cx, parent, None, EditorMode::Edit);
 |---|---|---|
 | `services::block_windows`（`start` / `show_list(cx, id)` / `create_list(cx)` / `reconcile(cx)` / `request_close`） | 清单窗口（`WindowKind::List`，key `list:<id>`） | 每个清单一个；380×600，最小 320×400，透明，自绘移动与缩放（建窗不可缩放）；系统标题：默认清单窗口固定 `Mini Todo`，其它 = 清单名；关闭 = 隐藏 |
 | `block_windows::set_calendar_visible(cx, bool)` | 日历窗口（`WindowKind::Calendar`，key `calendar`） | 单例；最小 420×480，没有布局时贴默认清单窗口右侧、等高（`calendar_window::logic::first_rect`）；系统标题 `日历`；关闭 = 关掉「显示日历」 |
-| `editor::open(cx, parent, todo_id: Option<i64>, EditorMode::{View, Edit}) -> Option<AnyWindowHandle>`、`editor::open_new(cx, parent, NewTodoPreset)` | 待办详情 / 新建 | 1080×600，可缩放；`todo_id = None` 为新建（总是编辑，「清单」下拉预选默认清单）；清单 / 日历窗口新建用 `open_new` 带预设：`NewTodoPreset::in_list(id)`（FAB / Ctrl+N / 双击空白）`.with_quadrant(q)`（双击象限，颜色同表单里点了它）`.with_start_time(..)`（日历双击某天 = 那天 00:00），预设在拍干净快照前填入，没改过按 Esc 不弹确认；表单「四象限」下有「清单」下拉，保存时只有选择 ≠ 预选才带 `list_id`；只读详情有「所属清单」徽章；系统标题 `待办详情` / `新建待办` |
-| `subtask::open(cx, parent, subtask_id, SubtaskMode::{View, Edit})`、`subtask::open_draft(cx, parent, drafts, pending_id, mode)` | 子任务 | 800×750；标题 `查看子任务` / `编辑子任务`；`open_draft` 直接读写新建待办窗口的 `DraftSubtasks` |
+| `editor::open(cx, parent, todo_id: Option<i64>, EditorMode::{View, Edit}) -> Option<AnyWindowHandle>`、`editor::open_new(cx, parent, NewTodoPreset)` | 待办详情 / 新建 | 1080×600，可缩放；`todo_id = None` 为新建（总是编辑，「清单」下拉预选默认清单）；清单 / 日历窗口新建用 `open_new` 带预设：`NewTodoPreset::in_list(id)`（FAB / Ctrl+N / 双击空白）`.with_quadrant(q)`（双击象限，颜色同表单里点了它）`.with_start_time(..)`（日历双击某天 = 那天 00:00），预设在拍干净快照前填入，没改过按 Esc 不弹确认；表单「四象限」下有「清单」下拉；保存已有待办只提交与加载时不同的字段（core `todo_form::changes`），什么都没改就不写库、直接关窗；窗口开着时这条在别处被改了（`data_revision`）：只读详情跟着刷新、点「编辑」先重读，编辑中只刷新子任务面板、不动表单；只读详情有「所属清单」徽章；系统标题 `待办详情` / `新建待办` |
+| `subtask::open(cx, parent, subtask_id, SubtaskMode::{View, Edit})`、`subtask::open_draft(cx, parent, drafts, pending_id, mode)` | 子任务 | 800×750；标题 `查看子任务` / `编辑子任务`；已落库的：只读时跟着别处的修改刷新，编辑时只提交改过的标题 / 内容；`open_draft` 直接读写新建待办窗口的 `DraftSubtasks` |
 | `completed::open(cx, parent, list_id)` | 已完成 | 460×550；只列该清单（有效清单）的已完成，恢复后回原清单 |
 | `changelog::open(cx, parent, sections, upgraded)`、`changelog::open_all(cx, parent)` | 更新日志（`WindowKind::Changelog`） | 520×600，可缩放（最小 420×400）；自绘标题栏「更新日志」、可滚动的 Markdown 只读渲染（每个版本一个标题：版本号 + 日期）、底部「知道了」，Esc 关闭；`upgraded`（升级后自动弹出，打开方默认清单窗口、不设 owner）开头说明"已更新到 x"；`open_all` 显示 `<=` 当前版本的全部段落（设置 → 关于「更新日志」：打开方是设置窗口，设置窗口显示遮罩 0.3、获得焦点时转交） |
 | `update::open(cx, parent)` | 版本更新（`WindowKind::Update`） | 单例；520×600，可缩放（最小 440×440）；点击默认清单标题栏版本红点、设置 → 关于「检查更新」或新版本徽标打开；展示新版本摘要与升级日志（优先远端 `assets/changelog.md`，失败回退到 Release 说明）；Windows 显示「前往下载」「稍后再说」「下载更新」→ 下载进度与校验 →「重启并更新」（静默升级并重启）；macOS / Linux 仅保留「稍后再说」「前往下载」 |
@@ -235,7 +235,7 @@ editor::open(cx, parent, None, EditorMode::Edit);
 | `WindowSpec::new(title, bounds)` + 字段 `client_rect / resizable / minimizable / transparent / focus / show / kind / min_size / display_id` | 统一窗口参数；`bounds` 是客户区的逻辑矩形，`client_rect` 是精确的物理客户区（清单 / 日历窗口按 `window_layouts` 恢复、收纳箱），`None` 时取 `bounds` × 目标显示器缩放 |
 | `register(cx, kind, key, handle)` / `on_closed(cx, handle, FnOnce(&mut App))` / `close(cx, handle)` | 登记、关闭回调、关闭 |
 | `block_window(cx, key)`（含原生隐藏着的）/ `default_list(cx)` / `block_key_of(cx, id)` / `all(cx, kind)` / `find(cx, kind, key)` / `kind_of(cx, id)` | 查询 |
-| `modal_child(cx, opener_id)` / `has_modal_child` / `any_block_has_modal_child(cx)` / `focus_modal_child(cx, opener_id)` | 模态关系（`any_block_has_modal_child`：任一清单 / 日历窗口开着模态子窗口时 5 秒轮询与同步后的刷新跳过） |
+| `modal_child(cx, opener_id)` / `has_modal_child` / `any_block_has_modal_child(cx)` / `focus_modal_child(cx, opener_id)` | 模态关系（`any_block_has_modal_child`：任一清单 / 日历窗口开着模态子窗口时 5 秒轮询与同步后都不重拉列表，只通知开着的详情 / 子任务窗口） |
 | `forward_activation(window, cx) -> bool` | 打开方在 `cx.observe_window_activation` 里调用：有模态子窗口就把焦点交给它 |
 | `windows::modal_overlay(window, cx, alpha) -> Option<AnyElement>` | 打开方 render 的**最后一个**子元素（清单 / 日历窗口 / 已完成 / 设置 0.3，编辑窗口 0.15）；打开方要 `cx.observe_global::<WindowManager>(|_, cx| cx.notify())` |
 | `windows::centered_bounds(monitor, opener_bounds, size)` | 居中公式：`x = round(mon.x/s + (mon.w/s − W)/2)` |

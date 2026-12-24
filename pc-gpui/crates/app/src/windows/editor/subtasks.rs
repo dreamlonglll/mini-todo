@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use mini_todo_core::db::{CreateSubTaskRequest, UpdateSubTaskRequest};
 
-use super::EditorWindow;
+use super::{EditorWindow, Load};
 use crate::assets::EpIcon;
 use crate::db::spawn_db;
 use crate::state::AppState;
@@ -41,6 +41,8 @@ struct Row {
 /// 行内改名状态
 pub(super) struct Renaming {
     id: i64,
+    /// 开始改名时的标题：没改就不写库
+    original: String,
     input: Entity<InputState>,
     _subscription: Subscription,
 }
@@ -258,7 +260,7 @@ impl EditorWindow {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(_) => {
-                    this.load_todo(false, window, cx);
+                    this.load_todo(Load::Refresh, window, cx);
                     this.add_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                 }
@@ -344,7 +346,7 @@ impl EditorWindow {
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => this.load_todo(false, window, cx),
+                Ok(_) => this.load_todo(Load::Refresh, window, cx),
                 Err(e) => message::error_with(window, cx, error_prefix, &e),
             });
         })
@@ -361,7 +363,7 @@ impl EditorWindow {
     ) {
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |state, cx| {
-            state.set_value(title, window, cx);
+            state.set_value(title.clone(), window, cx);
             state.focus(window, cx);
             state.select_all(window, cx);
         });
@@ -378,6 +380,7 @@ impl EditorWindow {
         );
         self.renaming = Some(Renaming {
             id,
+            original: title,
             input,
             _subscription: subscription,
         });
@@ -393,15 +396,18 @@ impl EditorWindow {
         if title.is_empty() {
             return;
         }
-        let request = UpdateSubTaskRequest {
-            title: Some(title),
-            content: None,
-            completed: None,
-            sort_order: None,
-        };
-        let task =
-            AppState::global(cx).update(cx, |state, cx| state.update_subtask(id, request, cx));
-        self.run_subtask_write(task, "修改子任务标题失败", window, cx);
+        // 双击后没改就点到别处：不写库，否则会拿显示着的旧标题盖掉别处刚改的
+        if title != renaming.original.trim() {
+            let request = UpdateSubTaskRequest {
+                title: Some(title),
+                content: None,
+                completed: None,
+                sort_order: None,
+            };
+            let task =
+                AppState::global(cx).update(cx, |state, cx| state.update_subtask(id, request, cx));
+            self.run_subtask_write(task, "修改子任务标题失败", window, cx);
+        }
         // 焦点还给窗口（快捷键继续可用）
         window.focus(&self.focus, cx);
     }
@@ -438,7 +444,7 @@ impl EditorWindow {
             if let Err(e) = task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     message::error_with(window, cx, "子任务排序保存失败", &e);
-                    this.load_todo(false, window, cx);
+                    this.load_todo(Load::Refresh, window, cx);
                 });
             }
         })
@@ -501,7 +507,7 @@ impl EditorWindow {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(created) => {
-                    this.load_todo(false, window, cx);
+                    this.load_todo(Load::Refresh, window, cx);
                     message::success(window, cx, format!("成功导入 {} 个子任务", created.len()));
                 }
                 Err(e) => message::error_with(window, cx, "导入失败", &e),

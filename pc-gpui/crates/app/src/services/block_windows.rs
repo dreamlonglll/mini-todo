@@ -141,15 +141,20 @@ fn observe_lists(cx: &mut App) {
     rt.lists_observer = Some(subscription);
 }
 
-/// 5s 变更轮询（有清单 / 日历窗口开着模态子窗口时跳过，同以前的主窗口）
+/// 5s 变更轮询：库变了才重拉待办；有清单 / 日历窗口开着模态子窗口时不重拉（同以前的主窗口），只通知开着的待办详情
 fn start_poll(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(POLL_INTERVAL).await;
             cx.update(|cx| {
-                if !WindowManager::any_block_has_modal_child(cx) {
-                    AppState::global(cx).update(cx, |state, cx| state.refresh_if_changed(cx));
-                }
+                let modal = WindowManager::any_block_has_modal_child(cx);
+                AppState::global(cx).update(cx, |state, cx| {
+                    if modal {
+                        state.watch_changes(cx)
+                    } else {
+                        state.refresh_if_changed(cx)
+                    }
+                });
             });
         }
     })

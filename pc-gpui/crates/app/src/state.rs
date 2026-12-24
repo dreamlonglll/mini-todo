@@ -28,6 +28,7 @@ use mini_todo_core::db::{
 };
 use mini_todo_core::settings::{self, RuntimePrefs};
 use mini_todo_core::sync::SyncReport;
+use mini_todo_core::todo_form::empty_update;
 use mini_todo_core::window_prefs::{self, UpdateWindowPrefs, WindowPrefs};
 use mini_todo_core::{Database, lists, todo};
 
@@ -123,6 +124,10 @@ pub struct AppState {
     sync_revision: u64,
     /// 可同步数据（待办 / 子任务 / 清单 / 手动导入）成功写入本地库后的版本号（供 `services::auto_sync` 去抖推送）
     local_write_revision: u64,
+    /// 发现库里的数据变了的次数（同步、提醒推进、别的进程；见 [`Self::note_change_seq`]）
+    external_revision: u64,
+    /// 最近一次看到的变更计数。与 `loaded_change_seq` 不同：开着模态子窗口、列表不重拉时它照样往前走
+    seen_change_seq: Option<i64>,
     /// 各窗口属性（深色、视图模式、展开全部、隐藏、日历筛选）的独立版本号
     window_prefs_revisions: BTreeMap<BlockKey, u64>,
     /// 清单 / 日历窗口的设备本地属性（core `window_prefs` 的内存副本；没有记录的窗口按 `WindowPrefs::new` 的默认值）
@@ -262,6 +267,8 @@ impl AppState {
             settings_revision: 0,
             sync_revision: 0,
             local_write_revision: 0,
+            external_revision: 0,
+            seen_change_seq: None,
             window_prefs_revisions: BTreeMap::new(),
             window_prefs: BTreeMap::new(),
             current_screen_config_id: String::new(),
@@ -319,6 +326,12 @@ impl AppState {
     /// 可同步数据本地写库成功版本号（`services::auto_sync` 观察它触发去抖推送）
     pub fn local_write_revision(&self) -> u64 {
         self.local_write_revision
+    }
+
+    /// 库里的待办 / 子任务 / 清单可能变了的版本号：本机写成功，或发现变更计数变了。待办详情 / 子任务窗口观察它，变了就重新读
+    /// 自己那一条——列表的重拉在开着模态子窗口时是推迟的，不能等它。两个计数都只增不减，和变了就是其中一个变了
+    pub fn data_revision(&self) -> u64 {
+        self.local_write_revision + self.external_revision
     }
 
     /// 标记一次可同步数据的本地写库已完成并通知观察者（用于外部写库如导入数据 / 批量导入子任务）
@@ -574,7 +587,10 @@ impl AppState {
                                 this.todos = loaded.todos;
                                 this.todos_revision += 1;
                                 match loaded.seq {
-                                    Ok(seq) => this.loaded_change_seq = Some(seq),
+                                    Ok(seq) => {
+                                        this.loaded_change_seq = Some(seq);
+                                        this.note_change_seq(seq);
+                                    }
                                     Err(e) => {
                                         this.loaded_change_seq = None;
                                         if !this.change_seq_warned {
@@ -695,7 +711,7 @@ impl AppState {
     }
 
     /// 5s 轮询（旧 `refreshIfChanged`）：拉取在途则跳过；`change_seq` 读不到或没变则跳过；否则 `fetch_todos`。
-    /// 有模态子窗口时由调用方（`services::block_windows` 的轮询）跳过。清单的增删改名同样计入 `change_seq`
+    /// 有模态子窗口时调用方（`services::block_windows` 的轮询）改用 [`Self::watch_changes`]。清单的增删改名同样计入 `change_seq`
     pub fn refresh_if_changed(&mut self, cx: &mut Context<Self>) {
         if self.fetch_in_flight {
             return;
@@ -722,6 +738,34 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    /// 只看库变没变、不重拉列表（有窗口开着模态子窗口、列表的重拉要推迟时，代替 [`Self::refresh_if_changed`]）：
+    /// 变了就通知正开着的待办详情 / 子任务窗口（[`Self::data_revision`]）
+    pub fn watch_changes(&mut self, cx: &mut Context<Self>) {
+        let task = spawn_db(cx, todo::change_seq);
+        cx.spawn(async move |this, cx| {
+            // 读不到就等下一次轮询
+            let Ok(seq) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.note_change_seq(seq) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 记下看到的变更计数，返回是否变了
+    fn note_change_seq(&mut self, seq: i64) -> bool {
+        if self.seen_change_seq == Some(seq) {
+            return false;
+        }
+        self.seen_change_seq = Some(seq);
+        self.external_revision += 1;
+        true
     }
 
     // ------------------------------------------------------------------
@@ -1502,7 +1546,8 @@ impl AppState {
 
     /// 处理同步报告（旧 `applySyncReport`）：同一份报告只处理一次；本地数据（待办 / 子任务 / 清单）有变化且没有窗口开着
     /// 模态子窗口 → 重新拉待办（连同清单与窗口属性：同步来的新清单开窗、被删清单关窗由 `services::block_windows` 处理）；
-    /// 开着模态子窗口时待办的重拉推迟到子窗口关闭，但清单有变化时先只重读清单（[`Self::reload_lists`]），开 / 关窗不等；
+    /// 开着模态子窗口时待办的重拉推迟到子窗口关闭，但开着的待办详情马上跟上（[`Self::watch_changes`]），清单有变化时先只
+    /// 重读清单（[`Self::reload_lists`]），开 / 关窗不等；
     /// 应用了远端设置 → 重新读设置（含运行时偏好）。返回是否处理了。
     pub fn apply_sync_report(&mut self, report: &SyncReport, cx: &mut Context<Self>) -> bool {
         self.last_sync_report = Some(report.clone());
@@ -1513,8 +1558,11 @@ impl AppState {
         if crate::services::sync::has_local_data_changes(report) {
             if !crate::windows::WindowManager::any_block_has_modal_child(cx) {
                 self.reload_todos(cx);
-            } else if report.lists_changed() {
-                self.reload_lists(cx);
+            } else {
+                self.watch_changes(cx);
+                if report.lists_changed() {
+                    self.reload_lists(cx);
+                }
             }
         }
         if report.settings_applied {
@@ -1603,36 +1651,6 @@ fn restore_prefs(
             map.remove(&key);
         }
     }
-}
-
-fn empty_update() -> UpdateTodoRequest {
-    UpdateTodoRequest {
-        title: None,
-        description: None,
-        color: None,
-        quadrant: None,
-        notify_at: None,
-        notify_before: None,
-        completed: None,
-        sort_order: None,
-        clear_notify_at: false,
-        start_time: None,
-        end_time: None,
-        clear_start_time: false,
-        clear_end_time: false,
-        repeat_enabled: None,
-        repeat_type: None,
-        repeat_interval: None,
-        repeat_weekdays: None,
-        repeat_month_day: None,
-        clear_repeat: false,
-        list_id: None,
-    }
-}
-
-/// 所有字段为空的 `UpdateTodoRequest`（只改给出的字段）
-pub fn update_request() -> UpdateTodoRequest {
-    empty_update()
 }
 
 // ----------------------------------------------------------------------
@@ -1746,6 +1764,27 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn data_revision_moves_with_local_writes_and_unseen_changes() {
+        let mut state = AppState::new();
+        let start = state.data_revision();
+        // 第一次看到计数：不知道之前的内容，按变了算
+        assert!(state.note_change_seq(5));
+        assert_ne!(state.data_revision(), start);
+        // 计数没变：开着的窗口不用重读
+        let seen = state.data_revision();
+        assert!(!state.note_change_seq(5));
+        assert_eq!(state.data_revision(), seen);
+        // 开着模态子窗口时列表没有重拉（loaded_change_seq 不动），详情窗口仍要知道库变了
+        assert!(state.note_change_seq(6));
+        assert_ne!(state.data_revision(), seen);
+        assert_eq!(state.loaded_change_seq, None);
+        // 本机写成功也算
+        let seen = state.data_revision();
+        state.local_write_revision += 1;
+        assert_ne!(state.data_revision(), seen);
     }
 
     #[test]

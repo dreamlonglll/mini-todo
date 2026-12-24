@@ -85,11 +85,7 @@ impl EditorWindow {
                     .icon(EpIcon::Edit)
                     .icon_size(14.)
                     .label("编辑")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        // 原地切换：不重新加载、不重拍快照
-                        this.is_view_mode = false;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx))),
             )
         })
     }
@@ -120,7 +116,7 @@ impl EditorWindow {
             .find(|(id, _, _)| *id == self.quadrant)
             .unwrap_or(QUADRANTS[3]);
         let notify = self.notify_status(cx);
-        // 只读时 `list_id` 跟着待办现在的有效清单（`on_app_state_changed`）
+        // 只读时 `list_id` 跟着待办现在的有效清单（`fill_form` / `on_app_state_changed`）
         let list = list_badge_text(&AppState::global(cx).read(cx).list_name(self.list_id));
         let description = self.description_value(cx);
 

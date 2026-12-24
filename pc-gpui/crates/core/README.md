@@ -28,6 +28,7 @@ crates/core/
 │   │   ├── secret.rs          # ← 原样复制（Windows DPAPI）
 │   │   └── fence_fs/          # ← 原样复制（ops.rs 中 1 个测试的路径字面量改为按平台拼接）；mac.rs 为 macOS 后端（GPUI 版新增）
 │   ├── todo.rs                # ← commands/todo.rs（+ 待办的清单归属：建到 / 移到清单）
+│   ├── todo_form.rs           # 新增：编辑表单 → 写库请求（只提交改过的字段；PC 编辑窗口与手机编辑页共用）
 │   ├── lists.rs               # 新增：待办清单 CRUD、名称校验、删除时待办移到默认清单、有效清单兜底
 │   ├── window_prefs.rs        # 新增：清单 / 日历窗口的设备本地属性与按屏幕组合的布局
 │   ├── ids.rs                 # 新增：新清单 id（毫秒 × 1000 + 随机，与 cloud api/ids.rs 同一算法）
@@ -135,6 +136,19 @@ macOS 专属测试（`fence_fs` 的真实 `renamex_np` 移动往返 / 撞名顺�
 | `referenced_image_names(db) -> R<HashSet<String>>` | 所有待办描述与子任务内容引用的本机图片名（`minitodo-image://` 与父目录为 images 的旧 asset URL）；清理未引用图片与 WebDAV 同步下载图片共用这一口径 | |
 | `cleanup_unused_images(db, min_age_secs) -> R<ImageCleanupReport>` | 删除 images 目录里没被引用、且早于宽限期的图片（设置 → 数据与同步「清理未引用图片」，宽限 3600 秒）；同步之后不会再下载回来（同步只下载被引用的） | |
 | `import_subtasks_from_paths(db, parent_id, &[String]) -> R<Vec<SubTask>>` | .md/.txt 文件或文件夹（≤5 层、≤1000 个、单个 ≤10MB、不跟随符号链接目录）；UTF-8/BOM/UTF-16/GBK；任一失败整体取消；单事务插入，这一批的 id 取自 `ids::batch_id_generator`（严格递增、互不相同） | `import_subtasks_from_paths` |
+
+### `todo_form`（新增，编辑表单 → 写库请求）
+
+PC 编辑窗口与手机编辑页共用的保存规则。界面加载完就从表单里读出一份 `TodoForm` 作为「加载时的值」，保存时与当前表单比较，只提交用户真的
+改过的字段：窗口开着时同步、提醒到点、别的窗口改了别的字段，不会被这里的旧值盖掉。
+
+| 函数 | 说明 |
+|---|---|
+| `TodoForm` | 表单里的全部值（时间是规范格式，描述是存储形式）。「加载时的值」要从表单控件读，不要直接用记录里的值（表单装不下的内容填进去时就变了） |
+| `changes(&loaded, &edited) -> Option<UpdateTodoRequest>` | 改过的字段；`None` = 没有要写的，界面不写库、直接关闭。提醒时间没改就不发（发了会复位 `notified`），刚开启重复时例外；没填的时间 / 关掉的重复走 `clear_*`；清单只在用户改了下拉时才发 |
+| `create_request(&form) -> R<CreateTodoRequest>` | 新建请求（总是写具体的清单；标题空白 / 没有颜色时报错） |
+| `as_created(&form) -> TodoForm` | 按 `form` 新建之后库里已经有的内容：`create` 不带重复设置，开了重复的接着按 `changes(&as_created(form), form)` 再更新一次；这次更新没成功时，它就是之后再保存用的「加载时的值」 |
+| `empty_update() -> UpdateTodoRequest` | 什么都不改的更新请求（`UpdateTodoRequest { title: Some(..), ..empty_update() }`） |
 
 ### `lists`（新增，待办清单）
 
