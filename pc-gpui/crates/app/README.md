@@ -183,7 +183,7 @@ cx.observe(&state, |_, _, cx| cx.notify()).detach();         // 视图跟着刷�
 
 | 模块 | 内容 |
 |---|---|
-| `logging` | `%LOCALAPPDATA%\com.tauri-app.mini-todo\logs\mini-todo.log`；macOS `~/Library/Logs/com.tauri-app.mini-todo/mini-todo.log`（同 2.5.0 mac 版）；隔离时 `<dir>/logs`。2MB 轮转保留 1 份；本应用 Info 起，第三方 crate Warn 起 |
+| `logging` | `%LOCALAPPDATA%\com.tauri-app.mini-todo\logs\mini-todo.log`；macOS `~/Library/Logs/com.tauri-app.mini-todo/mini-todo.log`（同 2.5.0 mac 版）；隔离时 `<dir>/logs`。2MB 轮转保留 1 份；本应用 Info 起，第三方 crate Warn 起。装 panic hook：每次 panic 记一条（版本、线程名、源码位置、消息；跨行的消息后面的行以 `    \| ` 开头），被 `catch_unwind` 接住的也记；不写回溯 |
 | `single_instance` | 与旧版 Tauri 插件同名同格式（新旧版互相识别）：Windows 命名互斥量 + 接收窗口 / `WM_COPYDATA`；macOS Unix socket `/tmp/com_tauri_app_mini_todo_si.sock`（`<cwd>\0\0<args 以 \0 连接>`，`single_instance/unix_socket.rs`，退出时删除）。第二实例唤起 `window_mode::bring_all_to_front`（同托盘左键；mac 上先 `cx.activate(true)`） |
 | `sync` | `run_sync(cx, SyncMode)`（标题栏按钮、自动同步、设置页立即同步 / 强制拉取 / 强制推送共用）：期间 `AppState.syncing = true`；成功后 `apply_sync_report`（本地数据（含清单）变了且没有清单 / 日历窗口开着模态子窗口 → 重新拉待办与清单；`settings_applied` → 重读设置与运行时偏好）；任何一次同步成功撤回还没显示的「自动同步失败」提示（`notice::retract`）。文案（`syncReport.ts` 逐字移植）：`describe_sync_report`、`describe_skipped_records`、`has_local_data_changes`、`is_sync_busy_error`、`report_message_kind` |
 | `auto_sync` | 自动同步定时器（`start` / `stop`；间隔轮询、失败段只提示一次；设置窗口关闭后 WindowManager 自动再 `start`） |

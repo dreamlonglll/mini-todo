@@ -2,7 +2,7 @@
 //!
 //! 模块都是 `pub` 的：基础框架提供的接口在各窗口实现之前还没有调用方，作为库导出不会被当成死代码。
 //!
-//! 启动顺序：日志 → 单实例 → 数据库（失败弹原生消息框后退出）→ `Application`（`QuitMode::Explicit`，托盘常驻；
+//! 启动顺序：日志（连同 panic hook）→ 单实例 → 数据库（失败弹原生消息框后退出）→ `Application`（`QuitMode::Explicit`，托盘常驻；
 //! macOS 另注册 Dock 唤起）→ `gpui_kit::init` → 主题 →（macOS）应用菜单 → 浮层插件 → 全局状态 → 单实例唤起监听 → 清单 / 日历窗口
 //! → 托盘与后台服务 → 加载设置与待办 → 更新日志（升级后第一次运行时弹出，`services::changelog`）→（debug）`MINI_TODO_DEBUG_OPEN` 指定的窗口。
 //!

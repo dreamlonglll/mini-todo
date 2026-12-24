@@ -2,7 +2,7 @@
 //!
 //! | 模块 | 内容 |
 //! |---|---|
-//! | [`logging`] | 日志文件（2MB 轮转、保留 1 份、本地时间），路径同旧版（mac：`~/Library/Logs/com.tauri-app.mini-todo/`） |
+//! | [`logging`] | 日志文件（2MB 轮转、保留 1 份、本地时间）与 panic hook（每次 panic 记一条），路径同旧版（mac：`~/Library/Logs/com.tauri-app.mini-todo/`） |
 //! | [`single_instance`] | 单实例（Windows 命名互斥量 + `WM_COPYDATA`；macOS Unix socket；唤起已运行实例，与旧版 Tauri 插件互认） |
 //! | [`sync`] | 同步编排 `run_sync`（标题栏按钮 / 自动同步 / 设置页共用）与 SyncReport 提示文案 |
 //! | [`auto_sync`] | 自动同步定时器（间隔轮询、失败段只提示一次；设置窗口关闭后重启） |
