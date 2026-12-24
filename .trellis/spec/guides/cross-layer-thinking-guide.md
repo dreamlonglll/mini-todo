@@ -262,7 +262,7 @@ ask which fields it changes and whether a stale copy of all the others may win b
 
 | Local | Remote | Action |
 |---|---|---|
-| present, `local.updatedAt >= remote.updatedAt` | present | keep local |
+| present, `local.updatedAt >= remote.updatedAt` | present | keep local, except fields with versions of their own (Trap 6) |
 | present, `local.updatedAt < remote.updatedAt` | present | overwrite with remote (keep remote `updatedAt`), except fields with versions of their own (Trap 6) |
 | absent | present, no covering tombstone | INSERT remote with its id |
 | present | absent | keep local (union) |

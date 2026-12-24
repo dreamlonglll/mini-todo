@@ -46,7 +46,7 @@ ReminderScheduler.refresh()（启动 / 回到前台 / 本地数据变了（去�
 - `Upcoming { todo_id, title, body, fire_at }`、`upcoming(db, now, until, limit)`：未完成、未通知、有 `notify_at` 的待办里
   `now < 触发时刻 <= until` 的，按 (触发时刻, 待办 id) 排序取前 `limit` 个。非重复只有一次；重复从当前 `notify_at` 起每次用
   `calc_next_occurrence(occ, occ, rule)` 推进一步（= PC 在这一次到点时推进的结果；月重复没有 `repeat_month_day` 时以当前日为锚点，
-  同 `advance_repeat` 写回的锚点），每一次都扣提前量；重复类型未知时只有当前这一次（PC 弹完这次推进不出下一次、标记已通知）。
+  同 `next_occurrence` 写回的锚点），每一次都扣提前量；重复类型未知时只有当前这一次（PC 弹完这次推进不出下一次、标记已通知）。
   已到点的不在这里（归 `run_due`）。纯读取。
 - 单测 9 个：`fire_time`（T 格式、跨天、负值、无法解析）、一次性提醒（提前量、NULL、已通知 / 已完成 / 已过点 / 负提前量 / 无法解析 / 没提醒、
   窗口左开右闭、limit 0）、每天（跳过过去、间隔 3 天 + 提前 30 分钟）、每周（隔周一三五）、每月（31 号 → 2 月 28 日不漂移、闰年 2 月 29 日）、
