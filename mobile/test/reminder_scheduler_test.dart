@@ -33,6 +33,9 @@ class _ModelRepository extends FakeRepository {
   final List<_Row> rows = [];
   final List<List<ShownReminder>> settled = [];
 
+  /// 下一次读取接下来的提醒时抛错
+  bool failNext = false;
+
   _Row add(int todoId, String title, List<DateTime> fires) {
     final row = _Row(todoId, title, fires);
     rows.add(row);
@@ -44,6 +47,10 @@ class _ModelRepository extends FakeRepository {
     int withinDays,
     int limit,
   ) async {
+    if (failNext) {
+      failNext = false;
+      throw '数据库忙';
+    }
     final now = clock();
     final until = now.add(Duration(days: withinDays));
     final out = <UpcomingReminder>[];
@@ -109,6 +116,7 @@ void main() {
   ReminderScheduler make({
     Duration debounce = const Duration(milliseconds: 10),
     Duration tick = const Duration(minutes: 1),
+    bool rearmOnStart = true,
   }) => ReminderScheduler(
     repo: repo,
     platform: platform,
@@ -116,6 +124,7 @@ void main() {
     clock: () => now,
     debounce: debounce,
     foregroundTick: tick,
+    rearmOnStart: rearmOnStart,
   );
 
   setUp(() {
@@ -227,6 +236,133 @@ void main() {
     expect(platform.shown.single.title, '开会');
     expect(platform.cancelled, [alarmId]);
     expect(platform.pending, isEmpty);
+  });
+
+  // ---- 「强行停止」：系统闹钟被清空，插件的记录还在。另建一个调度器 = 重新打开 App（新进程）----
+
+  test('强行停止后重新打开：把还没到点的重新排上，不变成两条', () async {
+    repo.add(1, '买牛奶', [now.add(const Duration(hours: 1))]);
+    repo.add(2, '吃药', [
+      now.add(const Duration(hours: 2)),
+      now.add(const Duration(days: 1, hours: 2)),
+    ]);
+    await make().start();
+    final ids = platform.pending.keys.toSet();
+
+    platform.forceStop();
+    await make().start();
+    expect(platform.alarms, ids, reason: '系统闹钟重新排上，沿用原来的通知 id');
+    expect(platform.pending.keys.toSet(), ids);
+    expect(platform.cancelled, isEmpty);
+    expect(store.data.entries.map((e) => e.id).toSet(), ids);
+
+    now = now.add(const Duration(days: 2));
+    platform.fire(now);
+    expect(platform.fired.map((f) => f.title), ['买牛奶', '吃药', '吃药']);
+  });
+
+  test('强行停止期间过点的补弹一次；之前系统弹过的不再弹、通知栏里的不动', () async {
+    repo.add(1, '晨会', [now.add(const Duration(minutes: 5))]);
+    repo.add(2, '吃药', [now.add(const Duration(minutes: 30))]);
+    repo.add(3, '交房租', [now.add(const Duration(hours: 5))]);
+    await make().start();
+
+    now = now.add(const Duration(minutes: 5));
+    platform.fire(now); // 晨会：系统按时弹出，还没打开过 App
+    final meeting = platform.fired.single.id;
+    platform.forceStop();
+    now = now.add(const Duration(hours: 1)); // 吃药：到点时闹钟已经被清掉
+    platform.fire(now);
+    expect(platform.fired.map((f) => f.title), ['晨会']);
+
+    final scheduler = make();
+    await scheduler.start();
+    await scheduler.refresh();
+    expect(platform.shown.map((s) => s.title), ['吃药'], reason: '只补弹没弹过的，一次');
+    expect(platform.tray, contains(meeting), reason: '通知栏里已经显示的不动');
+    expect(platform.alarms.length, 1, reason: '还没到点的重新排上');
+
+    now = now.add(const Duration(hours: 5));
+    platform.fire(now);
+    await scheduler.refresh();
+    expect(platform.fired.map((f) => f.title), ['晨会', '交房租']);
+    expect(platform.shown.length, 1);
+  });
+
+  test('只有第一次重排全部重新交给系统，之后仍是增量的', () async {
+    final milk = repo.add(1, '买牛奶', [now.add(const Duration(hours: 1))]);
+    repo.add(2, '吃药', [now.add(const Duration(hours: 2))]);
+    await make().start();
+    final [milkId, pillId] = [...platform.scheduleCalls];
+
+    // 普通的冷启动（闹钟都还在）：按触发时刻先后各排一次，仍是同一条
+    platform.scheduleCalls.clear();
+    final scheduler = make();
+    await scheduler.start();
+    expect(platform.scheduleCalls, [milkId, pillId]);
+    expect(platform.alarms, {milkId, pillId});
+
+    platform.scheduleCalls.clear();
+    await scheduler.refresh();
+    expect(platform.scheduleCalls, isEmpty);
+    milk.title = '买牛奶和面包';
+    await scheduler.refresh();
+    expect(platform.scheduleCalls.length, 1, reason: '只排变了的那条');
+    expect(platform.cancelled, [milkId]);
+  });
+
+  for (final stopped in [false, true]) {
+    test('马上就到点的不重新交给系统：'
+        '${stopped ? '闹钟被清掉了，到点后补弹' : '闹钟还在，由它弹一次'}', () async {
+      repo.add(1, '开会', [now.add(const Duration(minutes: 10))]);
+      await make().start();
+      platform.scheduleCalls.clear();
+      if (stopped) platform.forceStop();
+
+      now = now.add(const Duration(minutes: 9, seconds: 58));
+      final scheduler = make();
+      await scheduler.start();
+      expect(platform.scheduleCalls, isEmpty);
+      expect(platform.cancelled, isEmpty);
+
+      now = now.add(const Duration(seconds: 3));
+      platform.fire(now);
+      await scheduler.refresh();
+      expect(platform.fired.length, stopped ? 0 : 1);
+      expect(platform.shown.length, stopped ? 1 : 0);
+    });
+  }
+
+  test('后台任务里只做增量重排：已经排过的不重新交给系统', () async {
+    repo.add(1, '买牛奶', [now.add(const Duration(hours: 1))]);
+    await make().start();
+    platform.scheduleCalls.clear();
+
+    repo.add(2, '吃药', [now.add(const Duration(hours: 2))]); // 刚同步下来的
+    await make(rearmOnStart: false).start();
+    expect(platform.scheduleCalls, [store.data.entries.last.id]);
+    expect(platform.pending.values.map((p) => p.title), ['买牛奶', '吃药']);
+  });
+
+  test('重新交给系统时失败：记录不丢，下次照常结算；第一次重排没做成时下次补做', () async {
+    repo.add(1, '买牛奶', [now.add(const Duration(hours: 1))]);
+    repo.add(2, '吃药', [now.add(const Duration(hours: 2))]);
+    await make().start();
+    final ids = store.data.entries.map((e) => e.id).toList();
+
+    platform.scheduleError = (_) => StateError('busy');
+    await make().start();
+    expect(store.data.entries.map((e) => e.id), ids);
+    expect(platform.cancelled, isEmpty);
+    platform.scheduleError = null;
+
+    platform.forceStop();
+    repo.failNext = true;
+    final scheduler = make();
+    await scheduler.start();
+    expect(platform.alarms, isEmpty);
+    await scheduler.refresh();
+    expect(platform.alarms, ids.toSet());
   });
 
   test('不能精确时退回非精确；授权后按精确重排', () async {

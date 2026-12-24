@@ -10,7 +10,7 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 |---|---|
 | `lib/` | 界面（`ui/`）、状态（`state/app_state.dart`）、`TodoRepository`（`data/`，界面与 Rust 绑定之间的一层）、纯 Dart 逻辑（`logic/`） |
 | `lib/ui/editor/` | 待办详情 / 编辑页与子任务页。页面开着时这条在别处被改了：只读时跟着刷新，点「编辑」先重读，编辑中不动表单；保存只写与加载时不同的字段（规则在 core `todo_form`，与 PC 共用），什么都没改就不写库、直接关闭；编辑中点「完成任务」/「重新打开」时先存下没保存的修改再标，没存成就不标、留在页面里 |
-| `lib/services/reminder_scheduler.dart` | 提醒通知：core 算触发时刻（`upcoming_reminders`）→ 系统排程（flutter_local_notifications / AlarmManager）；回到 App 时结算已到期的（`settle_due_reminders`，系统弹过的静默推进、没弹过的补弹）；平台抽象 `notification_platform.dart`、本机记录 `reminder_store.dart` |
+| `lib/services/reminder_scheduler.dart` | 提醒通知：core 算触发时刻（`upcoming_reminders`）→ 系统排程（flutter_local_notifications / AlarmManager）；回到 App 时结算已到期的（`settle_due_reminders`，系统弹过的静默推进、没弹过的补弹）；启动后第一次重排把已经排过的也重新交给系统一遍（「强行停止」会清掉系统闹钟、插件的记录看不出来）；平台抽象 `notification_platform.dart`、本机记录 `reminder_store.dart` |
 | `lib/services/auto_sync.dart` | 自动同步（前台）：启动、回到前台、本地修改去抖 3 秒、前台定时、离开前台时推送没同步的修改；失败段只提示一次 |
 | `lib/services/background_sync.dart` | 后台周期同步（WorkManager，`max(15, 间隔)` 分钟、需联网）：任务入口 `backgroundSyncDispatcher`；界面在后台时转交界面，界面不在时自己打开数据库、同步、重排提醒 |
 | `lib/services/isolate_bridge.dart` | 界面 isolate 与后台任务 isolate 的协调（`IsolateNameServer`）：同一时刻只有一方排提醒 |
@@ -99,7 +99,7 @@ Windows 上需要：Flutter SDK、Android SDK + NDK（版本 = Flutter 的默认
 flutter_local_notifications 钉在 22.3.3：23.0 起插件要求 compileSdk 37（Android SDK 需要装 platform 37）。通知相关的清单权限
 （POST_NOTIFICATIONS / RECEIVE_BOOT_COMPLETED / SCHEDULE_EXACT_ALARM）、接收器与 core library desugaring 已配好；
 **不要**加 `USE_EXACT_ALARM`（应用商店只允许闹钟 / 日历类应用）。模拟"从最近任务划掉"用 `adb shell am stack remove <任务 id>`，
-不能用 `am force-stop`（会清掉闹钟）。
+不能用 `am force-stop`（会清掉闹钟，重新打开 App 才会排回来）。
 
 workmanager 0.10.10（compileSdk 35）：插件清单自带 `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SHORT_SERVICE`（加急任务用，本 App 不用；
 都是普通权限，不弹框）。周期任务不能提前强制执行（`cmd jobscheduler run -f` 会被 WorkManager 以"执行早于计划"推迟），手测要等到

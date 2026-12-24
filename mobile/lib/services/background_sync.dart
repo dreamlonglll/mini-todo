@@ -139,6 +139,7 @@ Future<void> _runHeadless() async {
     platform: LocalNotificationsPlatform(),
     store: PrefsReminderStore(),
     askPermission: false,
+    rearmOnStart: false,
   );
   try {
     await reminders.start();

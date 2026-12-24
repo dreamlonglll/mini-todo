@@ -1,8 +1,12 @@
-// 提醒通知与界面的衔接：点通知打开待办详情、设置页的「提醒」区。
+// 提醒通知与界面的衔接：排程不挡首屏、点通知打开待办详情、设置页的「提醒」区。
+
+import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mini_todo/app.dart';
+import 'package:mini_todo/data/repository.dart';
+import 'package:mini_todo/logic/datetime.dart';
 import 'package:mini_todo/services/reminder_scheduler.dart';
 import 'package:mini_todo/services/reminder_store.dart';
 import 'package:mini_todo/ui/editor/editor_page.dart';
@@ -59,6 +63,51 @@ void main() {
     platform.tap('');
     await tester.pumpAndSettle();
     expect(find.byType(EditorPage), findsNothing);
+    scheduler.dispose();
+  });
+
+  testWidgets('正在编辑时点通知打开另一条：盖在上面，返回后没保存的修改还在', (tester) async {
+    repo.todos.add(makeTodo(2, 'Pay rent'));
+    await pumpMiniTodo(tester, repo, reminders: scheduler);
+    await tester.tap(find.text('Buy milk'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Buy milk'),
+      'Buy milk and bread',
+    );
+    platform.tap('todo:2', id: 99);
+    await tester.pumpAndSettle();
+    expect(find.text('待办详情'), findsOneWidget);
+    expect(find.text('Pay rent'), findsWidgets);
+
+    await tester.tap(find.byTooltip('返回'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑待办'), findsOneWidget);
+    expect(find.text('Buy milk and bread'), findsOneWidget);
+    scheduler.dispose();
+  });
+
+  testWidgets('启动时排程很慢也不挡首屏', (tester) async {
+    final tomorrow = DateTime.now().add(const Duration(days: 1));
+    repo.upcoming = [
+      for (var i = 0; i < 3; i++)
+        UpcomingReminder(
+          todoId: 1,
+          title: 'Buy milk',
+          body: 'two bottles',
+          fireAt: formatCanonical(tomorrow.add(Duration(hours: i))),
+        ),
+    ];
+    final gate = platform.scheduleGate = Completer<void>();
+    await pumpMiniTodo(tester, repo, reminders: scheduler);
+    expect(platform.scheduleCalls.length, 1, reason: '还停在第一条');
+    expect(find.text('Buy milk'), findsOneWidget);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(platform.scheduleCalls.length, 3);
     scheduler.dispose();
   });
 

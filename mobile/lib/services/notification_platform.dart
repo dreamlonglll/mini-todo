@@ -2,7 +2,8 @@
 //
 // Android 上：定时通知 = AlarmManager（插件在 SharedPreferences 里记着排过的通知，开机 / 升级后由它的
 // ScheduledNotificationBootReceiver 重新排；到点由 ScheduledNotificationReceiver 弹出——App 进程不在也行，
-// 系统会为这个广播拉起进程）。`am force-stop`（设置里的「强行停止」）会清掉闹钟，这是系统行为。
+// 系统会为这个广播拉起进程）。`am force-stop`（设置里的「强行停止」）会清掉闹钟，这是系统行为；插件的记录不会跟着清，
+// 所以重新打开 App 后 [ReminderScheduler] 的第一次重排会全部重新交给系统一遍。
 //
 // iOS 上：定时通知 = UNUserNotificationCenter 的日历触发器，由系统按时弹出（App 不在也行），没有"精确闹钟"权限
 // 一说；一个 App 最多挂 64 条（[ReminderScheduler.maxScheduled] 是 60）。前台显示与点击回调靠
@@ -35,10 +36,11 @@ abstract class NotificationPlatform {
   /// 排程用的时区（IANA 名称）；时区变了要重排
   String get timeZone;
 
-  /// 还挂在系统里、没到点的定时通知 id（插件的记录：到点弹出后就不在了）
+  /// 排过、还没弹出的定时通知 id。Android 上是插件自己的记录（到点弹出后就不在了），不是系统闹钟的真实情况：
+  /// 「强行停止」后闹钟没了、记录还在
   Future<Set<int>> pendingIds();
 
-  /// 定时通知；`at` 是本机墙钟时刻，必须在将来
+  /// 定时通知；`at` 是本机墙钟时刻，必须在将来。同一个 id 再排是替换原来那条，不会变成两条
   Future<void> schedule({
     required int id,
     required String title,

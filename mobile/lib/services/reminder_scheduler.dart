@@ -6,11 +6,16 @@
 // refresh()：
 //   1. 结算：记录里触发时刻已过、系统里已经不挂着的 = 系统已经弹过 → settleDueReminders(这些)
 //            core run_due：弹过的静默推进（重复 → 下一次，否则 notified = 1）；没弹过的（别的设备同步来、
-//            触发时刻已过；闹钟迟到还没响的）推进后返回 → 这里立即补弹（同 PC 的补发）
+//            触发时刻已过；闹钟迟到还没响、或被「强行停止」清掉的）推进后返回 → 这里立即补弹（同 PC 的补发）
 //   2. 重排：upcomingReminders(30 天, 60 条) 与记录对比：没变的（同一 (待办, 触发时刻, 标题, 正文, 精确与否, 时区)
-//            且还挂着）保留，其余还挂着的取消（只取消没到点的，通知栏里已经显示的不动），新的分配通知 id 排上
+//            且还挂着）保留，其余还挂着的取消（只取消没到点的，通知栏里已经显示的不动），新的分配通知 id 排上。
+//            启动后的第一次，保留的也用原来的通知 id 重新交给系统一遍
 //   3. 保存记录（通知 id ↔ (待办, 触发时刻)）
 // ```
+//
+// 为什么启动后要全部重新交一遍："还挂着"看的是插件自己的记录，不是系统闹钟。用户「强行停止」App 时系统清掉闹钟、记录还在，
+// 只看记录就一条都不会重排。强行停止一定会杀进程，所以每次启动补这一遍就够了；同一个通知 id 再排是替换，闹钟还在时也不会
+// 变成两条。界面不等它（逐条调用平台，中间让出事件循环）。
 //
 // 触发时机：启动、回到前台（先结算再重排）、本地数据变了（写操作、同步拉到变化；去抖 2 秒）、
 // 前台时每分钟检查一次"有没有排过的已经到点"（到点后尽快结算，状态随同步传到其它设备，同 PC 的每分钟检查）。
@@ -51,13 +56,19 @@ class ReminderScheduler {
     this.debounce = const Duration(seconds: 2),
     this.foregroundTick = const Duration(minutes: 1),
     this.askPermission = true,
-  }) : _clock = clock ?? DateTime.now;
+    bool rearmOnStart = true,
+  }) : _rearm = rearmOnStart,
+       _clock = clock ?? DateTime.now;
 
   /// 往后排多少天
   static const int windowDays = 30;
 
   /// 最多同时排多少条（Android 对单个 App 的闹钟数有上限，三星是 500）
   static const int maxScheduled = 60;
+
+  /// 离触发不到这么久的不重新交给系统：调用在主线程上排队时闹钟可能正好弹出，再排一次就弹两次了。
+  /// 万一它的闹钟已经被清掉，到点后的下一次结算（前台每分钟检查一次）会补弹
+  static const Duration _rearmMargin = Duration(seconds: 5);
 
   /// 通知 id 上限（32 位有符号整数）
   static const int _maxId = 0x7fffffff;
@@ -75,6 +86,10 @@ class ReminderScheduler {
   final bool askPermission;
 
   final DateTime Function() _clock;
+
+  /// 下一次重排要把已经排过的也重新交给系统（见文件头）：启动后第一次重排做完为止。构造时 `rearmOnStart` 为 false 就不做——
+  /// 后台任务每次执行都新建一个调度器，而强行停止后系统不会再跑后台任务，要等用户打开 App（界面那边会做这一遍）
+  bool _rearm;
 
   Future<void>? _started;
   Future<void>? _initFuture;
@@ -247,21 +262,19 @@ class ReminderScheduler {
         if (pending.contains(e.id) && !_isDue(e.fireAt, now))
           _key(e.todoId, e.fireAt, e.title, e.body, e.exact, e.zone): e,
     };
-    final keep = <ScheduledReminder>[];
-    final fresh = <UpcomingReminder>[];
-    for (final u in upcoming) {
-      final reused = reusable.remove(
-        _key(u.todoId, u.fireAt, u.title, u.body, exact, zone),
-      );
-      if (reused != null) {
-        keep.add(reused);
-      } else {
-        fresh.add(u);
-      }
-    }
+    // 要排的（按触发时刻先后）与它对应的已经排过的那条（没有 = 新的）
+    final plan = <(UpcomingReminder, ScheduledReminder?)>[
+      for (final u in upcoming)
+        (
+          u,
+          reusable.remove(
+            _key(u.todoId, u.fireAt, u.title, u.body, exact, zone),
+          ),
+        ),
+    ];
     // 还挂着但不再需要的（待办改了 / 删了 / 完成了、刚补弹过的迟到闹钟、记录丢失的孤儿）：取消。
     // 只取消还挂着的——已经弹出、显示在通知栏里的同 id 通知不能动
-    final keptIds = {for (final e in keep) e.id};
+    final keptIds = {for (final (_, kept) in plan) ?kept?.id};
     for (final id in pending) {
       if (keptIds.contains(id)) continue;
       try {
@@ -270,22 +283,36 @@ class ReminderScheduler {
         debugPrint('[reminder] 取消通知 $id 失败：$e');
       }
     }
-    final scheduled = [...keep];
-    for (final u in fresh) {
+    final scheduled = <ScheduledReminder>[];
+    var fresh = 0, rearmed = 0;
+    final watch = Stopwatch()..start();
+    for (final (u, kept) in plan) {
       final at = parseLocalDateTime(u.fireAt, DateTimeKind.generic);
+      if (kept != null) {
+        final rearm =
+            _rearm && at != null && at.isAfter(_clock().add(_rearmMargin));
+        if (rearm) rearmed++;
+        // 失败时留着原来的记录：系统里原来那个闹钟可能还在
+        scheduled.add(
+          rearm ? await _schedule(kept.id, u, at, exact, zone) ?? kept : kept,
+        );
+        continue;
+      }
+      fresh++;
       // 刚好过点（core 算的时候还没到）：下一次结算按"没弹过"补弹
       if (at == null || !at.isAfter(_clock())) continue;
       final entry = await _schedule(ids.take(), u, at, exact, zone);
       if (entry != null) scheduled.add(entry);
     }
-    scheduled.sort((a, b) => a.fireAt.compareTo(b.fireAt));
+    _rearm = false;
     await store.save(data.copyWith(entries: scheduled, nextId: ids.next));
     _entries = List.unmodifiable(scheduled);
     _hasReminders = upcoming.isNotEmpty || due.isNotEmpty;
-    if (due.isNotEmpty || fresh.isNotEmpty) {
+    if (due.isNotEmpty || fresh + rearmed > 0) {
       debugPrint(
         '[reminder] 补弹 ${due.length} 条；排程 ${scheduled.length} 条'
-        '（新排 ${fresh.length}，${exact ? '精确' : '非精确'}，$zone）'
+        '（新排 $fresh，${rearmed > 0 ? '重新交给系统 $rearmed，' : ''}'
+        '用时 ${watch.elapsedMilliseconds} ms，${exact ? '精确' : '非精确'}，$zone）'
         '${scheduled.isEmpty ? '' : '，最近一条 ${scheduled.first.fireAt}'}',
       );
     }

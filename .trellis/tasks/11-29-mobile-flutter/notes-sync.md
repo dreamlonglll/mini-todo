@@ -47,7 +47,8 @@
   │                   并重排提醒（await），做完才回 done，后台任务随后结束
   └── 没有登记 / 2 秒没回音（登记是死的：从最近任务划掉后 Activity 与引擎销毁、进程还在）→ 自己来（headless）：
         DartPluginRegistrant → RustLib.init → open_database（同一进程里已打开就复用）→ 自动同步关了就取消任务 →
-        run_sync(auto) → ReminderScheduler(askPermission: false).start()（结算 + 重排；后台没有界面，不请求权限）
+        run_sync(auto) → ReminderScheduler(askPermission: false, rearmOnStart: false).start()（结算 + 增量重排；
+        后台没有界面，不请求权限；「强行停止」后的全部重新排只由界面做，见 notes-reminders.md §1 第 4 点）
 界面启动：登记 mini_todo.main → 问 mini_todo.background_sync：在跑就等它 done（最多 2 分钟）再开始排提醒；
           之前连"数据变了去抖重排"、"回到前台重排"都不做
 ```
