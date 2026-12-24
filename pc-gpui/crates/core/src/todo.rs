@@ -487,13 +487,21 @@ pub fn update_subtask(
         }
         Ok(new)
     })
-    .map_err(|e| e.to_string())
+    .map_err(subtask_error)
 }
 
 /// 读取单个子任务（`get_subtask`）
 pub fn get_subtask(db: &Database, id: i64) -> Result<SubTask, String> {
     db.with_connection(|conn| load_subtask(conn, id))
-        .map_err(|e| e.to_string())
+        .map_err(subtask_error)
+}
+
+/// 窗口开着时子任务可能被同步或别的窗口删掉：这时的提示要让用户看得懂
+fn subtask_error(e: rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::QueryReturnedNoRows => "子任务不存在".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// 删除子任务并写墓碑（`delete_subtask`）
@@ -1804,6 +1812,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 窗口开着时这条被同步或别处删掉：保存、重读的提示都是中文
+    #[test]
+    fn a_missing_subtask_is_reported_in_chinese() {
+        let db = db();
+        let data = serde_json::from_value(serde_json::json!({"title": "x"})).unwrap();
+        assert_eq!(update_subtask(&db, 1, &data).unwrap_err(), "子任务不存在");
+        assert_eq!(get_subtask(&db, 1).unwrap_err(), "子任务不存在");
     }
 
     /// 新建的待办、子任务（含从文件导入的）：排序与提醒的版本就是新建那一刻
