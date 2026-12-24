@@ -70,6 +70,7 @@ pub fn deletion_time(now: &str, record_times: &[&str], tz: Tz) -> String; // == 
 // sync::doc::{KEY_TODO_LISTS, KEY_LIST_TOMBSTONES, ListTombstone, strip_record_keys}
 // sync::merge::apply_remote_doc (lists in merge_lists); model::is_pristine_default_list
 // model::{Ownership, ownership_of, newest_ownership, apply_ownership}  // == PC ListAssignment
+// field_groups::{FieldGroups, stamp_new_record, strip_stamps}: §3.3.1 on record JSON (read / merge / restamp); never in REST responses
 ```
 
 Persisted PC settings keys (device-local, never synced): `webdav_remote_etag`, `webdav_last_modified`
@@ -79,7 +80,7 @@ counters live in `sync_meta(local_seq, synced_seq)`, maintained by triggers on `
 (`list_tombstones`, like `tombstones`, has no trigger). Migration v31 clears `webdav_remote_etag` once.
 其他设备本地数据（屏幕配置、桌面收纳箱、`fence_onedrive_notice_shown`、`last_run_version`）见 §3.6。
 cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`, `remote_envelope`, `base_encrypted`, `passphrase_check`,
-one-shot `lists_base_reset_v1`).
+one-shot `lists_base_reset_v1` / `stamps_base_reset_v1`).
 
 ### 3. Contracts
 
@@ -346,6 +347,13 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
   `wrong_passphrase_never_reencrypts_the_remote_and_recovers_once_fixed`, `new_passphrase_converts_the_plaintext_remote_to_ciphertext`,
   `unchanged_passphrase_keeps_the_base_across_restarts`, `restarts_while_offline_do_not_bypass_the_passphrase_check`,
   `upgrade_without_a_passphrase_check_verifies_the_remote_once`, `known_ciphertext_base_is_never_overwritten_with_plaintext`.
+  Field groups (§3.3.1): `field_groups.rs` (`contents_match_the_pc_model_for_every_json_shape` — update its copy of the PC serde attributes when
+  `Todo` changes — `restamp_moves_only_the_versions_that_changed`), `merge.rs` (`order_and_reminder_follow_their_own_versions`,
+  `deleted_versions_do_not_lend_their_order_or_reminder`, `duplicated_remote_records_settle_on_the_newest_fields`,
+  `unreadable_field_groups_are_repaired_from_the_other_side_once`), scenarios on both servers (`order_and_reminder_changes_settle_without_extra_uploads`,
+  `local_field_edits_are_pushed_once`, `upgrade_from_cloud_without_stamps_catches_up_with_the_remote`), API
+  (`sorting_or_moving_never_overwrites_an_unseen_title`, `stamps_are_server_maintained_and_never_exposed`), and `sync/stamp_simulation.rs` — random edits
+  on the real cloud code plus simulated new / old devices.
 - e2e (`pc-gpui/scripts/e2e-linux/run_e2e.py`, S-suites once per server, driven through the real GPUI UI): first sync / no change,
   title-bar sync, cloud writes and aliases, deletion both ways without resurrection, two devices, monotonic versions,
   images, settings LWW + unknown top-level key preserved, force pull/push, PC + cloud concurrent writes, auto sync

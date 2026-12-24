@@ -143,7 +143,7 @@ body 是 JSON（`Content-Type: application/json`）。
 | `GET /todos?...` | 列表；query: `completed=true/false`, `priority=high/medium/low`（按颜色派生）, `quadrant=1-4` 或 `urgent_important` 等别名, `dueDateBefore` / `dueDateAfter`（按 `endTime`；见下）, `startDate=YYYY-MM-DD`, `q=<keyword>`（标题 + 描述）, `listId=<清单 id>` / `list=<清单名>`（按有效清单，见"待办清单"）, `sort=[+-]<field>`, `limit`, `offset`, `withSubtasks=true` |
 | `GET /todos/:id?withSubtasks=true` | 详情（默认嵌套 subtasks） |
 | `POST /todos` | 创建；body 必填 `title`，其它字段见字段表 |
-| `PATCH /todos/:id` | 部分更新；未提及字段保留；内容没变化时不刷新 `updatedAt` |
+| `PATCH /todos/:id` | 部分更新；未提及字段保留；内容没变化，或只变了 `sortOrder` / `listId` 时不刷新 `updatedAt` |
 | `DELETE /todos/:id` | 删除（连带 subtasks） |
 | `POST /todos/:id/subtasks` | 创建子任务；body 必填 `title` |
 | `PATCH /subtasks/:id` | 部分更新子任务 |
@@ -208,7 +208,8 @@ body 是 JSON（`Content-Type: application/json`）。
 `subtaskCount`（列表不嵌套时附带）。写入时这些字段会被**忽略**，所以把读到的对象改几个字段
 后整包写回是安全的；对象里原样带回的 `color` / `endTime` / `description` 不会盖掉你对
 `priority` / `dueDate` / `notes` 的修改（规范字段只有真的改了才优先于别名），原样带回的 `notified: true` 也不会
-让新的提醒时间不再提醒。
+让新的提醒时间不再提醒。能只传要改的字段就只传：读完之后别处改过的字段（例如 PC 刚把重复提醒推进到下一次）
+会被整包里的旧值改回去。
 
 **其它任何字段一律 400**（PC 端是强类型模型，不认识的字段会被静默丢掉）；类型不对同样 400。
 错误体是 JSON：
@@ -254,7 +255,7 @@ body 是 JSON（`Content-Type: application/json`）。
 - **有效清单**：待办的 `listId` 指向一个现有清单时就是它；没有 `listId`（未知：旧版本设备写的）、类型不对或指向已删除的
   清单时，这条待办算在默认清单里（PC 也这样显示）。`GET /todos?listId=` / `?list=` 按有效清单过滤。未知的清单只有在
   显式设置时才会变成已知（`update <ref> --list …` / `listId=`）；只改其它字段不会把它写成默认清单
-- 删除清单不会删除待办：其下待办全部移到默认清单（`listId` 改为 1，`updatedAt` 与 `listUpdatedAt` 刷新）；默认清单不能删除（400）
+- 删除清单不会删除待办：其下待办全部移到默认清单（`listId` 改为 1，`listUpdatedAt` 刷新，`updatedAt` 不变）；默认清单不能删除（400）
 - 清单归属单独合并：两端同时改了同一个待办时，其它字段按 `updatedAt` 整条取较新的一方，**清单归属按
   `listUpdatedAt` 取较新的一方**——别处刚做的「移动到」不会被另一端只改了标题的旧副本带回原清单
 
@@ -446,8 +447,8 @@ openclaw cron add \
 - 写入约 1.5 秒后推送到 WebDAV（连续写入最多攒 10 秒），PC 端要在自己的同步周期内才能拉到
 - 删除会留下墓碑并双向同步，30 天内能拦截其它端把已删除记录"复活"；离线超过 30 天的设备
   再上线时，它手里的旧记录仍可能被恢复（清单的删除墓碑永不过期，已删的清单不会这样复活）
-- 同一条记录两端同时修改时按 `updatedAt` 整条取较新的一方，只有清单归属（`listId`）按自己的 `listUpdatedAt`
-  单独取较新的一方；写后立刻 `show` 校验最稳
+- 同一条记录两端同时修改时按 `updatedAt` 整条取较新的一方，只有清单归属（`listId`）、排序（`sortOrder`）和提醒
+  （`notifyAt` / `notifyBefore` / `notified` / `repeat*`，作为一组）各自单独取较新的一方；写后立刻 `show` 校验最稳
 - 不支持移动端
 
 ## 安装目录约定

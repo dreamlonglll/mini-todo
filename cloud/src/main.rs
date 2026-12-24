@@ -24,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 mod api;
 mod config;
 mod db;
+mod field_groups;
 mod model;
 mod sync;
 mod time;

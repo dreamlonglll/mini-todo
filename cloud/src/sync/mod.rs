@@ -22,6 +22,8 @@ pub mod worker;
 pub(crate) mod mock_dav;
 #[cfg(test)]
 mod scenario_tests;
+#[cfg(test)]
+mod stamp_simulation;
 
 use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicUsize, Ordering};

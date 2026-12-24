@@ -13,12 +13,15 @@
 //!   （未知字段可能是更新版本 PC 加的新字段，必须原样保留）
 //!
 //! 读取响应由 `todo_view` 附加派生字段 `priority`（由 color 映射，自定义颜色为 null）
-//! 与 `seq`；派生字段永不入库。
+//! 与 `seq`；派生字段永不入库。排序 / 提醒的章（`sortStamp` / `remindStamp`，见
+//! `crate::field_groups`）反过来：只入库与同步，响应里不带、写入时忽略。
 
 use chrono::{NaiveTime, TimeDelta};
 use chrono_tz::Tz;
+use mini_todo_protocol::field_stamp::{REMIND_STAMP_KEY, SORT_STAMP_KEY};
 use serde_json::{json, Map, Value};
 
+use crate::field_groups;
 use crate::time::{normalize_datetime, parse_datetime, CANONICAL_FORMAT};
 
 /// 高 / 中 / 低优先级在 PC 端对应的颜色（PC 编辑窗口的预设色，`pc-gpui/crates/app/src/windows/editor/mod.rs`
@@ -93,10 +96,11 @@ pub fn derived_priority(todo: &Map<String, Value>) -> Option<Priority> {
     effective_color(todo).and_then(Priority::from_color)
 }
 
-/// API 响应里的 todo：附加派生字段 `priority` 与（有的话）`seq`。清单未知（`listId` 缺失或 null，
-/// 契约 §12）时 `listId` / `listUpdatedAt` 都不带出。不改动其它字段。
+/// API 响应里的 todo：附加派生字段 `priority` 与（有的话）`seq`，去掉章。清单未知（`listId` 缺失或
+/// null，契约 §12）时 `listId` / `listUpdatedAt` 都不带出。不改动其它字段。
 pub fn todo_view(mut v: Value, seq: Option<i64>) -> Value {
     if let Value::Object(obj) = &mut v {
+        field_groups::strip_stamps(obj);
         let p = derived_priority(obj).map(Priority::as_str);
         obj.insert("priority".into(), json!(p));
         if let Some(seq) = seq {
@@ -106,6 +110,14 @@ pub fn todo_view(mut v: Value, seq: Option<i64>) -> Value {
             obj.remove("listId");
             obj.remove("listUpdatedAt");
         }
+    }
+    v
+}
+
+/// API 响应里的 subtask：去掉章。
+pub fn subtask_view(mut v: Value) -> Value {
+    if let Value::Object(obj) = &mut v {
+        field_groups::strip_stamps(obj);
     }
     v
 }
@@ -385,12 +397,14 @@ const TODO_ALIASES: &[(&str, &str)] = &[
 ];
 
 /// 服务端维护的字段与只读派生字段：写入时忽略（方便客户端"读出来改完整包写回"）。
-/// `listUpdatedAt` 是清单归属的版本（契约 §13-2），只在显式设置清单时由服务端刷新。
+/// `listUpdatedAt` 是清单归属的版本（契约 §13-2），只在显式设置清单时由服务端刷新；两个章同样只由服务端盖。
 const TODO_IGNORED: &[&str] = &[
     "id",
     "createdAt",
     "updatedAt",
     "listUpdatedAt",
+    SORT_STAMP_KEY,
+    REMIND_STAMP_KEY,
     "seq",
     "subtasks",
     "subtaskCount",
@@ -404,7 +418,7 @@ const SUBTASK_FIELDS: &[(&str, Kind)] = &[
     ("sortOrder", Kind::Int),
 ];
 
-const SUBTASK_IGNORED: &[&str] = &["id", "createdAt", "updatedAt"];
+const SUBTASK_IGNORED: &[&str] = &["id", "createdAt", "updatedAt", SORT_STAMP_KEY];
 
 /// 清单可写字段（契约 §10）。
 const LIST_FIELDS: &[(&str, Kind)] = &[("name", Kind::ListName), ("sortOrder", Kind::LongInt)];
@@ -565,7 +579,7 @@ fn allowed_list(
 /// - 别名：`dueDate`→`endTime`（仅日期 → 23:59:00）、`priority`(high/medium/low)→`color`、
 ///   `notes`→`description`；同时给了规范字段时以规范字段为准；`priority: null` 忽略
 ///   （读出的派生值对自定义颜色是 null，原样写回不报错）
-/// - `id` / `createdAt` / `updatedAt` / `seq` / `subtasks` / `subtaskCount` 忽略
+/// - `id` / `createdAt` / `updatedAt` / `seq` / `subtasks` / `subtaskCount` 与各版本字段忽略
 /// - 创建时 `title` 必填
 /// - `listId` 只校验类型（整数 ≥ 1）；是否指向未删除的清单要查库，由 API 层判断
 ///   （不存在 → [`list_not_found_error`]）。不带 `listId` 的 PATCH 不改变清单（已知还是已知、
@@ -784,7 +798,7 @@ pub fn validate_list_input(
 }
 
 /// 新建 todo 的完整记录（PC 导出的形态，所有字段齐全），再叠加已校验的补丁。新建总是已知归属：
-/// `listId` 缺省为默认清单，`listUpdatedAt = now`（契约 §12-6 / §13-2）。
+/// `listId` 缺省为默认清单，`listUpdatedAt = now`（契约 §12-6 / §13-2）；排序与提醒的版本同样是 `now`。
 pub fn new_todo_record(id: i64, patch: &Map<String, Value>, now: &str) -> Map<String, Value> {
     let mut obj = json!({
         "id": id,
@@ -813,6 +827,8 @@ pub fn new_todo_record(id: i64, patch: &Map<String, Value>, now: &str) -> Map<St
     .cloned()
     .unwrap_or_default();
     crate::util::merge_json_shallow(&mut obj, patch);
+    // 补丁里的时间已经是规范格式，时区不影响盖章
+    field_groups::stamp_new_record(&mut obj, true, now, chrono_tz::UTC);
     obj
 }
 
@@ -837,7 +853,21 @@ pub fn new_subtask_record(
     .cloned()
     .unwrap_or_default();
     crate::util::merge_json_shallow(&mut obj, patch);
+    field_groups::stamp_new_record(&mut obj, false, now, chrono_tz::UTC);
     obj
+}
+
+/// 除了排序与清单归属（各有自己的版本）之外还有没有别的改动。没有就不刷新整条记录的 `updatedAt`
+/// （同步契约 §3.3.1）：刷新了，云端手里还没更新的旧标题就会跟着"变新"，盖掉别的设备刚改好的内容。
+pub fn changed_beyond_order_and_list(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> bool {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| !matches!(key.as_str(), "sortOrder" | "listId" | "listUpdatedAt"))
+        .any(|key| before.get(key) != after.get(key))
 }
 
 /// 把已校验的补丁应用到现有 todo 上，并按 PC 的规则联动（`now` 是 `tz` 下的本地墙钟）：
@@ -971,7 +1001,8 @@ pub struct NormalizeOutcome {
 }
 
 /// 仅格式的时间规范化：可解析的非规范时间串 → 规范格式；空串、无法解析的值、非字符串
-/// 一律不动。返回是否改动。合并远端记录时用（不改语义，不动其它字段）。
+/// 一律不动。返回是否改动。合并远端记录时用（不改语义，不动其它字段）。提醒章里的内容本来就按
+/// 规范时间算，改了 `notifyAt` 的写法不用重新盖章。
 pub fn canonicalize_record_times(obj: &mut Map<String, Value>, is_todo: bool, tz: Tz) -> bool {
     let mut changed = false;
     let fields: Vec<(&str, NaiveTime)> = if is_todo {
@@ -1589,7 +1620,8 @@ mod tests {
     fn server_fields_are_ignored() {
         let p = todo_ok(json!({
             "id": 5, "createdAt": "x", "updatedAt": "y", "seq": 3,
-            "subtasks": [{"title": "s"}], "subtaskCount": 1, "completed": true
+            "subtasks": [{"title": "s"}], "subtaskCount": 1, "completed": true,
+            "sortStamp": "x|1", "remindStamp": 5
         }));
         assert_eq!(p, obj(json!({"completed": true})));
     }
@@ -1674,7 +1706,8 @@ mod tests {
     fn subtask_validation_and_parent_guard() {
         let p = validate_subtask_input(
             &json!({"title": "s", "content": null, "completed": true, "sortOrder": 2,
-                    "id": 1, "createdAt": "x", "updatedAt": "y", "parentId": 5}),
+                    "id": 1, "createdAt": "x", "updatedAt": "y", "parentId": 5,
+                    "sortStamp": "x|1"}),
             WriteMode::Create,
             5,
         )
@@ -1712,12 +1745,19 @@ mod tests {
             r["listUpdatedAt"], "2026-05-13 10:00:00",
             "新建总是已知归属，归属版本 = 新建时刻（契约 §13-2）"
         );
-        assert_eq!(r.len(), 21, "与 PC Todo 字段一一对应（不含 subtasks）");
+        assert_eq!(r["sortStamp"], "2026-05-13 10:00:00|0");
+        assert_eq!(r["remindStamp"], "2026-05-13 10:00:00||0|0|0||1||");
+        assert_eq!(
+            r.len(),
+            23,
+            "与 PC Todo 字段一一对应（不含 subtasks），加两个章"
+        );
         assert!(r.get("priority").is_none());
 
         let s = new_subtask_record(7, 42, &obj(json!({"title": "s"})), "2026-05-13 10:00:00");
         assert_eq!(s["parentId"], 42);
-        assert_eq!(s.len(), 8);
+        assert_eq!(s["sortStamp"], "2026-05-13 10:00:00|0");
+        assert_eq!(s.len(), 9);
     }
 
     /// 现在 = 2026-05-20 08:00:00 时应用补丁。

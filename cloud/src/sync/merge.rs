@@ -23,6 +23,11 @@
 //! 前的版本、远端版本——哪怕它被墓碑压制）里最新的那个，新旧见 `model::Ownership`。采纳不改
 //! `updatedAt`、不标脏。畸形记录（`listId` 类型不对、`updatedAt` 无法解析）不参与归属合并。
 //!
+//! 排序（待办与子任务）与提醒（待办）同样各有自己的版本（同步契约 §3.3.1，读写见 `crate::field_groups`，
+//! 判定在共享 crate）：结果记录存在时，两组分别取较新的一边，覆盖到记录级胜出的那份上。与归属不同的是
+//! 只比较**存活**的版本：被墓碑删掉的本地版本、被墓碑压制的远端版本都不参与。采纳同样不改 `updatedAt`、
+//! 不标脏。
+//!
 //! 云端不解析 PC 记录的业务字段：记录 JSON 原样存进 `data_json`（只剥掉嵌套的
 //! `subtasks`、把子任务的 `parentId` 对齐到外层 todo、把可解析的非规范时间串统一成
 //! K1 规范格式——仅格式，不改语义，未知字段原样保留）。缺 id 的坏记录跳过并计数，
@@ -37,6 +42,7 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use crate::db::repo;
+use crate::field_groups::FieldGroups;
 use crate::model::{
     apply_ownership, canonicalize_record_times, is_pristine_default_list, newest_ownership,
     ownership_of, Ownership, DEFAULT_LIST_ID,
@@ -62,6 +68,9 @@ pub struct MergeStats {
     pub list_ids_carried: usize,
     /// 本地版本保留、但归属采纳了远端更新的那个的待办数（契约 §13-4，不改 updatedAt）。
     pub list_ids_adopted: usize,
+    /// 本地版本保留、但排序 / 提醒（或它们的版本）采纳了远端的待办与子任务数（同步契约 §3.3.1，
+    /// 不改 updatedAt）。
+    pub fields_adopted: usize,
     /// 跳过的坏记录（缺 id / 不是对象）与非法墓碑（含清单与清单墓碑）。
     pub records_skipped: usize,
     /// 是否走了旧协议的缺席清理。
@@ -125,18 +134,12 @@ pub fn apply_remote_doc(
     };
 
     // ---- 2. 记录级 LWW ----
-    let mut local_todos: HashMap<String, String> = repo::todo_timestamps(conn)?
-        .into_iter()
-        .map(|(id, ts)| (id, canon_ts(Some(&ts), tz)))
-        .collect();
-    let mut local_subs: HashMap<String, String> = repo::subtask_timestamps(conn)?
-        .into_iter()
-        .map(|(id, (_, ts))| (id, canon_ts(Some(&ts), tz)))
-        .collect();
+    // 本地记录**合并前**的样子（在应用任何墓碑之前读出：契约 §13-4，墓碑不影响归属的合并）。每合并一条
+    // 就更新，同一个 id 在远端文档里出现多次时后面的与已合并的结果比
+    let mut local_todos = load_local_todos(conn, tz)?;
+    let mut local_subs = load_local_subtasks(conn, tz)?;
     let mut seen_todos: HashSet<String> = HashSet::new();
     let mut seen_subs: HashSet<String> = HashSet::new();
-    // 本地每条 todo **合并前**的归属（契约 §13-4：在应用任何墓碑之前读出，墓碑不影响归属的合并）
-    let local_owners = local_ownerships(conn, tz)?;
 
     for todo in doc.todos() {
         let Some(todo_id) = id_string(todo).filter(|_| todo.is_object()) else {
@@ -147,23 +150,29 @@ pub fn apply_remote_doc(
         seen_todos.insert(todo_id.clone());
 
         let remote_ts = record_ts(todo, tz);
-        let local_ts = local_todos.get(&todo_id).cloned();
+        let local = local_todos.get(&todo_id);
         // 平局保持本地（K3-1）
-        let remote_wins = local_ts.as_ref().is_none_or(|l| remote_ts > *l);
+        let remote_wins = local.is_none_or(|l| remote_ts.as_str() > l.groups.updated_at());
         let winner_ts = if remote_wins {
-            remote_ts.clone()
+            &remote_ts
         } else {
-            local_ts.clone().unwrap_or_default()
+            local.map_or("", |l| l.groups.updated_at())
         };
-        if suppressed(EntityType::Todo, &todo_id, &winner_ts) {
+        if suppressed(EntityType::Todo, &todo_id, winner_ts) {
             // 远端版本连同子任务一起丢弃；本地副本在第 3 步清扫时删除（结果记录不存在，归属无从谈起）
             continue;
         }
         // §13-4：结果记录存在 → 归属取所有可见版本里最新的：本地合并前的版本（哪怕它刚被墓碑
         // 删掉、又被远端更新的编辑救回来）与远端版本（哪怕它被墓碑压制）；畸形版本不参与
-        let local_owner = local_owners.get(&todo_id).cloned().flatten();
+        let local_owner = local.and_then(|l| l.owner.clone());
         let remote_owner = todo.as_object().and_then(|obj| ownership_of(obj, tz));
         let owner = newest_ownership(local_owner.as_ref(), remote_owner.as_ref());
+        // 排序 / 提醒只比较存活的版本（§3.3.1）
+        let groups = merge_groups(
+            local.map(|l| &l.groups),
+            groups_of(todo, true, &remote_ts, tz),
+            |ts| suppressed(EntityType::Todo, &todo_id, ts),
+        );
         if remote_wins {
             let mut body = todo.clone();
             if let Some(obj) = body.as_object_mut() {
@@ -172,22 +181,28 @@ pub fn apply_remote_doc(
                 // 缓存里的时间统一成规范格式（列表过滤 / 排序按字符串比较）
                 canonicalize_record_times(obj, true, tz);
                 // 两边都不参与（远端畸形、本地没有或也畸形）：不从远端采纳，存成未知
-                let owner = owner.unwrap_or(Ownership::Unknown);
+                let owner = owner.clone().unwrap_or(Ownership::Unknown);
                 if remote_owner.as_ref() != Some(&owner) && local_owner.as_ref() == Some(&owner) {
                     stats.list_ids_carried += 1;
                 }
                 apply_ownership(obj, &owner);
+                groups.write_to(obj, tz);
             }
             repo::upsert_todo(conn, &todo_id, &body.to_string(), &remote_ts)?;
-            local_todos.insert(todo_id.clone(), remote_ts);
             stats.todos_upserted += 1;
-        } else if let Some(owner) = owner.filter(|o| local_owner.as_ref() != Some(o)) {
-            // 本地版本保留，归属采纳远端更新的那个：只改 listId / listUpdatedAt，不改 updatedAt、
-            // 不标脏（§13-5，远端本来就有这个归属）
-            if rewrite_ownership(conn, &todo_id, &owner)? {
-                stats.list_ids_adopted += 1;
+        } else {
+            // 本地版本保留，归属与排序 / 提醒采纳远端更新的那份：不改 updatedAt、不标脏（§13-5，
+            // 远端本来就有这些内容）
+            let new_owner = owner.as_ref().filter(|o| local_owner.as_ref() != Some(o));
+            let new_groups = Some(&groups).filter(|g| local.map(|l| &l.groups) != Some(g));
+            if (new_owner.is_some() || new_groups.is_some())
+                && rewrite_todo(conn, &todo_id, new_owner, new_groups, tz)?
+            {
+                stats.list_ids_adopted += usize::from(new_owner.is_some());
+                stats.fields_adopted += usize::from(new_groups.is_some());
             }
         }
+        local_todos.insert(todo_id.clone(), LocalTodo { owner, groups });
 
         let parent_num = todo_id.parse::<i64>().ok();
         let Some(subs) = todo.get("subtasks").and_then(Value::as_array) else {
@@ -201,27 +216,35 @@ pub fn apply_remote_doc(
             };
             seen_subs.insert(sub_id.clone());
             let remote_ts = record_ts(sub, tz);
-            let local_ts = local_subs.get(&sub_id).cloned();
-            let remote_wins = local_ts.as_ref().is_none_or(|l| remote_ts > *l);
+            let local = local_subs.get(&sub_id);
+            let remote_wins = local.is_none_or(|l| remote_ts.as_str() > l.updated_at());
             let winner_ts = if remote_wins {
-                remote_ts.clone()
+                &remote_ts
             } else {
-                local_ts.unwrap_or_default()
+                local.map_or("", FieldGroups::updated_at)
             };
-            if suppressed(EntityType::Subtask, &sub_id, &winner_ts) || !remote_wins {
+            if suppressed(EntityType::Subtask, &sub_id, winner_ts) {
                 continue;
             }
-            let mut body = sub.clone();
-            if let Some(obj) = body.as_object_mut() {
-                if let Some(p) = parent_num {
-                    // 归属以外层 todo 为准（嵌套关系就是父子关系）
-                    obj.insert("parentId".into(), json!(p));
+            let groups = merge_groups(local, groups_of(sub, false, &remote_ts, tz), |ts| {
+                suppressed(EntityType::Subtask, &sub_id, ts)
+            });
+            if remote_wins {
+                let mut body = sub.clone();
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(p) = parent_num {
+                        // 归属以外层 todo 为准（嵌套关系就是父子关系）
+                        obj.insert("parentId".into(), json!(p));
+                    }
+                    canonicalize_record_times(obj, false, tz);
+                    groups.write_to(obj, tz);
                 }
-                canonicalize_record_times(obj, false, tz);
+                repo::upsert_subtask(conn, &sub_id, &todo_id, &body.to_string(), &remote_ts)?;
+                stats.subtasks_upserted += 1;
+            } else if local != Some(&groups) && rewrite_subtask(conn, &sub_id, &groups, tz)? {
+                stats.fields_adopted += 1;
             }
-            repo::upsert_subtask(conn, &sub_id, &todo_id, &body.to_string(), &remote_ts)?;
-            local_subs.insert(sub_id, remote_ts);
-            stats.subtasks_upserted += 1;
+            local_subs.insert(sub_id, groups);
         }
     }
 
@@ -237,14 +260,21 @@ pub fn apply_remote_doc(
     todo_tombs.sort();
     sub_tombs.sort();
     for (id, deleted_at) in todo_tombs {
-        if local_todos.get(id).is_some_and(|l| deleted_at >= l) {
+        if local_todos
+            .get(id)
+            .is_some_and(|l| deleted_at.as_str() >= l.groups.updated_at())
+        {
             stats.subtasks_deleted += repo::delete_todo_with_children(conn, id)?;
             local_todos.remove(id);
             stats.todos_deleted += 1;
         }
     }
     for (id, deleted_at) in sub_tombs {
-        if local_subs.get(id).is_some_and(|l| deleted_at >= l) && repo::delete_subtask(conn, id)? {
+        if local_subs
+            .get(id)
+            .is_some_and(|l| deleted_at.as_str() >= l.updated_at())
+            && repo::delete_subtask(conn, id)?
+        {
             stats.subtasks_deleted += 1;
         }
     }
@@ -280,34 +310,104 @@ pub fn apply_remote_doc(
     Ok(stats)
 }
 
-/// 本地每条 todo 的归属（契约 §13）；`None` = 畸形记录（`listId` 类型不对、`updatedAt` 无法解析、
-/// data_json 不是对象），不参与归属合并。
-fn local_ownerships(
-    conn: &Connection,
-    tz: Tz,
-) -> rusqlite::Result<HashMap<String, Option<Ownership>>> {
+/// 本地一条 todo 里各有自己版本的部分。
+struct LocalTodo {
+    /// 归属（契约 §13）；`None` = 畸形记录（`listId` 类型不对、`updatedAt` 无法解析、data_json 不是
+    /// 对象），不参与归属合并。
+    owner: Option<Ownership>,
+    /// 排序与提醒，连同记录自己的版本。
+    groups: FieldGroups,
+}
+
+fn groups_of(record: &Value, is_todo: bool, updated_at: &str, tz: Tz) -> FieldGroups {
+    match record.as_object() {
+        Some(obj) => FieldGroups::of(obj, is_todo, updated_at, tz),
+        None => FieldGroups::unreadable(updated_at, tz),
+    }
+}
+
+fn load_local_todos(conn: &Connection, tz: Tz) -> rusqlite::Result<HashMap<String, LocalTodo>> {
     Ok(repo::all_todos(conn)?
         .into_iter()
         .map(|row| {
-            let owner = match serde_json::from_str::<Value>(&row.data_json) {
-                Ok(Value::Object(obj)) => ownership_of(&obj, tz),
-                _ => None,
+            let v = serde_json::from_str::<Value>(&row.data_json).unwrap_or_default();
+            let todo = LocalTodo {
+                owner: v.as_object().and_then(|obj| ownership_of(obj, tz)),
+                groups: groups_of(&v, true, &row.updated_at, tz),
             };
-            (row.id, owner)
+            (row.id, todo)
         })
         .collect())
 }
 
-/// 只改本地记录的归属（`listId` / `listUpdatedAt`），`updatedAt` 与 updated_at 列都不动（§13-5）。
-fn rewrite_ownership(conn: &Connection, id: &str, owner: &Ownership) -> rusqlite::Result<bool> {
+fn load_local_subtasks(
+    conn: &Connection,
+    tz: Tz,
+) -> rusqlite::Result<HashMap<String, FieldGroups>> {
+    Ok(repo::all_subtasks(conn)?
+        .into_iter()
+        .map(|row| {
+            let v = serde_json::from_str::<Value>(&row.data_json).unwrap_or_default();
+            let groups = groups_of(&v, false, &row.updated_at, tz);
+            (row.id, groups)
+        })
+        .collect())
+}
+
+/// 结果记录的排序 / 提醒（同步契约 §3.3.1）。`hidden(版本)`：该版本被墓碑删掉 / 压制，不参与
+/// （调用方保证两边至少有一个存活）。
+fn merge_groups(
+    local: Option<&FieldGroups>,
+    remote: FieldGroups,
+    hidden: impl Fn(&str) -> bool,
+) -> FieldGroups {
+    match local.filter(|l| !hidden(l.updated_at())) {
+        None => remote,
+        Some(local) if hidden(remote.updated_at()) => local.clone(),
+        Some(local) => local.merge(&remote),
+    }
+}
+
+/// 只改本地待办里各有自己版本的部分，`updatedAt` 与 updated_at 列都不动（契约 §13-5）。
+fn rewrite_todo(
+    conn: &Connection,
+    id: &str,
+    owner: Option<&Ownership>,
+    groups: Option<&FieldGroups>,
+    tz: Tz,
+) -> rusqlite::Result<bool> {
     let Some(row) = repo::get_todo(conn, id)? else {
         return Ok(false);
     };
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&row.data_json) else {
         return Ok(false);
     };
-    apply_ownership(&mut obj, owner);
+    if let Some(owner) = owner {
+        apply_ownership(&mut obj, owner);
+    }
+    if let Some(groups) = groups {
+        groups.write_to(&mut obj, tz);
+    }
     repo::upsert_todo(conn, id, &Value::Object(obj).to_string(), &row.updated_at)?;
+    Ok(true)
+}
+
+/// 同 [`rewrite_todo`]，子任务只有排序。
+fn rewrite_subtask(
+    conn: &Connection,
+    id: &str,
+    groups: &FieldGroups,
+    tz: Tz,
+) -> rusqlite::Result<bool> {
+    let Some(row) = repo::get_subtask(conn, id)? else {
+        return Ok(false);
+    };
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&row.data_json) else {
+        return Ok(false);
+    };
+    groups.write_to(&mut obj, tz);
+    let data_json = Value::Object(obj).to_string();
+    repo::upsert_subtask(conn, id, &row.todo_id, &data_json, &row.updated_at)?;
     Ok(true)
 }
 
@@ -409,6 +509,8 @@ fn merge_lists(
 ///   旧协议文档同样不比较清单：写它的旧版 PC 也不会原样带回不认识的顶层键，比较会导致每轮都重推。
 /// - 待办的归属：远端那一版的归属比本地旧（包括远端缺失 / 畸形、本地已知），契约 §13-6；
 ///   旧协议文档同样不比较。
+/// - 排序与提醒（同步契约 §3.3.1）：远端那一版的内容不同、版本更旧，或读不出来而本地读得出；
+///   旧协议文档同样不比较。
 ///
 /// 典型场景：别的写入方在忽略前置条件的服务端（nginx dav / Caddy webdav）上用自己的旧
 /// 快照整包覆盖了云端刚写入的记录或墓碑。调用方（pull）为真时标脏，让 push 把并集写回去，
@@ -460,7 +562,7 @@ pub fn remote_lacks_local_state(
     if !doc.has_tombstones_key() {
         return Ok(false);
     }
-    if remote_lacks_local_ownership(conn, doc, tz)? {
+    if remote_lacks_local_fields(conn, doc, tz)? {
         return Ok(true);
     }
     if remote_lacks_local_lists(conn, doc, tz)? {
@@ -502,28 +604,41 @@ pub fn remote_lacks_local_state(
     Ok(false)
 }
 
-/// 合并后远端那一版的归属比本地旧 → 补传一次（契约 §13-6）。远端缺 `listId` 或是畸形记录、本地已知
-/// 也算；本地没有这条、本地是畸形记录时不比较。上传写出本地的归属后远端就不再旧，不会来回推送。
-fn remote_lacks_local_ownership(
-    conn: &Connection,
-    doc: &RemoteDoc,
-    tz: Tz,
-) -> rusqlite::Result<bool> {
-    let local = local_ownerships(conn, tz)?;
+/// `remote_lacks_local_state` 里各有自己版本的部分：归属（契约 §13-6）、排序与提醒（同步契约 §3.3.1）。
+/// 远端缺 `listId` 或是畸形记录、本地已知也算归属落后；本地没有这条、本地是畸形记录时不比较。上传写出
+/// 本地的归属与字段后远端就不再旧，不会来回推送。
+fn remote_lacks_local_fields(conn: &Connection, doc: &RemoteDoc, tz: Tz) -> rusqlite::Result<bool> {
+    let local_todos = load_local_todos(conn, tz)?;
+    let local_subs = load_local_subtasks(conn, tz)?;
     for todo in doc.todos() {
         let (Some(id), Some(obj)) = (id_string(todo), todo.as_object()) else {
             continue;
         };
-        let Some(Some(local)) = local.get(&id) else {
-            continue;
-        };
-        let behind = match ownership_of(obj, tz) {
-            Some(remote) => local.newer_than(&remote),
-            None => local.is_known(),
-        };
-        if behind {
-            debug!(target: "minitodo_cloud::sync", "remote todo {} has an older list ownership", id);
-            return Ok(true);
+        if let Some(local) = local_todos.get(&id) {
+            let owner_behind = local.owner.as_ref().is_some_and(|local| {
+                ownership_of(obj, tz).map_or(local.is_known(), |remote| local.newer_than(&remote))
+            });
+            let remote = FieldGroups::of(obj, true, &record_ts(todo, tz), tz);
+            if owner_behind || local.groups.missing_from(&remote) {
+                debug!(
+                    target: "minitodo_cloud::sync",
+                    "remote todo {} has an older list / order / reminder", id
+                );
+                return Ok(true);
+            }
+        }
+        let subs = todo.get("subtasks").and_then(Value::as_array);
+        for sub in subs.into_iter().flatten() {
+            let Some(local) = id_string(sub).and_then(|id| local_subs.get(&id)) else {
+                continue;
+            };
+            if local.missing_from(&groups_of(sub, false, &record_ts(sub, tz), tz)) {
+                debug!(
+                    target: "minitodo_cloud::sync",
+                    "remote subtask {:?} has an older order", sub.get("id")
+                );
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -1959,5 +2074,219 @@ mod tests {
                 ("todo".into(), "2".into(), "2026-09-25 10:00:00".into()),
             ]
         );
+    }
+
+    // ---------------------------------------------------------------- 排序 / 提醒各自的版本（§3.3.1）
+
+    const F0: &str = "2026-12-24 09:00:00";
+    const F1: &str = "2026-12-24 10:00:00";
+    const F2: &str = "2026-12-24 11:00:00";
+    const TODAY: &str = "2026-12-25 09:30:00";
+    const TOMORROW: &str = "2026-12-26 09:30:00";
+
+    /// 待办 1（带子任务 11）：标题与子任务标题 = `title`；`sort` / `remind` = (版本, 值)，版本为空串时不写章。
+    fn grouped(title: &str, updated_at: &str, sort: (&str, i64), remind: (&str, &str)) -> Value {
+        let (sort_at, order) = sort;
+        let (remind_at, notify_at) = remind;
+        let mut sub = json!({"id": 11, "parentId": 1, "title": title, "sortOrder": order,
+                             "updatedAt": updated_at});
+        let mut t = json!({"id": 1, "title": title, "sortOrder": order, "notifyAt": notify_at,
+                           "updatedAt": updated_at});
+        if !sort_at.is_empty() {
+            t["sortStamp"] = json!(format!("{sort_at}|{order}"));
+            sub["sortStamp"] = t["sortStamp"].clone();
+        }
+        if !remind_at.is_empty() {
+            t["remindStamp"] = json!(format!("{remind_at}|{notify_at}|0|0|0||1||"));
+        }
+        t["subtasks"] = json!([sub]);
+        t
+    }
+
+    fn data(db: &Db) -> (Value, Value) {
+        db.with_conn(|c| {
+            let t = repo::get_todo(c, "1").unwrap().unwrap();
+            let s = repo::get_subtask(c, "11").unwrap().unwrap();
+            let parse = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+            let (todo, sub) = (parse(&t.data_json), parse(&s.data_json));
+            assert_eq!(todo["updatedAt"], json!(t.updated_at), "列与 JSON 一致");
+            (todo, sub)
+        })
+    }
+
+    fn summary(db: &Db) -> (String, String, i64, i64, String) {
+        let (t, s) = data(db);
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        (
+            text(&t["title"]),
+            text(&t["updatedAt"]),
+            t["sortOrder"].as_i64().unwrap(),
+            s["sortOrder"].as_i64().unwrap(),
+            text(&t["notifyAt"]),
+        )
+    }
+
+    /// 记录按 `updatedAt`、排序与提醒按各自的版本，互不牵连；谁先谁后合并结果都一样；上传一次之后两边都
+    /// 认为对方不落后。
+    #[test]
+    fn order_and_reminder_follow_their_own_versions() {
+        let old = grouped("旧", F0, (F0, 1), (F0, TODAY));
+        for (what, other, expected) in [
+            (
+                "别处拖过：记录版本没变也要采纳",
+                grouped("旧", F0, (F1, 7), (F0, TODAY)),
+                ("旧", F0, 7, TODAY),
+            ),
+            (
+                "别处提醒到点推进了：版本相同，往后走的胜出",
+                grouped("旧", F0, (F0, 1), (F0, TOMORROW)),
+                ("旧", F0, 1, TOMORROW),
+            ),
+            (
+                "别处改过标题、手里的排序更旧",
+                grouped("新", F2, ("2026-12-23 09:00:00", 9), (F0, TODAY)),
+                ("新", F2, 1, TODAY),
+            ),
+            (
+                "别处把提醒改早了：版本先于内容",
+                grouped("旧", F1, (F0, 1), (F1, "2026-12-24 20:00:00")),
+                ("旧", F1, 1, "2026-12-24 20:00:00"),
+            ),
+            (
+                "旧版 PC 改过标题（章丢了）：整条都算那次修改的版本",
+                grouped("新", F2, ("", 9), ("", TOMORROW)),
+                ("新", F2, 9, TOMORROW),
+            ),
+            (
+                "旧版 PC 重新上传的旧副本：不知道新旧，排序让给有版本的",
+                grouped("旧", F0, ("", 9), ("", TODAY)),
+                ("旧", F0, 1, TODAY),
+            ),
+        ] {
+            for (first, second) in [(&old, &other), (&other, &old)] {
+                let (db, _tmp) = fresh_db();
+                merge(&db, &doc(vec![first.clone()], vec![]));
+                merge(&db, &doc(vec![second.clone()], vec![]));
+                let (title, updated_at, order, notify_at) = expected;
+                assert_eq!(
+                    summary(&db),
+                    (
+                        title.into(),
+                        updated_at.into(),
+                        order,
+                        order,
+                        notify_at.into()
+                    ),
+                    "{}",
+                    what
+                );
+                assert!(!lacks(&db, &outgoing(&db), CUTOFF), "{}", what);
+            }
+        }
+    }
+
+    /// 只采纳排序 / 提醒不算本地改动：不改 `updatedAt`、远端不落后；远端那份更旧才补传。
+    #[test]
+    fn adopting_a_field_group_needs_no_upload_but_a_stale_remote_does() {
+        let (db, _tmp) = fresh_db();
+        let old = doc(vec![grouped("A", F0, (F0, 1), (F0, TODAY))], vec![]);
+        let new = doc(vec![grouped("A", F0, (F1, 7), (F0, TOMORROW))], vec![]);
+        merge(&db, &old);
+        assert!(!lacks(&db, &old, CUTOFF));
+        let stats = merge(&db, &new);
+        assert_eq!((stats.todos_upserted, stats.subtasks_upserted), (0, 0));
+        assert_eq!(stats.fields_adopted, 2, "待办与子任务各一条");
+        assert!(!lacks(&db, &new, CUTOFF), "远端本来就有");
+
+        // 另一个写入方用旧快照盖掉了它：内容不同 → 补传
+        assert_eq!(merge(&db, &old).fields_adopted, 0);
+        assert!(lacks(&db, &old, CUTOFF));
+        // 旧版 PC 丢了章、内容相同：不为它补传，否则它每传一次云端就跟着传一次
+        let bare = doc(vec![grouped("A", F0, ("", 7), ("", TOMORROW))], vec![]);
+        assert_eq!(merge(&db, &bare).fields_adopted, 0);
+        assert!(!lacks(&db, &bare, CUTOFF));
+        // 旧协议文档（没有 tombstones 键）不比较，与归属相同
+        let legacy = legacy_doc(vec![grouped("A", F0, ("", 1), ("", TODAY))]);
+        assert!(!lacks(&db, &legacy, CUTOFF));
+    }
+
+    /// 只比较存活的版本：被墓碑删掉的本地版本、被墓碑压制的远端版本都不把排序 / 提醒带给结果记录。
+    #[test]
+    fn deleted_versions_do_not_lend_their_order_or_reminder() {
+        let tombs = |at: &str| {
+            vec![
+                json!({"entityType": "todo", "entityId": 1, "deletedAt": at}),
+                json!({"entityType": "subtask", "entityId": 11, "deletedAt": at}),
+            ]
+        };
+        let deleted = grouped("删掉的", F0, (F2, 9), (F2, TOMORROW));
+        let revived = grouped("救回来的", F2, (F0, 1), (F0, TODAY));
+        for (first, second) in [(&deleted, &revived), (&revived, &deleted)] {
+            let (db, _tmp) = fresh_db();
+            merge(&db, &doc(vec![first.clone()], vec![]));
+            merge(&db, &doc(vec![second.clone()], tombs(F1)));
+            assert_eq!(
+                summary(&db),
+                ("救回来的".into(), F2.into(), 1, 1, TODAY.into())
+            );
+        }
+    }
+
+    /// 同一个 id 在远端文档里出现多次：不管先后都取最新的；重写成一条之后不再补传。
+    #[test]
+    fn duplicated_remote_records_settle_on_the_newest_fields() {
+        let copies = [
+            grouped("A", F1, (F0, 1), (F0, TODAY)),
+            grouped("旧副本", F0, (F2, 5), (F0, TOMORROW)),
+            grouped("旧副本", F0, (F1, 9), (F0, TODAY)),
+        ];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let (db, _tmp) = fresh_db();
+            let d = doc(order.map(|i| copies[i].clone()).to_vec(), vec![]);
+            merge(&db, &d);
+            assert_eq!(
+                summary(&db),
+                ("A".into(), F1.into(), 5, 5, TOMORROW.into()),
+                "{:?}",
+                order
+            );
+            assert!(lacks(&db, &d, CUTOFF));
+            assert!(!lacks(&db, &outgoing(&db), CUTOFF));
+        }
+    }
+
+    /// PC 读不出的字段组不参与：记录级照旧，排序 / 提醒沿用读得出的那份并补传一次；两边都读不出时不反复补传。
+    #[test]
+    fn unreadable_field_groups_are_repaired_from_the_other_side_once() {
+        let mut bad = grouped("改过", F1, ("", 0), ("", TODAY));
+        bad["sortOrder"] = json!("3");
+        bad["notifyBefore"] = json!(null);
+        bad["subtasks"][0]["sortOrder"] = json!(null);
+        let bad = doc(vec![bad], vec![]);
+
+        let (db, _tmp) = fresh_db();
+        merge(
+            &db,
+            &doc(vec![grouped("A", F0, ("", 4), ("", TOMORROW))], vec![]),
+        );
+        merge(&db, &bad);
+        assert_eq!(
+            summary(&db),
+            ("改过".into(), F1.into(), 4, 4, TOMORROW.into())
+        );
+        let (t, _) = data(&db);
+        assert_eq!(
+            t["sortStamp"],
+            format!("{F0}|4"),
+            "旧内容不跟着新的记录变新"
+        );
+        assert!(lacks(&db, &bad, CUTOFF));
+        assert!(!lacks(&db, &outgoing(&db), CUTOFF));
+
+        let (db, _tmp) = fresh_db();
+        merge(&db, &bad);
+        assert!(!lacks(&db, &bad, CUTOFF));
+        merge(&db, &bad);
+        assert_eq!(data(&db).0["sortOrder"], "3", "原样留着");
     }
 }

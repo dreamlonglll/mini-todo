@@ -665,29 +665,6 @@ pub fn exportable_timestamps(
     Ok((todos, subs))
 }
 
-/// 同步合并用：`id → updated_at`（原样，比较前由调用方规范化）。
-pub fn todo_timestamps(conn: &Connection) -> rusqlite::Result<HashMap<String, String>> {
-    let mut stmt = conn.prepare("SELECT id, updated_at FROM todos")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    rows.collect()
-}
-
-/// 同步合并用：`id → (todo_id, updated_at)`。
-pub fn subtask_timestamps(
-    conn: &Connection,
-) -> rusqlite::Result<HashMap<String, (String, String)>> {
-    let mut stmt = conn.prepare("SELECT id, todo_id, updated_at FROM subtasks")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            (row.get::<_, String>(1)?, row.get::<_, String>(2)?),
-        ))
-    })?;
-    rows.collect()
-}
-
 pub fn list_subtasks_for_todo(
     conn: &Connection,
     todo_id: &str,
@@ -1641,20 +1618,5 @@ mod tests {
         // todo 墓碑按保留期清理时，清单墓碑一条都不动（永不过期，契约 §13-10）
         purge_tombstones_before(&c, "2026-11-30 00:00:00").unwrap();
         assert_eq!(all_list_tombstones(&c).unwrap().len(), 2);
-    }
-
-    #[test]
-    fn timestamp_indexes() {
-        let c = fresh();
-        insert_todo(&c, "1", r#"{"id":1}"#, "2026-05-13 10:00:00");
-        upsert_subtask(&c, "11", "1", r#"{"id":11}"#, "2026-05-13 11:00:00").unwrap();
-        assert_eq!(
-            todo_timestamps(&c).unwrap().get("1").map(String::as_str),
-            Some("2026-05-13 10:00:00")
-        );
-        assert_eq!(
-            subtask_timestamps(&c).unwrap().get("11"),
-            Some(&("1".to_string(), "2026-05-13 11:00:00".to_string()))
-        );
     }
 }

@@ -19,6 +19,9 @@
 //! 又按本地表重建它），旧版本经 `#[serde(flatten)] extra` 把这两个键原样带回。远端没有
 //! `todoLists` 键 = 远端没有清单信息，本地清单一条都不删。
 //!
+//! 待办的 `sortStamp` / `remindStamp`、子任务的 `sortStamp`（同步契约 §3.3.1）原样存在 `data_json` 里，写出时不用另算：
+//! 改了那组字段的写入点与合并都已经重新盖过章（`crate::field_groups`）。
+//!
 //! 云端上传时**以远端文档为底**：除 `todos / tombstones / todoLists / listTombstones / images /
 //! updatedAt / version / deviceId` 外的顶层键（含 `settings`、`settingsUpdatedAt` 与未知键）
 //! 一律原样保留。远端 304 时拿不到正文，所以把基准版本的这部分（"信封"）存在

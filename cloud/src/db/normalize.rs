@@ -8,9 +8,10 @@
 //! 语义修复要刷新 `updatedAt`，先把远端最新内容合并进来，才不会用一次修复在 LWW 里压过
 //! PC 已经同步上来的编辑。做完后在 meta 记一个标记，之后不再运行。
 //!
-//! - 语义修复（别名转换、类型修复）：刷新 `updatedAt` 并标脏，让结果传播给 PC
+//! - 语义修复（别名转换、类型修复）：刷新 `updatedAt` 并标脏，让结果传播给 PC；排序 / 提醒没修到的
+//!   那组保留原来的版本（同步契约 §3.3.1），不跟着变新
 //! - 仅格式修正（时间格式、冗余键）：原地改写，不刷新 `updatedAt`、不标脏——否则一次纯
-//!   格式修改会在 LWW 里压过 PC 还没同步上来的真实编辑
+//!   格式修改会在 LWW 里压过 PC 还没同步上来的真实编辑。章不用动：它的内容按规范时间算
 
 use chrono_tz::Tz;
 use rusqlite::Connection;
@@ -18,6 +19,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 
 use crate::db::repo::{self, meta_keys as mk};
+use crate::field_groups::FieldGroups;
 use crate::model;
 use crate::time::{bump_updated_at, now_local_string};
 
@@ -72,6 +74,7 @@ pub fn normalize_all(conn: &Connection, tz: Tz) -> rusqlite::Result<NormalizeRep
             continue;
         };
         let previous = model::json_updated_at(&obj).map(str::to_string);
+        let groups = FieldGroups::of(&obj, true, &row.updated_at, tz);
         let out = model::normalize_stored_todo(&mut obj, tz, &row.id, &row.updated_at);
         if out.semantic {
             // 修复后的版本必须严格晚于被修复的版本（见 time::bump_updated_at）
@@ -81,6 +84,7 @@ pub fn normalize_all(conn: &Connection, tz: Tz) -> rusqlite::Result<NormalizeRep
                 tz,
             );
             obj.insert("updatedAt".into(), json!(updated_at));
+            groups.restamp(&mut obj, true, &updated_at, &now, tz);
             repo::upsert_todo(conn, &row.id, &Value::Object(obj).to_string(), &updated_at)?;
             report.todos_repaired += 1;
         } else if out.format {
@@ -101,6 +105,7 @@ pub fn normalize_all(conn: &Connection, tz: Tz) -> rusqlite::Result<NormalizeRep
             continue;
         };
         let previous = model::json_updated_at(&obj).map(str::to_string);
+        let groups = FieldGroups::of(&obj, false, &row.updated_at, tz);
         let out =
             model::normalize_stored_subtask(&mut obj, tz, &row.id, &row.todo_id, &row.updated_at);
         if out.semantic {
@@ -110,6 +115,7 @@ pub fn normalize_all(conn: &Connection, tz: Tz) -> rusqlite::Result<NormalizeRep
                 tz,
             );
             obj.insert("updatedAt".into(), json!(updated_at));
+            groups.restamp(&mut obj, false, &updated_at, &now, tz);
             repo::upsert_subtask(
                 conn,
                 &row.id,
@@ -237,6 +243,49 @@ mod tests {
         repo::upsert_todo(&c, "5", r#"{"id":5,"title":"x","priority":"low"}"#, old).unwrap();
         assert_eq!(normalize_cache_once(&mut c, tz()).unwrap(), None);
         assert!(data(&c, "5").0.get("priority").is_some());
+    }
+
+    /// 语义修复刷新了记录版本：没修到的排序 / 提醒保留自己的版本，修到的那组才跟着变新；仅格式修正
+    /// 不动章，章仍与内容对得上。
+    #[test]
+    fn repairs_do_not_make_untouched_order_and_reminder_newer() {
+        let mut c = fresh();
+        let old = "2026-05-13 10:00:00";
+        for (id, data) in [
+            // 修 completed：两组都没修到，一组没有章、一组有
+            (
+                "1",
+                r#"{"id":1,"title":"a","completed":1,"sortOrder":3,"notifyAt":"2026-05-20T09:00","remindStamp":"2026-05-01 08:00:00|2026-05-20 09:00:00|0|0|0||1||","updatedAt":"2026-05-13 10:00:00"}"#,
+            ),
+            // 修 sortOrder
+            (
+                "2",
+                r#"{"id":2,"title":"b","sortOrder":"3","updatedAt":"2026-05-13 10:00:00"}"#,
+            ),
+            // 仅格式
+            (
+                "3",
+                r#"{"id":3,"title":"c","notifyAt":"2026-05-20T09:00","remindStamp":"2026-05-01 08:00:00|2026-05-20 09:00:00|0|0|0||1||","updatedAt":"2026-05-13 10:00:00"}"#,
+            ),
+        ] {
+            repo::upsert_todo(&c, id, data, old).unwrap();
+        }
+        normalize_cache_once(&mut c, tz()).unwrap().unwrap();
+        let remind = "2026-05-01 08:00:00|2026-05-20 09:00:00|0|0|0||1||";
+
+        let (t, updated_at) = data(&c, "1");
+        assert!(updated_at.as_str() > old);
+        assert_eq!(t["sortStamp"], format!("{old}|3"));
+        assert_eq!(t["remindStamp"], remind);
+
+        let (t, updated_at) = data(&c, "2");
+        assert_eq!(t["sortStamp"], format!("{updated_at}|3"));
+        assert_eq!(t["remindStamp"], format!("{old}||0|0|0||1||"));
+
+        let (t, updated_at) = data(&c, "3");
+        assert_eq!(updated_at, old);
+        assert_eq!(t["notifyAt"], "2026-05-20 09:00:00");
+        assert_eq!(t["remindStamp"], remind);
     }
 
     #[test]

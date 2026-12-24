@@ -121,6 +121,14 @@ fn upgrade(conn: &Connection) -> rusqlite::Result<()> {
           AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'lists_base_reset_v1');
         INSERT INTO meta (key, value) VALUES ('lists_base_reset_v1', '1')
           ON CONFLICT(key) DO NOTHING;
+
+        -- 字段组版本升级（只做一次，同步契约 §3.3.1）：旧版 cloud 按 updatedAt 比整条记录，
+        -- 忽略了"updatedAt 没变、只有排序 / 提醒变了"的文档，却照样把它记成了基准。作废基准
+        -- ETag，升级后重新看一遍全文；否则远端 304 时会用缓存里的旧排序 / 旧提醒重建文档。
+        DELETE FROM meta WHERE key = 'base_etag'
+          AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'stamps_base_reset_v1');
+        INSERT INTO meta (key, value) VALUES ('stamps_base_reset_v1', '1')
+          ON CONFLICT(key) DO NOTHING;
         "#,
     )
 }
@@ -177,6 +185,31 @@ mod tests {
         repo::set_meta(&c, repo::meta_keys::BASE_ETAG, "\"new\"").unwrap();
         init(&c).unwrap();
         assert_eq!(etag(&c).as_deref(), Some("\"new\""), "只作废一次");
+    }
+
+    /// 字段组版本升级：从已经认识清单的旧版升上来，同样作废一次基准；口令校验值与信封都不受影响。
+    #[test]
+    fn stamps_upgrade_resets_base_etag_only_once() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO meta (key, value) VALUES ('base_etag', '\"old\"'), ('remote_envelope', '{}'),
+               ('base_encrypted', 'true'), ('passphrase_check', '[1]'), ('lists_base_reset_v1', '1');",
+        )
+        .unwrap();
+        init(&c).unwrap();
+        let get = |key: &str| repo::get_meta(&c, key).unwrap();
+        assert_eq!(get("base_etag"), None, "升级后第一次 GET 必须全量");
+        for (key, value) in [
+            ("remote_envelope", "{}"),
+            ("base_encrypted", "true"),
+            ("passphrase_check", "[1]"),
+        ] {
+            assert_eq!(get(key).as_deref(), Some(value));
+        }
+        repo::set_meta(&c, repo::meta_keys::BASE_ETAG, "\"new\"").unwrap();
+        init(&c).unwrap();
+        assert_eq!(get("base_etag").as_deref(), Some("\"new\""), "只作废一次");
     }
 
     /// 默认清单按固定初始值补建；已有（例如已改名）时 init 不动它。

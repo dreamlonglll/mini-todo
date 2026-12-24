@@ -11,6 +11,8 @@
 //! 时间戳（与 PC 同一规则）：改写已有记录时 `updatedAt = max(now, 旧值 + 1 秒)`，同一条记录的
 //! 版本严格递增（`time::bump_updated_at`；新建记录直接用 now）；DELETE 的墓碑
 //! `deletedAt = max(now, 记录的 updatedAt)`（`time::deletion_time`），保证压得住被删的版本。
+//! 排序与提醒另有自己的版本（同步契约 §3.3.1，见 `crate::field_groups`）：PATCH 动到哪组就刷新哪组；
+//! 实际只变了 `sortOrder` / `listId` 时不刷新 `updatedAt`，免得用云端手里的旧标题盖掉别处刚改好的。
 //!
 //! 清单（契约 §3 / §10 / §12）：`listId` 必须指向未删除的清单（否则 400 `清单不存在`），新建时缺省为
 //! 默认清单 1（新建总是已知）；PATCH 原样写回当前的 `listId` 时不查（清单可能已被别的设备删除），
@@ -41,6 +43,7 @@ use super::ids::{insert_with_fresh_id, new_id};
 use super::lists::{find_list_by_name, load_lists};
 use super::AppState;
 use crate::db::repo::{self, ListTodosFilter, SubtaskRow};
+use crate::field_groups::FieldGroups;
 use crate::model::{self, Priority, WriteMode};
 use crate::time::{bump_updated_at, deletion_time, now_local_string, parse_datetime};
 
@@ -91,7 +94,7 @@ fn row_value(data_json: &str, id: &str) -> Value {
 fn subtask_values(rows: Vec<SubtaskRow>) -> Value {
     Value::Array(
         rows.into_iter()
-            .map(|s| row_value(&s.data_json, &s.id))
+            .map(|s| model::subtask_view(row_value(&s.data_json, &s.id)))
             .collect(),
     )
 }
@@ -262,6 +265,76 @@ pub async fn create_todo(
 // PATCH /todos/:id
 // =============================================================================
 
+/// `PATCH /todos/:id` 的落库动作（调用方负责事务）：应用补丁、刷新各版本、标脏，返回响应用的记录；
+/// 没有这条待办时 `None`。`patch` 必须是 `body` 通过 `model::validate_todo_input(.., Update)` 的结果。
+pub(crate) fn patch_todo_tx(
+    conn: &Connection,
+    todo_ref: &str,
+    body: &Value,
+    mut patch: Map<String, Value>,
+    now: &str,
+    tz: Tz,
+) -> Result<Option<Value>, ApiError> {
+    let Some(id) = resolve_todo_ref(conn, todo_ref)? else {
+        return Ok(None);
+    };
+    let Some(row) = repo::get_todo(conn, &id)? else {
+        return Ok(None);
+    };
+    let mut base = match serde_json::from_str::<Value>(&row.data_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let groups = FieldGroups::of(&base, true, &row.updated_at, tz);
+    // 旧版 API 写进来的别名 / 错误类型先按 K6 修好，再应用补丁
+    let normalized = model::normalize_stored_todo(&mut base, tz, &id, &row.updated_at);
+    ensure_list_exists(conn, &patch, base.get("listId"))?;
+    // 读出来改别名（priority / dueDate / notes）再整包写回时，别名的修改要生效
+    model::apply_shadowed_aliases(&mut patch, body, &base, tz);
+    let mut next = base.clone();
+    model::apply_todo_patch(&mut next, &patch, now, tz);
+    // 显式设置了清单且值变了（含未知 → 已知）→ 刷新归属版本（契约 §13-2；原样写回不刷新）
+    if let Some(list_id) = patch.get("listId").and_then(Value::as_i64) {
+        if model::list_id_state(&base) != model::ListIdState::Known(list_id) {
+            let previous = base
+                .get("listUpdatedAt")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let list_updated_at = bump_updated_at(now, &[previous], tz);
+            next.insert("listUpdatedAt".into(), json!(list_updated_at));
+        }
+    }
+
+    if normalized.semantic || next != base {
+        let mut updated_at = row.updated_at;
+        if normalized.semantic || model::changed_beyond_order_and_list(&base, &next) {
+            // 新版本必须严格晚于旧版本（同一秒内两次 PATCH / 记录来自时钟偏快的一端），
+            // 否则 LWW 平局保持本地，另一端会留下旧版本
+            let previous = model::json_updated_at(&base).unwrap_or("");
+            updated_at = bump_updated_at(now, &[&updated_at, previous], tz);
+            next.insert("updatedAt".into(), json!(updated_at));
+        }
+        groups.restamp(&mut next, true, &updated_at, now, tz);
+        repo::upsert_todo(
+            conn,
+            &id,
+            &Value::Object(next.clone()).to_string(),
+            &updated_at,
+        )?;
+        repo::mark_dirty(conn)?;
+    } else if normalized.format {
+        // 只有表示形式变了：原地改写，不刷新 updatedAt、不标脏
+        repo::upsert_todo(
+            conn,
+            &id,
+            &Value::Object(next.clone()).to_string(),
+            &row.updated_at,
+        )?;
+    }
+    let seq = repo::get_seq(conn, &id)?;
+    Ok(Some(model::todo_view(Value::Object(next), seq)))
+}
+
 pub async fn patch_todo(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
@@ -277,65 +350,9 @@ pub async fn patch_todo(
         .db
         .run_write(move |conn| -> Result<Option<Value>, ApiError> {
             let tx = conn.transaction()?;
-            let Some(id) = resolve_todo_ref(&tx, &target_ref)? else {
-                return Ok(None);
-            };
-            let Some(row) = repo::get_todo(&tx, &id)? else {
-                return Ok(None);
-            };
-            let mut base = match serde_json::from_str::<Value>(&row.data_json) {
-                Ok(Value::Object(m)) => m,
-                _ => Map::new(),
-            };
-            // 旧版 API 写进来的别名 / 错误类型先按 K6 修好，再应用补丁
-            let normalized = model::normalize_stored_todo(&mut base, tz, &id, &row.updated_at);
-            ensure_list_exists(&tx, &patch, base.get("listId"))?;
-            // 读出来改别名（priority / dueDate / notes）再整包写回时，别名的修改要生效
-            let mut patch = patch.clone();
-            model::apply_shadowed_aliases(&mut patch, &body, &base, tz);
-            let mut next = base.clone();
-            model::apply_todo_patch(&mut next, &patch, &now, tz);
-            // 显式设置了清单且值变了（含未知 → 已知）→ 刷新归属版本（契约 §13-2；原样写回不刷新）
-            if let Some(list_id) = patch.get("listId").and_then(Value::as_i64) {
-                if model::list_id_state(&base) != model::ListIdState::Known(list_id) {
-                    let previous = base
-                        .get("listUpdatedAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let list_updated_at = bump_updated_at(&now, &[previous], tz);
-                    next.insert("listUpdatedAt".into(), json!(list_updated_at));
-                }
-            }
-
-            let changed = normalized.semantic || next != base;
-            if changed {
-                // 新版本必须严格晚于旧版本（同一秒内两次 PATCH / 记录来自时钟偏快的一端），
-                // 否则 LWW 平局保持本地，另一端会留下旧版本
-                let updated_at = bump_updated_at(
-                    &now,
-                    &[&row.updated_at, model::json_updated_at(&base).unwrap_or("")],
-                    tz,
-                );
-                next.insert("updatedAt".into(), json!(updated_at));
-                repo::upsert_todo(
-                    &tx,
-                    &id,
-                    &Value::Object(next.clone()).to_string(),
-                    &updated_at,
-                )?;
-                repo::mark_dirty(&tx)?;
-            } else if normalized.format {
-                // 只有表示形式变了：原地改写，不刷新 updatedAt、不标脏
-                repo::upsert_todo(
-                    &tx,
-                    &id,
-                    &Value::Object(next.clone()).to_string(),
-                    &row.updated_at,
-                )?;
-            }
-            let seq = repo::get_seq(&tx, &id)?;
+            let updated = patch_todo_tx(&tx, &target_ref, &body, patch, &now, tz)?;
             tx.commit()?;
-            Ok(Some(model::todo_view(Value::Object(next), seq)))
+            Ok(updated)
         })
         .await
         .map_err(|e| ApiError::internal("patch_todo task failed", e))??;

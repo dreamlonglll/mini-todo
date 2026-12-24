@@ -10,7 +10,7 @@ use chrono_tz::Tz;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::api::lists;
+use crate::api::{lists, todos};
 use crate::config::Config;
 use crate::db::repo::{self, meta_keys as mk};
 use crate::db::Db;
@@ -21,6 +21,7 @@ use crate::sync::push::PRECONDITION_RETRY_DELAY;
 use crate::sync::{gunzip, gzip, images, pull, push, SyncCtx, SYNC_DATA_FILE};
 use crate::time::now_local_string;
 use mini_todo_protocol::crypto;
+use mini_todo_protocol::field_stamp::read_stamp;
 
 struct Env {
     mock: MockDav,
@@ -1399,8 +1400,8 @@ fn api_rename_list(db: &Db, id: &str, name: &str) {
     });
 }
 
-/// API `DELETE /lists/:id` 的落库动作（契约 §5）：其下待办移到默认清单并刷新 `updatedAt`、
-/// 删清单、写清单墓碑、标脏。返回移走的待办数。
+/// API `DELETE /lists/:id` 的落库动作（契约 §5）：其下待办移到默认清单、删清单、写清单墓碑、标脏。
+/// 返回移走的待办数。
 fn api_delete_list(db: &Db, id: &str) -> usize {
     let now = now_local_string(tz());
     db.with_conn(|c| {
@@ -1505,11 +1506,7 @@ fn list_deletion_propagates_both_ways_without_resurrection() {
     );
     assert!(!r.repush_scheduled);
 
-    // 云端删清单 6：2 移到默认清单、updatedAt 与归属版本 listUpdatedAt 都刷新（§13-2）
-    let before = local_todo(&e.db, "2")["updatedAt"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // 云端删清单 6：2 移到默认清单，只刷新归属版本 listUpdatedAt（§13-2），记录的 updatedAt 不动
     assert_eq!(api_delete_list(&e.db, "6"), 1);
     push::push_once(&e.ctx).unwrap();
     let remote = e.mock.doc().unwrap();
@@ -1520,7 +1517,7 @@ fn list_deletion_propagates_both_ways_without_resurrection() {
     assert_eq!(remote_list_tombstone_ids(&remote), vec![5, 6]);
     let moved = remote_todo(&remote, 2).unwrap();
     assert_eq!(moved["listId"], json!(1));
-    assert!(moved["updatedAt"].as_str().unwrap() > before.as_str());
+    assert_eq!(moved["updatedAt"], t0);
     assert!(moved["listUpdatedAt"].as_str().unwrap() > t0);
     assert_eq!(
         remote["tombstones"],
@@ -1757,19 +1754,17 @@ fn upgrade_from_cloud_without_lists_merges_remote_lists_before_first_push() {
 // 契约 §13 修订 2：归属 (listId, listUpdatedAt) 按自己的版本做字段级 LWW
 // =============================================================================
 
-/// 与 API `PATCH /todos/:id {"title": …}`（不带 listId）相同的落库动作：只改标题、
-/// `updatedAt = max(now, 旧值 + 1 秒)`、标脏；清单状态不变。
-fn api_patch_title(db: &Db, id: &str, title: &str) {
+/// API `PATCH /todos/:id` 的落库动作（`api::todos::patch_todo_tx`）。
+fn api_patch_todo(db: &Db, id: &str, body: Value) {
     let now = now_local_string(tz());
-    db.with_conn(|c| {
-        let row = repo::get_todo(c, id).unwrap().unwrap();
-        let mut obj: Value = serde_json::from_str(&row.data_json).unwrap();
-        let updated_at = crate::time::bump_updated_at(&now, &[&row.updated_at], tz());
-        obj["title"] = json!(title);
-        obj["updatedAt"] = json!(updated_at);
-        repo::upsert_todo(c, id, &obj.to_string(), &updated_at).unwrap();
-        repo::mark_dirty(c).unwrap();
-    });
+    let patch = model::validate_todo_input(&body, WriteMode::Update, tz()).unwrap();
+    db.with_conn(|c| todos::patch_todo_tx(c, id, &body, patch, &now, tz()))
+        .unwrap()
+        .expect("todo exists");
+}
+
+fn api_patch_title(db: &Db, id: &str, title: &str) {
+    api_patch_todo(db, id, json!({ "title": title }));
 }
 
 /// 再跑两轮"全量拉取 + 推送"：结果稳定，不会来回推送。
@@ -2133,6 +2128,175 @@ fn malformed_remote_records_never_lend_their_list_id() {
     let remote = e.mock.doc().unwrap();
     assert_eq!(remote_owner(&remote, 1), (Value::Null, Value::Null));
     assert_eq!(remote_owner(&remote, 2), (json!(5), json!(t0)));
+    assert_stable_for_two_rounds(&e);
+}
+
+// =============================================================================
+// 字段组版本（同步契约 §3.3.1）：排序与提醒不跟着整条记录的 updatedAt 走
+// =============================================================================
+
+const TODAY: &str = "2026-12-24 09:30:00";
+const TOMORROW: &str = "2026-12-25 09:30:00";
+
+/// 新版 PC 写出的重复提醒待办 1（带子任务 11），`sort` / `remind` = (版本, 值)。
+fn pc_stamped(updated_at: &str, sort: (&str, i64), remind: (&str, &str)) -> Value {
+    let mut sub = pc_subtask(11, 1, "子", updated_at);
+    sub["sortOrder"] = json!(sort.1);
+    sub["sortStamp"] = json!(format!("{}|{}", sort.0, sort.1));
+    let mut t = pc_todo(1, "A", updated_at, vec![sub]);
+    t["sortOrder"] = json!(sort.1);
+    t["notifyAt"] = json!(remind.1);
+    t["repeatEnabled"] = json!(true);
+    t["repeatType"] = json!("daily");
+    t["sortStamp"] = json!(format!("{}|{}", sort.0, sort.1));
+    t["remindStamp"] = json!(format!("{}|{}|0|0|1|daily|1||", remind.0, remind.1));
+    t
+}
+
+/// 旧版 PC / 手机写出同一条：不认识章，丢掉。
+fn without_stamps(mut todo: Value) -> Value {
+    let strip = |v: &mut Value| crate::field_groups::strip_stamps(v.as_object_mut().unwrap());
+    strip(&mut todo);
+    for sub in todo["subtasks"].as_array_mut().unwrap() {
+        strip(sub);
+    }
+    todo
+}
+
+/// `(待办排序, 子任务排序, 提醒时间)`
+fn fields(todo: &Value, sub: &Value) -> (i64, i64, String) {
+    (
+        todo["sortOrder"].as_i64().unwrap(),
+        sub["sortOrder"].as_i64().unwrap(),
+        todo["notifyAt"].as_str().unwrap().to_string(),
+    )
+}
+
+fn local_fields(db: &Db) -> (i64, i64, String) {
+    let row = db.with_conn(|c| repo::get_subtask(c, "11")).unwrap();
+    fields(
+        &local_todo(db, "1"),
+        &serde_json::from_str(&row.unwrap().data_json).unwrap(),
+    )
+}
+
+fn remote_fields(mock: &MockDav) -> (i64, i64, String) {
+    let t = remote_todo(&mock.doc().unwrap(), 1).unwrap();
+    fields(&t, &t["subtasks"][0])
+}
+
+/// PC 拖动排序、提醒到点推进（`updatedAt` 都没变）→ 云端采纳，不为它推送；旧版 PC 随后带回丢了章的旧副本 →
+/// 云端补传一次改回来；带回内容相同的副本则不补传。两种服务端上都没有多余的 PUT。
+#[test]
+fn order_and_reminder_changes_settle_without_extra_uploads() {
+    let t0 = "2026-12-01 10:00:00";
+    for start in [MockDav::start_apache, MockDav::start_nginx] {
+        let e = env(start());
+        let old = pc_stamped(t0, (t0, 1), (t0, TODAY));
+        let new = pc_stamped(t0, ("2026-12-02 10:00:00", 7), (t0, TOMORROW));
+        e.mock.put_doc(&pc_doc(vec![old.clone()], vec![]));
+        pull::pull_once_with(&e.ctx, true).unwrap();
+
+        let expected = (7, 7, TOMORROW.to_string());
+        e.mock.put_doc(&pc_doc(vec![new.clone()], vec![]));
+        let r = pull::pull_once_with(&e.ctx, true).unwrap();
+        assert_eq!(r.stats.fields_adopted, 2);
+        assert_eq!(local_fields(&e.db), expected);
+        assert_eq!(local_todo(&e.db, "1")["updatedAt"], t0);
+        assert!(!r.repush_scheduled);
+        assert_stable_for_two_rounds(&e);
+
+        e.mock.clear_log();
+        let stale = pc_doc(vec![without_stamps(old)], vec![]);
+        e.mock.put_doc(&stale);
+        assert!(pull::pull_once_with(&e.ctx, true).unwrap().repush_scheduled);
+        assert_eq!(local_fields(&e.db), expected);
+        assert!(push::push_once(&e.ctx).unwrap().pushed);
+        assert_eq!(remote_fields(&e.mock), expected);
+        assert_stable_for_two_rounds(&e);
+
+        let same = pc_doc(vec![without_stamps(new)], vec![]);
+        e.mock.put_doc(&same);
+        assert!(!pull::pull_once_with(&e.ctx, true).unwrap().repush_scheduled);
+        assert_stable_for_two_rounds(&e);
+    }
+}
+
+/// 云端自己的写入（只改排序、只改提醒、删清单移动）推一次就稳定，不会反复推。
+#[test]
+fn local_field_edits_are_pushed_once() {
+    let t0 = "2026-12-01 10:00:00";
+    for start in [MockDav::start_apache, MockDav::start_nginx] {
+        let e = env(start());
+        let mut todo = pc_stamped(t0, (t0, 1), (t0, TODAY));
+        todo["listId"] = json!(5);
+        todo["listUpdatedAt"] = json!(t0);
+        let lists = vec![pc_default_list(), pc_list(5, "工作", 1, t0)];
+        let doc = pc_doc_lists(vec![todo], lists, vec![], vec![]);
+        e.mock.put_doc(&doc);
+        pull::pull_once_with(&e.ctx, true).unwrap();
+        for edit in [json!({"sortOrder": 4}), json!({"notifyAt": TOMORROW})] {
+            api_patch_todo(&e.db, "1", edit);
+            assert!(push::push_once(&e.ctx).unwrap().pushed);
+            assert_stable_for_two_rounds(&e);
+        }
+        api_delete_list(&e.db, "5");
+        assert!(push::push_once(&e.ctx).unwrap().pushed);
+        assert_stable_for_two_rounds(&e);
+        assert_eq!(remote_fields(&e.mock), (4, 1, TOMORROW.to_string()));
+        assert_eq!(remote_owner(&e.mock.doc().unwrap(), 1).0, json!(1));
+    }
+}
+
+/// 从不认识章的旧版 cloud 升级：旧版按 `updatedAt` 比，忽略了 PC 的拖动与推进，却照样把那份文档记成了基准；
+/// 升级后第一次拉取是全量的，补上它们。旧版自己改过提醒却没重新盖章的记录按那次修改算，不会被当成旧的丢掉。
+#[test]
+fn upgrade_from_cloud_without_stamps_catches_up_with_the_remote() {
+    let e = env(MockDav::start());
+    let t0 = "2026-12-01 10:00:00";
+    let remote = pc_stamped(t0, ("2026-12-02 10:00:00", 7), (t0, TOMORROW));
+    let mut second = pc_stamped(t0, (t0, 2), (t0, TODAY));
+    second["id"] = json!(2);
+    second["subtasks"] = json!([]);
+    e.mock
+        .put_doc(&pc_doc(vec![remote, second.clone()], vec![]));
+    let etag = e.mock.with(|s| s.etag_of(SYNC_DATA_FILE)).unwrap();
+    // 旧版留下的缓存：1 停在旧内容（没有章）；2 被 AI 改了提醒时间，章还是 PC 盖的那个
+    let mut first = without_stamps(pc_stamped(t0, (t0, 1), (t0, TODAY)));
+    let sub = first["subtasks"][0].take();
+    first.as_object_mut().unwrap().remove("subtasks");
+    let edited_at = "2026-12-03 10:00:00";
+    second["notifyAt"] = json!("2026-12-24 08:00:00");
+    second["updatedAt"] = json!(edited_at);
+    second.as_object_mut().unwrap().remove("subtasks");
+    e.db.with_conn(|c| -> rusqlite::Result<()> {
+        repo::upsert_todo(c, "1", &first.to_string(), t0)?;
+        repo::upsert_subtask(c, "11", "1", &sub.to_string(), t0)?;
+        repo::upsert_todo(c, "2", &second.to_string(), edited_at)?;
+        repo::mark_dirty(c)?;
+        repo::set_meta(c, mk::BASE_ETAG, &etag)?;
+        repo::set_meta(c, mk::REMOTE_ENVELOPE, "{}")?;
+        repo::set_meta(c, mk::PASSPHRASE_CHECK, "null")?;
+        repo::delete_meta(c, "stamps_base_reset_v1")
+    })
+    .unwrap();
+    // 升级后重启
+    e.db.with_conn(|c| crate::db::schema::init(c)).unwrap();
+
+    e.mock.clear_log();
+    push::push_once(&e.ctx).unwrap();
+    assert_eq!(
+        sync_data_calls(&e.mock)[0],
+        ("GET".to_string(), 200),
+        "升级后第一次 GET 不带 If-None-Match"
+    );
+    assert_eq!(local_fields(&e.db), (7, 7, TOMORROW.to_string()));
+    assert_eq!(remote_fields(&e.mock), (7, 7, TOMORROW.to_string()));
+    let second = remote_todo(&e.mock.doc().unwrap(), 2).unwrap();
+    assert_eq!(second["notifyAt"], "2026-12-24 08:00:00");
+    let content = "2026-12-24 08:00:00|0|0|1|daily|1||";
+    let version = read_stamp(second["remindStamp"].as_str(), content, edited_at);
+    assert_eq!(version.as_deref(), Some(edited_at));
     assert_stable_for_two_rounds(&e);
 }
 

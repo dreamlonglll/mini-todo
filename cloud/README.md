@@ -42,6 +42,11 @@ HTTP 客户端的工具）通过本服务读写用户待办，数据最终回写
   含被墓碑压制的）里最新的，采纳不改 `updatedAt`、不标脏；合并后远端那一版的归属比本地旧 → 补传一次。
   畸形记录（`listId` 类型不对、`updatedAt` 无法解析）不参与归属合并。`listUpdatedAt` 只在显式设置清单时刷新
   （新建、`PATCH` 改了 `listId`、删除清单把待办移进默认清单），由服务端维护。
+* **排序与提醒字段级合并**（同步协议 §3.3.1）：排序（`sortOrder`，待办与子任务）与提醒（`notifyAt` / `notifyBefore` /
+  `notified` / `repeat*`，总是一起取自同一边）也各有自己的版本，存在记录的 `sortStamp` / `remindStamp` 里（`"<版本>|<盖章时的内容>"`），
+  随 sync-data 同步，判定与 PC 共用 `shared/mini-todo-protocol`。PC 上提醒到点推进、拖动排序不再刷新 `updatedAt`，云端照样
+  采纳；云端只改排序 / 清单、删除清单时也不刷新它，所以手里还没更新的旧标题盖不掉别处刚改好的。远端那份更旧时补传一次，
+  没有章而内容相同（旧版 PC / 手机写的）不补传。从旧版 cloud 升级后第一次拉取是全量的（meta `stamps_base_reset_v1`）。
 * **不支持与 ≤ 2.4.x 混用**：那些版本的写入方不带回不认识的顶层键、也没有墓碑，上传一次就会抹掉
   `todoLists` / `listTombstones` 与全部归属。
 * **时间戳单调**：改写已有记录时 `updatedAt = max(now, 旧值 + 1 秒)`，同一秒内两次修改也不会丢；
@@ -199,6 +204,7 @@ PC 端与 cloud 同时填写 `https://yourhost:8443`、`webdavuser`、原始密�
 - [x] `/lists` 待办清单 CRUD（按 id 或名称寻址、重名 409、删除时其下待办移到默认清单）；
       todo 的 `listId` 写入校验与 `listId=` / `list=` 过滤；`todoLists` / `listTombstones` 随 sync-data 双向同步
 - [x] 待办的清单归属按 `listUpdatedAt` 做字段级合并（契约 §13）；远端那一版的归属比本地旧时补推；清单墓碑永不过期
+- [x] 排序与提醒按各自的版本做字段级合并（同步协议 §3.3.1）；远端那一版更旧时补推
 
 Skill / AI 集成：
 
@@ -220,16 +226,16 @@ Skill / AI 集成：
 | GET | `/todos` | 列表。query：`completed=true/false`, `priority=high/medium/low`, `quadrant=1..4` 或 `urgent_important` 等别名, `dueDateBefore`, `dueDateAfter`, `startDate=YYYY-MM-DD`, `q=<keyword>`, `listId=<清单 id>` / `list=<清单名>`（按有效清单，见下）, `sort=[+-]<field>`, `limit`, `offset`, `withSubtasks=true` |
 | GET | `/todos/:id?withSubtasks=true` | 详情；默认嵌套 subtasks，`withSubtasks=false` 扁平化 |
 | POST | `/todos` | 创建；body 必填 `title`；其余字段按下方字段契约校验 |
-| PATCH | `/todos/:id` | merge 更新；未提及字段保留（含更新版 PC 加的、本服务还不认识的字段）；内容没变时不刷新 `updatedAt` |
+| PATCH | `/todos/:id` | merge 更新；未提及字段保留（含更新版 PC 加的、本服务还不认识的字段）；内容没变，或实际只变了 `sortOrder` / `listId` 时不刷新 `updatedAt` |
 | DELETE | `/todos/:id` | 删除并联动删除其 subtasks |
 | POST | `/todos/:id/subtasks` | 创建子任务；必填 `title` |
-| PATCH | `/subtasks/:id` | merge 更新子任务（`title` / `content` / `completed` / `sortOrder`；改 `parentId` → 400） |
+| PATCH | `/subtasks/:id` | merge 更新子任务（`title` / `content` / `completed` / `sortOrder`；改 `parentId` → 400）；实际只变了 `sortOrder` 时不刷新 `updatedAt` |
 | DELETE | `/subtasks/:id` | 删除子任务 |
 | GET | `/lists` | 全部清单 `[{id, name, sortOrder, createdAt, updatedAt}]`，按 `(sortOrder, id)`；默认清单 id 1 总在 |
 | GET | `/lists/:id` | 单个清单；`:id` 是数字 id 或 URL 编码的清单名 |
 | POST | `/lists` | 新建；body 必填 `name`，可选 `sortOrder`（缺省排最后）→ 201 |
 | PATCH | `/lists/:id` | 改 `name` / `sortOrder`；内容没变时不刷新 `updatedAt` |
-| DELETE | `/lists/:id` | 删除清单：其下待办移到默认清单（刷新 `updatedAt`）并写 `listTombstones`；返回 200 `{deleted, name, movedTodos, movedTo}`；默认清单 → 400 |
+| DELETE | `/lists/:id` | 删除清单：其下待办移到默认清单（刷新 `listUpdatedAt`，`updatedAt` 不变）并写 `listTombstones`；返回 200 `{deleted, name, movedTodos, movedTo}`；默认清单 → 400 |
 | GET | `/images/:name` | 返回图片 bytes，按扩展名识别 Content-Type |
 | POST | `/images` | multipart/form-data 上传（字段 `file`），返回 `{name}`；body 上限 32 MiB |
 | POST | `/sync` | 手动触发 pull + push；全部成功 200，部分失败 207，返回 `{pull, push, pullError?, pushError?}` |
@@ -257,6 +263,10 @@ todo 字段契约（以 `src/model.rs` 的 `TODO_FIELDS` 为准，与 PC 端模�
 别名：`dueDate` → `endTime`（仅日期补 23:59:00）；`priority`（`high`/`medium`/`low`）→ `color`
 （#EF4444 / #F59E0B / #10B981，同时给了 `color` 时以 `color` 为准）；`notes` → `description`。
 `id` / `createdAt` / `updatedAt` / `listUpdatedAt` / `seq` / `subtasks` 写入时忽略；其它未知字段或类型错误返回 400，错误信息列出允许的字段。
+排序与提醒的版本（`sortStamp` / `remindStamp`）由服务端维护，不出现在响应里，写入时给了也忽略。
+
+`updatedAt` 是标题、描述、颜色、时间、完成状态与提醒等内容的版本：`PATCH` 实际只变了 `sortOrder` / `listId`、`DELETE /lists/:id`
+移动待办时不变（它们各有自己的版本，照常同步）。
 
 `listUpdatedAt`（契约 §13）是 `listId` 自己的版本，服务端维护、只读，响应里照常返回（清单未知时不带）：`POST` 时 = 新建时刻；
 `PATCH` 带了 `listId` 且值变了（含未知 → 已知）时 = `max(now, 旧值 + 1 秒)`；`DELETE /lists/:id` 把待办移进默认清单时同样刷新。
@@ -287,7 +297,7 @@ todo 字段契约（以 `src/model.rs` 的 `TODO_FIELDS` 为准，与 PC 端模�
 * `GET /todos?listId=<n>` / `?list=<名称>` 按**有效清单**过滤：待办的 `listId` 指向一个未删除的清单时就是它，
   否则（未知 = 缺失或 null、类型不对、清单已被删除）算在默认清单 1 里；响应里的 `listId` 是存储的原值。清单不存在 → 404，
   名称重名 → 409，两个参数都给了却指向不同的清单 → 400
-* `DELETE /lists/:id`：单事务里把 `listId` 等于它的待办改到默认清单（刷新 `updatedAt` 与 `listUpdatedAt`，随同步传播），
+* `DELETE /lists/:id`：单事务里把 `listId` 等于它的待办改到默认清单（刷新 `listUpdatedAt`，随同步传播；`updatedAt` 不变），
   删清单，写清单墓碑 `deletedAt = max(now, 清单的 updatedAt)`（永不过期）；默认清单 → 400 `默认清单不能删除`
 * 收到别的设备的清单墓碑时不改写待办（读侧兜底显示在默认清单）
 

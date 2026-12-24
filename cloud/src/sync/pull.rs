@@ -190,11 +190,12 @@ pub(crate) fn fetch_and_merge(ctx: &SyncCtx, force_full: bool) -> anyhow::Result
             ctx.request_image_mirror();
             info!(
                 target: "minitodo_cloud::pull",
-                "merged remote: todos +{} -{}, subtasks +{} -{}, tombstones +{}, lists +{} -{}, list tombstones +{}, skipped {}{}{}",
+                "merged remote: todos +{} -{}, subtasks +{} -{}, order / reminder {}, tombstones +{}, lists +{} -{}, list tombstones +{}, skipped {}{}{}",
                 stats.todos_upserted,
                 stats.todos_deleted,
                 stats.subtasks_upserted,
                 stats.subtasks_deleted,
+                stats.fields_adopted,
                 stats.tombstones_applied,
                 stats.lists_upserted,
                 stats.lists_deleted,

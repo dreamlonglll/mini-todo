@@ -1746,6 +1746,7 @@ async fn type_errors_name_every_bad_field() {
     let fx = fixture();
     let t = create_todo(&fx, json!({"title": "x"})).await;
     let id = todo_id_path(&t);
+    let stored = stored_todo(&fx, &id);
     mark_clean(&fx);
     let (status, _, body) = send(
         &fx.router,
@@ -1767,13 +1768,7 @@ async fn type_errors_name_every_bad_field() {
         .unwrap()
         .contains("YYYY-MM-DD HH:MM:SS"));
     assert!(!is_dirty(&fx), "失败的写入不标脏");
-    assert_eq!(stored_todo(&fx, &id), {
-        let mut s = t.clone();
-        let o = s.as_object_mut().unwrap();
-        o.remove("priority");
-        o.remove("seq");
-        s
-    });
+    assert_eq!(stored_todo(&fx, &id), stored);
 }
 
 #[tokio::test]
@@ -3247,7 +3242,7 @@ async fn patch_list_renames_and_bumps_only_on_change() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
-/// 契约 §5：删除清单 = 其下待办移到默认清单（刷新 updatedAt）+ 删清单 + 清单墓碑；默认清单不可删。
+/// 契约 §5：删除清单 = 其下待办移到默认清单（刷新归属版本）+ 删清单 + 清单墓碑；默认清单不可删。
 #[tokio::test]
 async fn delete_list_moves_its_todos_to_the_default_list() {
     let fx = fixture();
@@ -3272,9 +3267,9 @@ async fn delete_list_moves_its_todos_to_the_default_list() {
     for t in [&t1, &t2] {
         let stored = stored_todo(&fx, &todo_id_path(t));
         assert_eq!(stored["listId"], 1);
-        assert!(
-            stored["updatedAt"].as_str().unwrap() > t["updatedAt"].as_str().unwrap(),
-            "移动要刷新 updatedAt（随同步传播）"
+        assert_eq!(
+            stored["updatedAt"], t["updatedAt"],
+            "归属按自己的版本传播：整条记录不跟着变新"
         );
         assert!(
             stored["listUpdatedAt"].as_str().unwrap() > t["listUpdatedAt"].as_str().unwrap(),
@@ -3746,4 +3741,325 @@ async fn list_writes_round_trip_through_mock_webdav() {
     )
     .await;
     assert_eq!(json_body(&raw)["name"], "工作-PC");
+}
+
+// =============================================================================
+// 字段组版本（同步契约 §3.3.1）：排序、提醒、清单各有自己的版本，动它们不把整条记录的旧内容带成"最新"
+// =============================================================================
+
+use crate::sync::mock_dav::MockDav;
+
+const T0: &str = "2026-05-01 08:00:00";
+const T1: &str = "2026-05-01 09:00:00";
+
+/// PC 写的待办 1（在清单 5 里，带子任务 11）。每天 09:30 的重复提醒。
+fn pc_group_todo(title: &str, updated_at: &str, notify_at: &str) -> Value {
+    json!({
+        "id": 1, "title": title, "description": null, "color": "#10B981", "quadrant": 4,
+        "notifyAt": notify_at, "notifyBefore": 0, "notified": false, "completed": false,
+        "sortOrder": 3, "startTime": null, "endTime": null,
+        "createdAt": T0, "updatedAt": updated_at,
+        "repeatEnabled": true, "repeatType": "daily", "repeatInterval": 1,
+        "repeatWeekdays": null, "repeatMonthDay": null,
+        "listId": 5, "listUpdatedAt": T0,
+        "sortStamp": format!("{T0}|3"),
+        "remindStamp": format!("{T0}|{notify_at}|0|0|1|daily|1||"),
+        "subtasks": [{
+            "id": 11, "parentId": 1, "title": format!("{title}-子"), "content": null,
+            "completed": false, "sortOrder": 0, "createdAt": T0, "updatedAt": updated_at,
+            "sortStamp": format!("{T0}|0"),
+        }],
+    })
+}
+
+const NOTIFY_TODAY: &str = "2026-05-02 09:30:00";
+const NOTIFY_NEXT: &str = "2026-05-03 09:30:00";
+
+fn pc_group_doc(todo: Value) -> Value {
+    json!({
+        "version": "4.1", "deviceId": "pc", "updatedAt": "2026-05-01T10:00:00+08:00",
+        "todos": [todo],
+        "settings": {"isFixed": false, "windowPosition": null, "windowSize": null},
+        "images": [], "tombstones": [],
+        "todoLists": [
+            {"id": 1, "name": "待办清单", "sortOrder": 0, "createdAt": "2000-01-01 00:00:00", "updatedAt": "2000-01-01 00:00:00"},
+            {"id": 5, "name": "工作", "sortOrder": 1, "createdAt": T0, "updatedAt": T0},
+        ],
+        "listTombstones": [],
+    })
+}
+
+async fn ok(fx: &Fixture, method: Method, uri: &str, body: Option<Value>) -> Value {
+    let (status, _, raw) = send(&fx.router, req(method, uri, body)).await;
+    assert!(
+        status.is_success(),
+        "{} {}: {}",
+        uri,
+        status,
+        String::from_utf8_lossy(&raw)
+    );
+    json_body(&raw)
+}
+
+/// 已经同步过"旧"版本的云端；PC 随后上传了新标题，云端还没拉到。
+async fn cloud_behind_a_new_title(mock: &MockDav) -> Fixture {
+    let fx = fixture_with_webdav(Some(&mock.base_url));
+    mock.put_doc(&pc_group_doc(pc_group_todo("旧", T0, NOTIFY_TODAY)));
+    ok(&fx, Method::POST, "/sync/pull", None).await;
+    mock.put_doc(&pc_group_doc(pc_group_todo("新标题", T1, NOTIFY_TODAY)));
+    fx
+}
+
+/// 只动排序或清单的写入盖不掉别处刚改好的标题：云端手里还是旧标题时也一样。
+#[tokio::test]
+async fn sorting_or_moving_never_overwrites_an_unseen_title() {
+    for (what, method, uri, body, expected) in [
+        (
+            "删除清单",
+            Method::DELETE,
+            "/lists/5",
+            None,
+            json!({"listId": 1, "sortOrder": 3}),
+        ),
+        (
+            "移到别的清单",
+            Method::PATCH,
+            "/todos/1",
+            Some(json!({"listId": 1})),
+            json!({"listId": 1, "sortOrder": 3}),
+        ),
+        (
+            "改待办的排序",
+            Method::PATCH,
+            "/todos/1",
+            Some(json!({"sortOrder": 9})),
+            json!({"listId": 5, "sortOrder": 9}),
+        ),
+    ] {
+        let mock = MockDav::start();
+        let fx = cloud_behind_a_new_title(&mock).await;
+        ok(&fx, method, uri, body).await;
+        ok(&fx, Method::POST, "/sync/push", None).await;
+        let remote = mock.doc().unwrap()["todos"][0].clone();
+        assert_eq!(remote["title"], "新标题", "{}", what);
+        assert_eq!(remote["updatedAt"], T1, "{}", what);
+        assert_eq!(remote["subtasks"][0]["title"], "新标题-子", "{}", what);
+        for (field, value) in expected.as_object().unwrap() {
+            assert_eq!(&remote[field], value, "{}：{}", what, field);
+        }
+        let v = ok(&fx, Method::GET, "/todos/1", None).await;
+        assert_eq!(v["title"], "新标题", "{}", what);
+    }
+
+    let mock = MockDav::start();
+    let fx = cloud_behind_a_new_title(&mock).await;
+    let body = Some(json!({"sortOrder": 7}));
+    ok(&fx, Method::PATCH, "/subtasks/11", body).await;
+    ok(&fx, Method::POST, "/sync/push", None).await;
+    let sub = mock.doc().unwrap()["todos"][0]["subtasks"][0].clone();
+    assert_eq!(sub["title"], "新标题-子");
+    assert_eq!(sub["sortOrder"], 7);
+}
+
+/// PC 把重复提醒推进到下一次：记录版本与提醒版本都没变，只有内容往后走。云端拉到后 REST 要看到新的时间，
+/// 且不为此多推一次。
+#[tokio::test]
+async fn a_reminder_advanced_by_the_pc_is_visible_in_rest() {
+    let mock = MockDav::start();
+    let fx = fixture_with_webdav(Some(&mock.base_url));
+    mock.put_doc(&pc_group_doc(pc_group_todo("A", T0, NOTIFY_TODAY)));
+    ok(&fx, Method::POST, "/sync/pull", None).await;
+
+    let mut advanced = pc_group_todo("A", T0, NOTIFY_NEXT);
+    // 同一个设置下的推进：章上的版本不变，内容是推进后的
+    advanced["remindStamp"] = json!(format!("{T0}|{NOTIFY_NEXT}|0|0|1|daily|1||"));
+    mock.put_doc(&pc_group_doc(advanced));
+    let r = ok(&fx, Method::POST, "/sync/pull", None).await;
+    assert_eq!(r["repushScheduled"], false);
+    let v = ok(&fx, Method::GET, "/todos/1", None).await;
+    assert_eq!(v["notifyAt"], NOTIFY_NEXT);
+    assert_eq!(v["updatedAt"], T0);
+    assert!(!is_dirty(&fx));
+}
+
+/// 云端只改标题时手里的提醒还是推进前的：推送合并后留下 PC 推进过的提醒，不会倒回去再响一次。
+#[tokio::test]
+async fn editing_a_title_does_not_roll_back_an_advanced_reminder() {
+    let mock = MockDav::start();
+    let fx = fixture_with_webdav(Some(&mock.base_url));
+    mock.put_doc(&pc_group_doc(pc_group_todo("A", T0, NOTIFY_TODAY)));
+    ok(&fx, Method::POST, "/sync/pull", None).await;
+    mock.put_doc(&pc_group_doc(pc_group_todo("A", T0, NOTIFY_NEXT)));
+
+    let body = Some(json!({"title": "AI 改的"}));
+    ok(&fx, Method::PATCH, "/todos/1", body).await;
+    ok(&fx, Method::POST, "/sync/push", None).await;
+    let remote = mock.doc().unwrap()["todos"][0].clone();
+    assert_eq!(remote["title"], "AI 改的");
+    assert_eq!(remote["notifyAt"], NOTIFY_NEXT);
+}
+
+/// AI 改了提醒时间：PC 手里是推进过的旧设置（还没同步），按共享 crate 的判定采纳 AI 的；反过来 PC 之后到点
+/// 推进（版本不变）也盖不掉 AI 刚改的。
+#[tokio::test]
+async fn a_reminder_changed_through_the_api_wins_on_the_pc() {
+    use mini_todo_protocol::field_stamp::{read_stamp, resolve_remind, RemindFields, Side};
+    let mock = MockDav::start();
+    let fx = fixture_with_webdav(Some(&mock.base_url));
+    mock.put_doc(&pc_group_doc(pc_group_todo("A", T0, NOTIFY_TODAY)));
+    ok(&fx, Method::POST, "/sync/pull", None).await;
+    let before = now_local_string(fx.state.config.timezone);
+    // 比原来还早：版本先于内容，照样要胜出
+    let earlier = "2026-05-01 20:00:00";
+    let v = ok(
+        &fx,
+        Method::PATCH,
+        "/todos/1",
+        Some(json!({"notifyAt": earlier})),
+    )
+    .await;
+    ok(&fx, Method::POST, "/sync/push", None).await;
+    let remote = mock.doc().unwrap()["todos"][0].clone();
+    assert_eq!(remote["notifyAt"], earlier);
+    assert_eq!(remote["updatedAt"], v["updatedAt"]);
+    assert_eq!(remote["sortStamp"], format!("{T0}|3"), "没动排序：版本不变");
+
+    let fields = |notify_at: &str| RemindFields {
+        notify_at: Some(notify_at.into()),
+        repeat_enabled: true,
+        repeat_type: Some("daily".into()),
+        ..RemindFields::default()
+    };
+    let (ours, theirs) = (fields(NOTIFY_NEXT), fields(earlier));
+    let updated_at = remote["updatedAt"].as_str().unwrap();
+    let at = read_stamp(
+        remote["remindStamp"].as_str(),
+        &theirs.content(),
+        updated_at,
+    )
+    .unwrap();
+    assert!(at >= before, "{}", at);
+    let pc = Side {
+        updated_at: T0,
+        at: Some(T0),
+        value: &ours,
+    };
+    let ai = Side {
+        updated_at,
+        at: Some(&at),
+        value: &theirs,
+    };
+    assert!(resolve_remind(pc, ai).theirs);
+    assert!(!resolve_remind(ai, pc).theirs);
+}
+
+/// 章由服务端维护：响应里不带（客户端会整条写回来），写入时给了也忽略。原样写回什么都不刷新；动到哪组只刷新
+/// 哪组的版本，只动排序时连 `updatedAt` 都不动。
+#[tokio::test]
+async fn stamps_are_server_maintained_and_never_exposed() {
+    let fx = fixture();
+    let t = create_todo(
+        &fx,
+        json!({"title": "x", "sortOrder": 3, "sortStamp": "2099-01-01 00:00:00|3"}),
+    )
+    .await;
+    let id = todo_id_path(&t);
+    let uri = format!("/todos/{}", id);
+    let body = Some(json!({"title": "s", "sortStamp": "2099-01-01 00:00:00|0"}));
+    let s = ok(&fx, Method::POST, &format!("{}/subtasks", uri), body).await;
+    let sub_uri = format!("/subtasks/{}", s["id"]);
+    let created = t["createdAt"].as_str().unwrap();
+    let stamp = |v: &Value, key: &str| {
+        let raw = v[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("{} 缺 {}", v, key));
+        raw.split_once('|').unwrap().0.to_string()
+    };
+    let stored_sub = || -> Value {
+        let id = s["id"].to_string();
+        let row = fx.state.db.with_conn(|c| repo::get_subtask(c, &id));
+        serde_json::from_str(&row.unwrap().unwrap().data_json).unwrap()
+    };
+    let stored = stored_todo(&fx, &id);
+    assert_eq!(stored["sortStamp"], format!("{created}|3"));
+    assert_eq!(stored["remindStamp"], format!("{created}||0|0|0||1||"));
+    assert_eq!(
+        stored_sub()["sortStamp"],
+        format!("{}|0", s["createdAt"].as_str().unwrap())
+    );
+
+    let patched = ok(&fx, Method::PATCH, &uri, Some(json!({"color": "#EF4444"}))).await;
+    let sub_patched = ok(
+        &fx,
+        Method::PATCH,
+        &sub_uri,
+        Some(json!({"completed": true})),
+    )
+    .await;
+    let detail = ok(&fx, Method::GET, &uri, None).await;
+    let list = ok(&fx, Method::GET, "/todos?withSubtasks=true", None).await;
+    for v in [&t, &s, &patched, &sub_patched, &detail, &list] {
+        assert!(!v.to_string().contains("Stamp"), "响应里不带章: {}", v);
+    }
+
+    // 整条原样写回（连同伪造的章）：什么都不刷新
+    mark_clean(&fx);
+    let (before, before_sub) = (stored_todo(&fx, &id), stored_sub());
+    let mut whole = detail.clone();
+    whole["sortStamp"] = json!("2099-01-01 00:00:00|3");
+    whole["remindStamp"] = json!("2099-01-01 00:00:00|");
+    ok(&fx, Method::PATCH, &uri, Some(whole)).await;
+    let mut whole = sub_patched.clone();
+    whole["sortStamp"] = json!("2099-01-01 00:00:00|0");
+    ok(&fx, Method::PATCH, &sub_uri, Some(whole)).await;
+    assert_eq!(
+        (stored_todo(&fx, &id), stored_sub()),
+        (before.clone(), before_sub.clone())
+    );
+    assert!(!is_dirty(&fx));
+
+    // 只动排序：updatedAt 不动，照样标脏推送
+    let v = ok(&fx, Method::PATCH, &uri, Some(json!({"sortOrder": 8}))).await;
+    assert_eq!(v["updatedAt"], before["updatedAt"]);
+    let sorted = stored_todo(&fx, &id);
+    assert!(stamp(&sorted, "sortStamp") > stamp(&before, "sortStamp"));
+    assert_eq!(sorted["remindStamp"], before["remindStamp"]);
+    assert!(is_dirty(&fx));
+    mark_clean(&fx);
+    ok(&fx, Method::PATCH, &sub_uri, Some(json!({"sortOrder": 2}))).await;
+    assert_eq!(stored_sub()["updatedAt"], before_sub["updatedAt"]);
+    assert!(stamp(&stored_sub(), "sortStamp") > stamp(&before_sub, "sortStamp"));
+    assert!(is_dirty(&fx));
+
+    // 排序与清单一起动、别的没变：同样不动 updatedAt；带上别的改动才动
+    let work = create_list(&fx, json!({"name": "工作"})).await;
+    let body = json!({"sortOrder": 9, "listId": work["id"]});
+    let v = ok(&fx, Method::PATCH, &uri, Some(body)).await;
+    assert_eq!(v["updatedAt"], before["updatedAt"]);
+    assert!(v["listUpdatedAt"].as_str() > before["listUpdatedAt"].as_str());
+    let v = ok(
+        &fx,
+        Method::PATCH,
+        &uri,
+        Some(json!({"sortOrder": 1, "title": "y"})),
+    )
+    .await;
+    assert!(v["updatedAt"].as_str() > before["updatedAt"].as_str());
+
+    // 动提醒（含自动复位的 notified）：提醒版本严格递增，排序版本不动
+    let before = stored_todo(&fx, &id);
+    let body = json!({"notifyAt": local_time(60), "notified": true});
+    ok(&fx, Method::PATCH, &uri, Some(body)).await;
+    let fired = stored_todo(&fx, &id);
+    assert!(stamp(&fired, "remindStamp") > stamp(&before, "remindStamp"));
+    assert_eq!(fired["sortStamp"], before["sortStamp"]);
+    let v = ok(
+        &fx,
+        Method::PATCH,
+        &uri,
+        Some(json!({"notifyAt": local_time(120)})),
+    )
+    .await;
+    assert_eq!(v["notified"], false);
+    assert!(stamp(&stored_todo(&fx, &id), "remindStamp") > stamp(&fired, "remindStamp"));
 }

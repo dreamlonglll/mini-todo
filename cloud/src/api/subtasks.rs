@@ -3,11 +3,15 @@
 //! 写入（K6）：只接受 `title` / `content` / `completed` / `sortOrder`；`parentId` 只能等于
 //! 当前父待办（改归属 → 400：PC 合并时以外层 todo 为准，改了也没用，旧版还会让 PC 的外键
 //! 失败、整个合并回滚）；未知字段 / 类型错误 → 400。每个写操作一个事务。
+//!
+//! 排序有自己的版本（同步契约 §3.3.1）：实际只变了 `sortOrder` 时不刷新 `updatedAt`。
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use chrono_tz::Tz;
+use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
 use super::error::{ApiError, ApiJson};
@@ -15,6 +19,7 @@ use super::ids::{insert_with_fresh_id, new_id};
 use super::todos::ensure_todo_exists;
 use super::AppState;
 use crate::db::repo;
+use crate::field_groups::FieldGroups;
 use crate::model::{self, WriteMode};
 use crate::time::{bump_updated_at, deletion_time, now_local_string};
 
@@ -66,12 +71,70 @@ pub async fn create_subtask(
         .map_err(|e| ApiError::internal("create_subtask task failed", e))??;
     state.sync.request_push();
 
-    Ok((StatusCode::CREATED, Json(Value::Object(record))))
+    Ok((
+        StatusCode::CREATED,
+        Json(model::subtask_view(Value::Object(record))),
+    ))
 }
 
 // =============================================================================
 // PATCH /subtasks/:id
 // =============================================================================
+
+/// `PATCH /subtasks/:id` 的落库动作（调用方负责事务）：校验、应用补丁、刷新各版本、标脏，返回响应用的
+/// 记录；没有这条子任务时 `None`。
+pub(crate) fn patch_subtask_tx(
+    conn: &Connection,
+    id: &str,
+    body: &Value,
+    now: &str,
+    tz: Tz,
+) -> Result<Option<Value>, ApiError> {
+    let Some(row) = repo::get_subtask(conn, id)? else {
+        return Ok(None);
+    };
+    let parent_num = todo_id_num(&row.todo_id)?;
+    let patch = model::validate_subtask_input(body, WriteMode::Update, parent_num)
+        .map_err(ApiError::validation)?;
+
+    let mut base = match serde_json::from_str::<Value>(&row.data_json) {
+        Ok(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let groups = FieldGroups::of(&base, false, &row.updated_at, tz);
+    let normalized =
+        model::normalize_stored_subtask(&mut base, tz, &row.id, &row.todo_id, &row.updated_at);
+    let mut next = base.clone();
+    crate::util::merge_json_shallow(&mut next, &patch);
+
+    if normalized.semantic || next != base {
+        let mut updated_at = row.updated_at;
+        if normalized.semantic || model::changed_beyond_order_and_list(&base, &next) {
+            // 新版本严格晚于旧版本（见 time::bump_updated_at）
+            let previous = model::json_updated_at(&base).unwrap_or("");
+            updated_at = bump_updated_at(now, &[&updated_at, previous], tz);
+            next.insert("updatedAt".into(), json!(updated_at));
+        }
+        groups.restamp(&mut next, false, &updated_at, now, tz);
+        repo::upsert_subtask(
+            conn,
+            &row.id,
+            &row.todo_id,
+            &Value::Object(next.clone()).to_string(),
+            &updated_at,
+        )?;
+        repo::mark_dirty(conn)?;
+    } else if normalized.format {
+        repo::upsert_subtask(
+            conn,
+            &row.id,
+            &row.todo_id,
+            &Value::Object(next.clone()).to_string(),
+            &row.updated_at,
+        )?;
+    }
+    Ok(Some(model::subtask_view(Value::Object(next))))
+}
 
 pub async fn patch_subtask(
     State(state): State<AppState>,
@@ -86,54 +149,9 @@ pub async fn patch_subtask(
         .db
         .run_write(move |conn| -> Result<Option<Value>, ApiError> {
             let tx = conn.transaction()?;
-            let Some(row) = repo::get_subtask(&tx, &target_id)? else {
-                return Ok(None);
-            };
-            let parent_num = todo_id_num(&row.todo_id)?;
-            let patch = model::validate_subtask_input(&body, WriteMode::Update, parent_num)
-                .map_err(ApiError::validation)?;
-
-            let mut base = match serde_json::from_str::<Value>(&row.data_json) {
-                Ok(Value::Object(m)) => m,
-                _ => Map::new(),
-            };
-            let normalized = model::normalize_stored_subtask(
-                &mut base,
-                tz,
-                &row.id,
-                &row.todo_id,
-                &row.updated_at,
-            );
-            let mut next = base.clone();
-            crate::util::merge_json_shallow(&mut next, &patch);
-
-            if normalized.semantic || next != base {
-                // 新版本严格晚于旧版本（见 time::bump_updated_at）
-                let updated_at = bump_updated_at(
-                    &now,
-                    &[&row.updated_at, model::json_updated_at(&base).unwrap_or("")],
-                    tz,
-                );
-                next.insert("updatedAt".into(), json!(updated_at));
-                repo::upsert_subtask(
-                    &tx,
-                    &row.id,
-                    &row.todo_id,
-                    &Value::Object(next.clone()).to_string(),
-                    &updated_at,
-                )?;
-                repo::mark_dirty(&tx)?;
-            } else if normalized.format {
-                repo::upsert_subtask(
-                    &tx,
-                    &row.id,
-                    &row.todo_id,
-                    &Value::Object(next.clone()).to_string(),
-                    &row.updated_at,
-                )?;
-            }
+            let updated = patch_subtask_tx(&tx, &target_id, &body, &now, tz)?;
             tx.commit()?;
-            Ok(Some(Value::Object(next)))
+            Ok(updated)
         })
         .await
         .map_err(|e| ApiError::internal("patch_subtask task failed", e))??;
