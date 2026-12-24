@@ -1102,7 +1102,7 @@ fn simulate(
         .map(|&id| {
             let mut t: Todo = serde_json::from_value(todo_json(id, "最初", &time(0))).unwrap();
             t.notify_at = Some(first_notify_at.clone());
-            if id == 3 && old.is_none() {
+            if id == 3 {
                 t.repeat_enabled = true;
                 t.repeat_type = Some("daily".to_string());
                 t.repeat_interval = 1;

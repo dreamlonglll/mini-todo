@@ -292,6 +292,8 @@ PC 列只存版本时间，章在生成上传文档时按当前字段现算；cl
   不读写它们，因此导入备份、强制拉取（`SyncMode::ForcePull`）应用远端设置时也不会覆盖它们。`fence_onedrive_notice_shown` 与 `last_run_version`
   是对 `CLAUDE.md`「维护检查清单」第 1 条的**有意偏离**（前者原因见 [desktop-fences.md §3.3](./desktop-fences.md)；后者是本机状态，
   放进 `AppSettings` 会随导入备份 / 强制拉取被改写，导致升级后不弹或重复弹）。
+- 排序与提醒的版本列（`todos.sort_updated_at` / `remind_updated_at`、`subtasks.sort_updated_at`）**不是**设备本地数据：它们以章的形式
+  同步（§3.3.1），只是不进导出文件（导入的版本 = 导入时刻）。
 - 新增设备本地数据时：在本表登记，并在 `CLAUDE.md`「当前同步覆盖范围」表里标"否"。
 - 测试：`migrations::v29_fence_writes_do_not_count_as_sync_changes`（增删改收纳箱表后 `local_seq` 不变、墓碑数为 0）、
   `migrations::v30_hidden_flags_do_not_count_as_sync_changes`（写 `hidden` / `show_hidden` 不计 `local_seq`）、
