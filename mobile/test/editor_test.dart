@@ -347,6 +347,48 @@ void main() {
     expect(find.text('新建待办'), findsOneWidget);
   });
 
+  testWidgets('「添加子任务」框里键入了没添加：保存时一起建，不会丢', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(preset: NewTodoPreset(listId: 1)),
+    );
+    await tester.enterText(_field('请输入待办标题'), '发版');
+    await _scrollTo(tester, _field('添加子任务...'));
+    await tester.enterText(_field('添加子任务...'), '写发布说明');
+    await tester.tap(find.text('创建'));
+    await tester.pumpAndSettle();
+    final created = repo.todos.firstWhere((t) => t.title == '发版');
+    expect(created.subtasks.map((s) => s.title), ['写发布说明']);
+  });
+
+  testWidgets('「添加子任务」框里键入了没添加：返回要确认；没建成时文字还在', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(todoId: 2, startInEdit: true),
+    );
+    await _scrollTo(tester, _field('添加子任务...'));
+    await tester.enterText(_field('添加子任务...'), '核对数据');
+    await tester.pumpAndSettle();
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+    navigator.maybePop();
+    await tester.pumpAndSettle();
+    expect(find.text('有未保存的修改，确定放弃并关闭吗？'), findsOneWidget);
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
+
+    repo.failures['createSubtask'] = '磁盘已满';
+    await tester.tap(find.text('添加'));
+    await tester.pumpAndSettle();
+    expect(find.text('添加子任务失败：磁盘已满'), findsOneWidget);
+    expect(find.text('核对数据'), findsOneWidget);
+  });
+
   // ---- 底部的「完成任务」/「重新打开」----
 
   /// 打开这条待办的编辑态并改标题

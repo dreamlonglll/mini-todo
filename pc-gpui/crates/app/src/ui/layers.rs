@@ -250,7 +250,10 @@ impl UiLayer {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => this.resolve(false, window, cx),
-                    "enter" => this.resolve(true, window, cx),
+                    // 带修饰键的不算：编辑窗口里 Ctrl/Cmd+Enter 是「保存」，当成确认就把修改放弃了
+                    "enter" if !event.keystroke.modifiers.modified() => {
+                        this.resolve(true, window, cx)
+                    }
                     _ => return,
                 }
                 cx.stop_propagation();

@@ -171,6 +171,7 @@ class _EditorPageState extends State<EditorPage> {
     _seenSeq = _state.loadedChangeSeq;
     _title.addListener(_syncDirtyFlag);
     _desc.addListener(_syncDirtyFlag);
+    _addSubtask.addListener(_syncDirtyFlag);
     _state.addListener(_onStateChanged);
     if (_todoId != null) _load();
   }
@@ -180,6 +181,7 @@ class _EditorPageState extends State<EditorPage> {
     _state.removeListener(_onStateChanged);
     _title.removeListener(_syncDirtyFlag);
     _desc.removeListener(_syncDirtyFlag);
+    _addSubtask.removeListener(_syncDirtyFlag);
     _title.dispose();
     _desc.dispose();
     _addSubtask.dispose();
@@ -188,7 +190,7 @@ class _EditorPageState extends State<EditorPage> {
 
   void _syncDirtyFlag() {
     if (!mounted) return;
-    final dirty = !_viewMode && _dirty;
+    final dirty = _unsaved;
     if (dirty != _hasUnsavedChanges) {
       setState(() => _hasUnsavedChanges = dirty);
     }
@@ -197,7 +199,7 @@ class _EditorPageState extends State<EditorPage> {
   void _setForm(VoidCallback fn) {
     setState(() {
       fn();
-      _hasUnsavedChanges = !_viewMode && _dirty;
+      _hasUnsavedChanges = _unsaved;
     });
   }
 
@@ -233,7 +235,7 @@ class _EditorPageState extends State<EditorPage> {
       setState(() {
         _show(todo);
         _viewMode = false;
-        _hasUnsavedChanges = false;
+        _hasUnsavedChanges = _unsaved;
       });
     } catch (e) {
       if (mounted) showError(context, '加载待办失败', e);
@@ -268,7 +270,7 @@ class _EditorPageState extends State<EditorPage> {
     _fill(todo);
     _todo = todo;
     _loaded = _form();
-    _hasUnsavedChanges = !_viewMode && _dirty;
+    _hasUnsavedChanges = _unsaved;
   }
 
   void _fill(Todo todo) {
@@ -356,7 +358,15 @@ class _EditorPageState extends State<EditorPage> {
       _customBefore ? _customBeforeValue : _notifyBefore;
 
   /// 有未保存的修改（含还没建成的暂存子任务）
-  bool get _dirty => _drafts.isNotEmpty || !_form().sameAs(_loaded);
+  bool get _dirty => _hasPendingSubtasks || !_form().sameAs(_loaded);
+
+  /// 还没建成的子任务：暂存的，或「添加子任务」框里键入了还没添加的（保存时一起建）
+  bool get _hasPendingSubtasks => _drafts.isNotEmpty || _hasTypedSubtask;
+
+  bool get _hasTypedSubtask => _addSubtask.text.trim().isNotEmpty;
+
+  /// 现在返回会丢东西
+  bool get _unsaved => !_viewMode && _dirty;
 
   TodoForm _form() => TodoForm(
     title: _title.text,
@@ -453,7 +463,7 @@ class _EditorPageState extends State<EditorPage> {
       final todo = updated;
       setState(() => _enterEditState(todo, form));
     }
-    final hadPending = _drafts.isNotEmpty;
+    final hadPending = _hasPendingSubtasks;
     if (hadPending && !await _flushPending(id)) {
       await _refreshTodo();
       return null;
@@ -461,8 +471,9 @@ class _EditorPageState extends State<EditorPage> {
     return updated != null || hadPending;
   }
 
-  /// 暂存子任务按顺序逐个建：成功一个移除一个，失败即停（剩下的下次保存重试）
+  /// 暂存子任务按顺序逐个建：成功一个移除一个，失败即停（剩下的下次保存重试）。「添加子任务」框里键入了还没添加的也算一条，排在最后
   Future<bool> _flushPending(int parentId) async {
+    _stashTypedSubtask();
     for (final draft in List<DraftSubtask>.of(_drafts)) {
       try {
         final content = draft.content;
@@ -545,7 +556,7 @@ class _EditorPageState extends State<EditorPage> {
 
   Future<void> _onPop(bool didPop) async {
     if (didPop) return;
-    if (!_viewMode && _dirty) {
+    if (_unsaved) {
       final discard = await confirmDialog(
         context,
         title: '放弃修改',
@@ -592,24 +603,35 @@ class _EditorPageState extends State<EditorPage> {
     return null;
   }
 
+  /// 「添加子任务」框里的文字变成一条暂存子任务
+  void _stashTypedSubtask() {
+    final title = _addSubtask.text.trim();
+    if (title.isEmpty) return;
+    _setForm(() {
+      _drafts.add(DraftSubtask(--_draftSeq, title));
+      _addSubtask.clear();
+    });
+  }
+
   Future<void> _addSubtaskFromInput() async {
     final title = _addSubtask.text.trim();
     if (title.isEmpty) return;
     HapticFeedback.lightImpact();
     final parentId = _todoId;
     if (parentId == null) {
-      _setForm(() {
-        _drafts.add(DraftSubtask(--_draftSeq, title));
-        _addSubtask.clear();
-      });
+      _stashTypedSubtask();
       return;
     }
+    // 马上清空：正在写库时再点一次「添加」、点「保存」不会重复建
+    _addSubtask.clear();
     try {
       await _state.createSubtask(parentId, title, null);
-      _addSubtask.clear();
       await _refreshTodo();
     } catch (e) {
-      if (mounted) showError(context, '添加子任务失败', e);
+      if (!mounted) return;
+      // 没建成：文字放回输入框（这期间又键入了别的就不覆盖）
+      if (!_hasTypedSubtask) _addSubtask.text = title;
+      showError(context, '添加子任务失败', e);
     }
   }
 
@@ -837,7 +859,7 @@ class _EditorPageState extends State<EditorPage> {
     final todo = _todo;
     final actionColor = (todo?.completed ?? false) ? kWarning : kSuccess;
     return PopScope(
-      canPop: _viewMode || !_hasUnsavedChanges,
+      canPop: !_hasUnsavedChanges,
       onPopInvokedWithResult: (didPop, _) => _onPop(didPop),
       child: Scaffold(
         appBar: AppBar(

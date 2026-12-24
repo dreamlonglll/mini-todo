@@ -721,17 +721,20 @@ impl EditorWindow {
         self.description.read(cx).value(cx)
     }
 
-    /// 「保存」有东西要写：表单改过，或有还没建成的暂存子任务
+    /// 「保存」有东西要写：表单改过，或有还没建成的子任务
     fn needs_save(&self, cx: &App) -> bool {
-        self.form_values(cx) != self.loaded || !self.drafts.read(cx).items.is_empty()
+        self.form_values(cx) != self.loaded || self.has_pending_subtasks(cx)
     }
 
-    /// 关掉窗口会丢东西：除了 [`Self::needs_save`]，还有放大编辑弹窗里没「确定」的草稿、键入了还没提交的文字（「添加子任务」框、
-    /// 行内改名、日期 / 时间框）
+    /// 还没建成的子任务：暂存的，或「添加子任务」框里键入了还没回车的（保存时一起建）
+    fn has_pending_subtasks(&self, cx: &App) -> bool {
+        !self.drafts.read(cx).items.is_empty() || self.has_typed_subtask(cx)
+    }
+
+    /// 关掉窗口会丢东西：除了 [`Self::needs_save`]，还有放大编辑弹窗里没「确定」的草稿、键入了还没提交的文字（行内改名、日期 / 时间框）
     fn is_dirty(&self, cx: &App) -> bool {
         self.needs_save(cx)
             || self.desc_draft_changed(cx)
-            || !self.add_input.read(cx).value().trim().is_empty()
             || self.rename_changed(cx)
             || [&self.notify_date, &self.start_date, &self.end_date]
                 .into_iter()

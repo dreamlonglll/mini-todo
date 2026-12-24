@@ -241,36 +241,63 @@ impl EditorWindow {
     // 操作
     // ------------------------------------------------------------------
 
-    /// 添加（输入框回车 / 「添加」按钮）
-    pub(super) fn add_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 「添加子任务」框里键入了、还没回车
+    pub(super) fn has_typed_subtask(&self, cx: &App) -> bool {
+        !self.add_input.read(cx).value().trim().is_empty()
+    }
+
+    /// 取走「添加子任务」框里的文字（去首尾空白；空的不动）。马上清空：正在写库时再按一次回车、点「保存」不会重复建
+    fn take_typed_subtask(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let title = self.add_input.read(cx).value().trim().to_string();
         if title.is_empty() {
-            return;
+            return None;
         }
-        let Some(parent_id) = self.todo_id else {
+        self.add_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        Some(title)
+    }
+
+    /// 「添加子任务」框里的文字变成一条暂存子任务
+    pub(super) fn stash_typed_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(title) = self.take_typed_subtask(window, cx) {
             self.drafts.update(cx, |drafts, cx| {
                 drafts.add(title);
                 cx.notify();
             });
-            self.add_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    /// 添加（输入框回车 / 「添加」按钮）
+    pub(super) fn add_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent_id) = self.todo_id else {
+            self.stash_typed_subtask(window, cx);
+            return;
+        };
+        let Some(title) = self.take_typed_subtask(window, cx) else {
             return;
         };
         let request = CreateSubTaskRequest {
             parent_id,
-            title,
+            title: title.clone(),
             content: None,
         };
         let task = AppState::global(cx).update(cx, |state, cx| state.create_subtask(request, cx));
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(_) => {
-                    this.load_todo(Load::Refresh, window, cx);
-                    this.add_input
-                        .update(cx, |input, cx| input.set_value("", window, cx));
+                Ok(_) => this.load_todo(Load::Refresh, window, cx),
+                Err(e) => {
+                    // 没建成：文字放回输入框（这期间又键入了别的就不覆盖）
+                    if !this.has_typed_subtask(cx) {
+                        this.add_input
+                            .update(cx, |input, cx| input.set_value(title, window, cx));
+                    }
+                    message::error_with(window, cx, "添加子任务失败", &e)
                 }
-                Err(e) => message::error_with(window, cx, "添加子任务失败", &e),
             });
         })
         .detach();
@@ -644,7 +671,7 @@ impl EditorWindow {
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
-        let has_text = !self.add_input.read(cx).value().trim().is_empty();
+        let has_text = self.has_typed_subtask(cx);
         let import = self.is_edit().then(|| {
             let anchor = self.import_anchor.clone();
             div()

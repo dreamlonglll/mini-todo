@@ -40,6 +40,7 @@ use crate::ui::markdown::{
     ResizeHandle,
 };
 use crate::ui::message::{self, MessageKind};
+use crate::ui::message_box;
 use crate::util::image_ref::{self, MAX_IMAGE_BYTES};
 
 /// 多行编辑框（`Textarea` xsmall 尺寸）自带的左右内边距；外层容器的内边距要减掉它
@@ -540,15 +541,16 @@ impl MarkdownEditor {
         let subscriptions = vec![cx.subscribe_in(
             &source,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     // 粘贴 / 拖入的图片在后台保存完才插入：渲染结果要跟着刷新
                     cx.emit(MarkdownEditorEvent::Changed);
                     cx.notify();
                 }
                 InputEvent::Blur => {
-                    // 鼠标按下引起的失焦等松手再切（见 `finish_press`）；键盘 / 程序移走焦点立即切
-                    if this.editing && !this.press_pending {
+                    // 鼠标按下引起的失焦等松手再切（见 `finish_press`）；键盘 / 程序移走焦点立即切。确认框拿走的不切：它关掉时把焦点
+                    // 还给源码框，切成渲染结果的话源码框不在界面上，之后按键都没人收
+                    if this.editing && !this.press_pending && !message_box::is_open(window, cx) {
                         this.editing = false;
                         cx.notify();
                     }
@@ -622,9 +624,13 @@ impl MarkdownEditor {
     }
 
     /// 源码编辑中按下的左键松开了（框内框外都算）：焦点已经不在源码框（按下时被别处拿走）就切回渲染结果。
-    /// 在松手的捕获阶段执行，这次单击按的仍是当前这一帧的布局（点颜色 / 四象限照常生效），下一帧才换成渲染结果
+    /// 在松手的捕获阶段执行，这次单击按的仍是当前这一帧的布局（点颜色 / 四象限照常生效），下一帧才换成渲染结果。
+    /// 点的是确认框时不切（理由同失焦）
     fn finish_press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.press_pending) || !self.editing {
+        if !std::mem::take(&mut self.press_pending)
+            || !self.editing
+            || message_box::is_open(window, cx)
+        {
             return;
         }
         let focused = self

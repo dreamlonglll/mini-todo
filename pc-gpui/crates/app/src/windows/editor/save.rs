@@ -219,7 +219,7 @@ impl EditorWindow {
                 }
             }
             let has_pending = this
-                .update(cx, |this, cx| !this.drafts.read(cx).items.is_empty())
+                .update(cx, |this, cx| this.has_pending_subtasks(cx))
                 .unwrap_or(false);
             if has_pending && !Self::flush_pending(&this, id, cx).await {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -260,13 +260,17 @@ impl EditorWindow {
         .detach();
     }
 
-    /// 旧 `flushPendingSubtasks(parentId)`：按顺序逐个创建，成功一个移除一个，失败即停（剩下的下次保存重试）
+    /// 旧 `flushPendingSubtasks(parentId)`：按顺序逐个创建，成功一个移除一个，失败即停（剩下的下次保存重试）。
+    /// 「添加子任务」框里键入了还没回车的也算一条，排在最后
     async fn flush_pending(
         this: &WeakEntity<Self>,
         parent_id: i64,
         cx: &mut AsyncWindowContext,
     ) -> bool {
-        let Ok(pending) = this.update(cx, |this, cx| this.drafts.read(cx).items.clone()) else {
+        let Ok(pending) = this.update_in(cx, |this, window, cx| {
+            this.stash_typed_subtask(window, cx);
+            this.drafts.read(cx).items.clone()
+        }) else {
             return false;
         };
         for draft in pending {
