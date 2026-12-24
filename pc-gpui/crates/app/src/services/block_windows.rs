@@ -7,13 +7,13 @@
 //! | 关闭（Alt+F4 / ⌘W，[`request_close`]） | 保存几何、记住隐藏、原生隐藏窗口，**不注销**（唤起、重置、轮询、吸附照常找得到它；隐藏的窗口自动不算吸附目标）；有模态子窗口时不关、把子窗口带到前台。Linux 不能程序化隐藏窗口，真的关掉（最后一个窗口关掉就退出，见 `lib.rs`） |
 //! | 托盘左键 / 单实例 / Dock（`window_mode::bring_all_to_front` → [`prepare_wake_all`]） | 清单窗口全部显示：还没开过窗的开窗、隐藏的清掉隐藏；日历只在「显示日历」开着时唤起（[`should_wake`]） |
 //! | 托盘「重置位置」（`window_mode::reset_all`） | 先按 [`all_keys`] 的顺序把所有清单 / 日历窗口（含没开过窗的）重置后的几何写进当前屏幕组合，再 [`prepare_wake_all`]（没开过窗的读到新布局，直接开在重置后的位置）；已开的窗口由 `window_mode` 摆好、解锁、唤起 |
-//! | 清单列表变化（`AppState::lists_revision` → [`reconcile`]） | 同步 / cloud 新建、本机没有窗口记录（`window_prefs` 没有这一行）的清单自动开窗：主显示器上找空位、380×600、未锁定、浅色、列表视图（都是没有记录时的默认值）；已删除清单的窗口关掉 |
+//! | 清单列表变化（`AppState::lists_revision` → [`reconcile`]） | 同步 / cloud 新建、本机没有窗口记录（`window_prefs` 没有这一行）的清单自动开窗：主显示器上找空位、380×600、未锁定、浅色、列表视图（都是没有记录时的默认值）；已删除清单的窗口关掉；它的子窗口里还有未保存的修改时先不关，等那个窗口关掉再关（[`close_after_edits`]） |
 //! | 「显示日历」（设置 → 常规、托盘勾选，[`set_calendar_visible`]） | 写日历窗口的隐藏属性；第一次显示且当前屏幕组合没有布局时贴默认清单窗口右侧、与它等高（`calendar_window::logic::first_rect`） |
 //!
 //! **隐藏的窗口启动时不建**（第一次显示时才建：省掉用不到的窗口资源，日历隐藏时也不去拉节假日）；建好之后关闭只是隐藏。
 //! 窗口登记：`WindowManager` 的 `WindowKind::List` / `WindowKind::Calendar`，key = core 窗口属性表的 key（`list:<id>` / `calendar`）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -30,7 +30,7 @@ use crate::state::AppState;
 use crate::windows::block::{BlockKey, DEFAULT_LIST_ID};
 use crate::windows::calendar_window::{self, CalendarWindow};
 use crate::windows::list_window::{self, ListWindow};
-use crate::windows::{WindowKind, WindowManager, WindowSpec, logical_size};
+use crate::windows::{WindowKind, WindowManager, WindowSpec, logical_size, unsaved};
 
 /// 变更计数轮询间隔（旧主窗口的 5s 轮询，现在是整个应用一个）
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -50,6 +50,8 @@ struct BlockWindows {
     /// 托盘「新增待办清单」进行中：给新清单找好的位置（光标所在显示器上的空位）。清单建好、`lists_revision` 变化后的对账
     /// 先于新建的回调执行，对账按它开窗（见 [`create_list`]）
     creating: Vec<PhysRect>,
+    /// 清单已删除、等子窗口里的修改处理完再关的清单窗口（[`close_after_edits`]）
+    closing: HashSet<i64>,
 }
 
 impl Global for BlockWindows {}
@@ -525,6 +527,25 @@ pub fn set_calendar_visible(cx: &mut App, visible: bool) {
     });
 }
 
+/// 清单 `list_id` 被别处删掉了，它的子窗口里还有没保存（或正在保存）的修改：清单窗口先留着，等那个窗口关掉再对账一次。
+/// 不把子窗口改挂到默认清单窗口：owner 与模态关系都要重建，默认清单窗口自己也可能正开着子窗口。编辑窗口的「清单」这时已经退回
+/// 默认清单（`editor::reconcile_list_choice`），存下来就在默认清单里
+fn close_after_edits(cx: &mut App, list_id: i64) {
+    let Some(waiting_for) = WindowManager::block_window(cx, BlockKey::List(list_id))
+        .and_then(|handle| unsaved::unsaved_under(cx, handle.window_id()))
+    else {
+        return;
+    };
+    if !runtime(cx).closing.insert(list_id) {
+        return;
+    }
+    log::info!("[block] 清单 #{list_id} 已删除，子窗口里有未保存的修改，等它关掉再关清单窗口");
+    WindowManager::on_closed(cx, waiting_for, move |cx| {
+        runtime(cx).closing.remove(&list_id);
+        cx.defer(reconcile);
+    });
+}
+
 /// 关掉清单 `list_id` 的窗口（清单已被删除）：先关它的模态子窗口，再注销、关窗
 fn close_list_window(cx: &mut App, list_id: i64) {
     let key = BlockKey::List(list_id);
@@ -550,10 +571,12 @@ fn close_list_window(cx: &mut App, list_id: i64) {
 pub struct ReconcilePlan {
     pub open: Vec<i64>,
     pub close: Vec<i64>,
+    /// 也要关，但子窗口里还有未保存的修改，先留着
+    pub close_later: Vec<i64>,
 }
 
 /// 清单列表（`lists`）与已开的清单窗口（`open_windows`，含原生隐藏着的）对账：
-/// - 清单已不存在的窗口关掉（默认清单永远不关）；
+/// - 清单已不存在的窗口关掉（默认清单永远不关）；它的子窗口里还有未保存的修改（`unsaved(id)`）时先留着；
 /// - 没开窗的清单：本机没有窗口记录（`hidden(id) == None`，同步 / cloud 新建的）或记录是显示中 → 开窗；记录是隐藏 → 不开。
 ///
 /// 默认清单窗口不在这里开（启动时总是开，之后只有 Linux 上会被真的关掉）
@@ -561,19 +584,24 @@ pub fn plan_reconcile(
     lists: &[i64],
     open_windows: &[i64],
     hidden: impl Fn(i64) -> Option<bool>,
+    unsaved: impl Fn(i64) -> bool,
 ) -> ReconcilePlan {
-    let close = open_windows
+    let (close_later, close) = open_windows
         .iter()
         .copied()
         .filter(|id| *id != DEFAULT_LIST_ID && !lists.contains(id))
-        .collect();
+        .partition(|id| unsaved(*id));
     let open = lists
         .iter()
         .copied()
         .filter(|id| *id != DEFAULT_LIST_ID && !open_windows.contains(id))
         .filter(|id| hidden(*id) != Some(true))
         .collect();
-    ReconcilePlan { open, close }
+    ReconcilePlan {
+        open,
+        close,
+        close_later,
+    }
 }
 
 /// 按清单列表开 / 关清单窗口（启动时、`lists_revision` 变化后）。本机刚新建的清单（有窗口记录）在托盘新建进行中时
@@ -586,12 +614,20 @@ pub fn reconcile(cx: &mut App) {
     let (plan, local) = {
         let state = AppState::global(cx).read(cx);
         let lists: Vec<i64> = state.lists.iter().map(|l| l.id).collect();
-        let plan = plan_reconcile(&lists, &open_windows, |id| {
-            let key = BlockKey::List(id);
-            state
-                .has_window_record(key)
-                .then(|| state.window_prefs(key).hidden)
-        });
+        let plan = plan_reconcile(
+            &lists,
+            &open_windows,
+            |id| {
+                let key = BlockKey::List(id);
+                state
+                    .has_window_record(key)
+                    .then(|| state.window_prefs(key).hidden)
+            },
+            |id| {
+                WindowManager::block_window(cx, BlockKey::List(id))
+                    .is_some_and(|w| unsaved::unsaved_under(cx, w.window_id()).is_some())
+            },
+        );
         let local: Vec<i64> = plan
             .open
             .iter()
@@ -602,6 +638,9 @@ pub fn reconcile(cx: &mut App) {
     };
     for id in plan.close {
         close_list_window(cx, id);
+    }
+    for id in plan.close_later {
+        close_after_edits(cx, id);
     }
     for id in plan.open {
         let placement = match runtime(cx).creating.first() {
@@ -722,24 +761,42 @@ mod tests {
             // 12：同步 / cloud 新建，本机没有窗口记录
             _ => None,
         };
-        let plan = plan_reconcile(&[1, 10, 11, 12], &[1], records);
+        let saved = |_| false;
+        let plan = plan_reconcile(&[1, 10, 11, 12], &[1], records, saved);
         assert_eq!(
             plan,
             ReconcilePlan {
                 open: vec![10, 12],
-                close: vec![]
+                ..Default::default()
             }
         );
         // 已开着的不重复开；清单被删除（同步来的墓碑 / 本机删除）的窗口关掉；默认清单永远不关也不在这里开
-        let plan = plan_reconcile(&[1, 12], &[10, 12], records);
+        let plan = plan_reconcile(&[1, 12], &[10, 12], records, saved);
+        assert_eq!(
+            plan,
+            ReconcilePlan {
+                close: vec![10],
+                ..Default::default()
+            }
+        );
+        let plan = plan_reconcile(&[], &[1], records, saved);
+        assert_eq!(plan, ReconcilePlan::default());
+    }
+
+    #[test]
+    fn a_deleted_list_with_unsaved_edits_is_closed_later() {
+        // 清单 10、11 都被别的设备删了，10 的编辑窗口里还有没保存的内容
+        let plan = plan_reconcile(&[1], &[1, 10, 11], |_| Some(false), |id| id == 10);
         assert_eq!(
             plan,
             ReconcilePlan {
                 open: vec![],
-                close: vec![10]
+                close: vec![11],
+                close_later: vec![10],
             }
         );
-        let plan = plan_reconcile(&[], &[1], records);
+        // 没删的清单不受影响
+        let plan = plan_reconcile(&[1, 10], &[1, 10], |_| Some(false), |_| true);
         assert_eq!(plan, ReconcilePlan::default());
     }
 }

@@ -251,6 +251,19 @@
 - 新窗口种类：`WindowKind` + 窗口模块的 `open()`（走 `WindowManager::open_child`）；需要截图时在 `windows/mod.rs` 的
   `DebugOpen` / `parse_debug_open` / `open_debug` 加一项并更新 `pc-gpui/scripts/README.md`。
 
+### 2.9.1 未保存的修改：只有一个检查处
+
+- 会弄丢用户输入的窗口（现在是编辑、子任务）实现 `windows::unsaved::KeepsEdits`，构造视图时 `unsaved::guard(window, cx)` 登记一次；新加这类窗口
+  照做，系统关闭请求（Alt+F4 / ⌘W）、退出、更新重启、清单被别处删除就都覆盖到了。窗口自己的 X /「取消」/ Esc 一律调 `request_close`，不要直接
+  `platform::remove_window`（保存成功后关窗除外）。
+- `edits(&self, cx)` 只看不动（清单被删时在后台问，不能打断输入），键入了还没提交的内容（日期 / 时间框、行内改名、放大编辑弹窗的草稿、
+  「添加子任务」框）也要算；`settle` 才把失焦提交的内容收进来、收起弹出层，只在用户要关窗 / 退出时调用。
+- 正在保存（`Edits::Saving`）时不关窗；退出先等它存完（最多 3 秒，超时当作没保存）。保存成功到窗口真的关掉之前不要把"正在保存"复位。
+- 会结束进程的用户操作走 `unsaved::request_quit` / `unsaved::confirm_leave`，不要直接 `db::quit_after_pending` / `cx.quit()`。确认框弹在最上面那个
+  子窗口里（被遮罩的窗口操作不了），同一时刻只问一次。GPUI 在 macOS 上没有实现 `applicationShouldTerminate:`，程序坞右键「退出」与
+  别的程序发来的退出请求拦不住。
+- 窗口马上要关时，要让用户看到的提示用 `services::notice::show`（显示在清单 / 日历窗口里），不要在快关掉的窗口里 `message::success`。
+
 ### 2.10 键盘
 
 - 键绑定的 action 先于 `on_key_down` 派发。编辑类窗口的 Esc / Ctrl+Enter 是 action（`util::editor_shortcuts`，key context

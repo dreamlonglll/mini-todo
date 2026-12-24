@@ -47,6 +47,12 @@ pub(super) struct Renaming {
     _subscription: Subscription,
 }
 
+impl Renaming {
+    pub(super) fn id(&self) -> i64 {
+        self.id
+    }
+}
+
 /// 拖拽中的子任务
 #[derive(Clone)]
 struct DraggedSubtask {
@@ -387,7 +393,15 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn commit_rename(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// 行内改名中，标题已经改了、还没提交
+    pub(super) fn rename_changed(&self, cx: &App) -> bool {
+        self.renaming.as_ref().is_some_and(|renaming| {
+            let title = renaming.input.read(cx).value();
+            !title.trim().is_empty() && title.trim() != renaming.original.trim()
+        })
+    }
+
+    pub(super) fn commit_rename(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(renaming) = self.renaming.take().filter(|r| r.id == id) else {
             return;
         };

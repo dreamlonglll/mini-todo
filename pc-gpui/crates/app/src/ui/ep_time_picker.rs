@@ -191,6 +191,11 @@ impl EpTimePicker {
         self.commit(value, window, cx);
     }
 
+    /// 输入框里的文字和当前值不一样：键入（或在面板里选）了还没提交
+    pub fn has_uncommitted_text(&self, cx: &App) -> bool {
+        self.text(cx).trim() != self.value().unwrap_or_default()
+    }
+
     /// 收起面板、提交 `value`，输入框写成规范形式
     fn commit(&mut self, value: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;

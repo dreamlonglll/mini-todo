@@ -11,7 +11,7 @@
 use chrono::{Datelike, Local, NaiveDate};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, Entity, EventEmitter, InteractiveElement as _,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
@@ -196,6 +196,11 @@ impl EpDatePicker {
         self.commit_text(window, cx);
         self.open = false;
         cx.notify();
+    }
+
+    /// 输入框里的文字和当前值不一样：键入了还没提交
+    pub fn has_uncommitted_text(&self, cx: &App) -> bool {
+        self.input.read(cx).value().trim() != self.value().unwrap_or_default()
     }
 
     /// 输入框里的文字合法则提交，清空则清掉，否则还原

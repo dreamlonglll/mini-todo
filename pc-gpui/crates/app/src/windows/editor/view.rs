@@ -21,6 +21,7 @@ use crate::ui::icon::icon;
 use crate::ui::markdown::MarkdownView;
 use crate::ui::title_bar::WindowTitleBar;
 use crate::util::datetime::{self, DateTimeKind};
+use crate::windows::unsaved::KeepsEdits as _;
 
 /// 重复设置（只读文案用）
 pub(super) struct RepeatSummary<'a> {
@@ -75,19 +76,21 @@ pub(super) fn notify_status_text(
 }
 
 impl EditorWindow {
-    /// 标题栏：h2 + [编辑]（只读时）+ 关闭（直接关窗，不确认）
+    /// 标题栏：h2 + [编辑]（只读时）+ 关闭（有未保存的修改时先确认）
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        WindowTitleBar::new("editor-title", self.header_title()).when(self.is_view_mode, |bar| {
-            bar.action(
-                EpButton::new("editor-edit")
-                    .text()
-                    .primary()
-                    .icon(EpIcon::Edit)
-                    .icon_size(14.)
-                    .label("编辑")
-                    .on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx))),
-            )
-        })
+        WindowTitleBar::new("editor-title", self.header_title())
+            .on_close(cx.listener(|this, _, window, cx| this.request_close(window, cx)))
+            .when(self.is_view_mode, |bar| {
+                bar.action(
+                    EpButton::new("editor-edit")
+                        .text()
+                        .primary()
+                        .icon(EpIcon::Edit)
+                        .icon_size(14.)
+                        .label("编辑")
+                        .on_click(cx.listener(|this, _, window, cx| this.begin_edit(window, cx))),
+                )
+            })
     }
 
     fn notify_status(&self, cx: &App) -> String {

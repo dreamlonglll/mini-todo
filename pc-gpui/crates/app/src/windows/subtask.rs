@@ -9,7 +9,8 @@
 //! 保存只提交改过的标题 / 内容（[`changes`]），没改就不写库、直接关窗。被别处删掉时保持现在显示的内容。
 //!
 //! 布局：标题栏（53 高，最大化 + 关闭）→ 内容（标题输入 + Markdown 内容，`gap 16`）→ 底部栏（右对齐 default
-//! 尺寸按钮，间距 20）。Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存（只读时无效）。
+//! 尺寸按钮，间距 20）。Esc 关闭、Ctrl/Cmd+Enter 保存（只读时无效）。有未保存的修改时，不管怎么关（X、「取消」、Esc、Alt+F4 / ⌘W）都先弹
+//! 「放弃修改」确认，退出应用也先问（`windows::unsaved`）；保存进行中不关。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use gpui_kit::{
 };
 use mini_todo_core::db::UpdateSubTaskRequest;
 
+use super::unsaved::{self, Edits, KeepsEdits};
 use super::{ChildOf, WindowKind, WindowManager, WindowSpec, logical_size};
 use crate::assets::EpIcon;
 use crate::db::spawn_db;
@@ -242,6 +244,7 @@ impl SubtaskWindow {
             _subscriptions: subscriptions,
         };
         this.install_image_click(cx);
+        unsaved::guard(window, cx);
         this.load(true, window, cx);
         this
     }
@@ -368,13 +371,13 @@ impl SubtaskWindow {
                     .update(cx, |state, cx| state.update_subtask(id, request, cx));
                 cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
                     let result = task.await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.saving = false;
-                        match result {
-                            Ok(_) => crate::platform::remove_window(window, cx),
-                            Err(e) => message::error_with(window, cx, "保存子任务失败", &e),
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(_) => crate::platform::remove_window(window, cx),
+                        Err(e) => {
+                            this.saving = false;
+                            message::error_with(window, cx, "保存子任务失败", &e);
+                            cx.notify();
                         }
-                        cx.notify();
                     });
                 })
                 .detach();
@@ -393,26 +396,7 @@ impl SubtaskWindow {
             cx.notify();
             return;
         }
-        if self.saving {
-            return;
-        }
-        if !self.is_view_mode() && self.values(cx) != self.loaded {
-            message_box::confirm(
-                window,
-                cx,
-                message_box::ConfirmOptions::new("放弃修改", "有未保存的修改，确定放弃并关闭吗？")
-                    .confirm_text("放弃")
-                    .cancel_text("继续编辑")
-                    .kind(message_box::BoxKind::Warning),
-                |confirmed, window, cx| {
-                    if confirmed {
-                        crate::platform::remove_window(window, cx);
-                    }
-                },
-            );
-            return;
-        }
-        crate::platform::remove_window(window, cx);
+        self.request_close(window, cx);
     }
 
     fn on_submit_action(&mut self, _: &EditorSubmit, window: &mut Window, cx: &mut Context<Self>) {
@@ -422,7 +406,7 @@ impl SubtaskWindow {
         self.handle_save(window, cx);
     }
 
-    fn render_header(&self, cx: &App) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = light();
         let control = |id: &'static str, source: EpIcon, tip: &'static str, danger: bool| {
             div()
@@ -486,10 +470,24 @@ impl SubtaskWindow {
                     )
                     .child(
                         control("subtask-close", EpIcon::Close, "关闭", true).on_click(
-                            |_: &ClickEvent, window, cx| crate::platform::remove_window(window, cx),
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.request_close(window, cx)
+                            }),
                         ),
                     ),
             )
+    }
+}
+
+impl KeepsEdits for SubtaskWindow {
+    fn edits(&self, cx: &App) -> Edits {
+        if self.saving {
+            Edits::Saving
+        } else if !self.is_view_mode() && self.values(cx) != self.loaded {
+            Edits::Unsaved
+        } else {
+            Edits::Clean
+        }
     }
 }
 
@@ -572,7 +570,7 @@ impl Render for SubtaskWindow {
                     .icon(EpIcon::Close)
                     .icon_gap(6.)
                     .label(if view_mode { "关闭" } else { "取消" })
-                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
+                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
             )
             .when(!view_mode, |this| {
                 this.child(

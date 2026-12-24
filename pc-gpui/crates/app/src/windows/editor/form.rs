@@ -18,6 +18,7 @@ use crate::ui::ep_checkbox::EpCheckbox;
 use crate::ui::ep_switch::EpSwitch;
 use crate::ui::icon::icon;
 use crate::ui::input::EpInput;
+use crate::windows::unsaved::KeepsEdits as _;
 
 /// 日期 / 时间框宽度
 const PICKER_WIDTH: f32 = 220.;
@@ -431,7 +432,7 @@ impl EditorWindow {
                     .icon_gap(6.)
                     .icon(EpIcon::Close)
                     .label("取消")
-                    .on_click(|_, window, cx| crate::platform::remove_window(window, cx)),
+                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
             )
             .child(save)
     }

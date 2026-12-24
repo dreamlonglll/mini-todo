@@ -63,7 +63,7 @@ pub fn tooltip_text() -> &'static str {
 pub fn handle_menu(cx: &mut App, id: &str) {
     use crate::services::{block_windows, window_mode};
     use crate::windows::block::BlockKey;
-    use crate::windows::{ChildOf, WindowManager, editor, settings};
+    use crate::windows::{ChildOf, WindowManager, editor, settings, unsaved};
 
     log::info!("[tray] 菜单: {id}");
     match id {
@@ -121,7 +121,7 @@ pub fn handle_menu(cx: &mut App, id: &str) {
         }
         menu_id::QUIT => {
             log::info!("[tray] 退出");
-            crate::db::quit_after_pending(cx);
+            unsaved::request_quit(cx);
         }
         other => log::warn!("[tray] 未知菜单项: {other}"),
     }

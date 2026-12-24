@@ -66,6 +66,7 @@ src/
 │   │                 form（表单与底部栏）、save（防重入保存、暂存子任务落库）、subtasks（子任务面板、拖拽排序、
 │   │                 从文件导入）、desc_dialog（描述放大编辑：源码 / 预览分栏）
 │   ├── subtask.rs    子任务查看 / 编辑（库内子任务或新建待办的暂存子任务）
+│   ├── unsaved.rs    未保存的修改：编辑 / 子任务窗口登记（KeepsEdits + guard），关窗、退出 / 更新重启、清单被别处删除前先问
 │   ├── completed.rs  已完成（只列打开它的清单；搜索、恢复、删除）
 │   ├── changelog.rs  更新日志（升级后自动弹出：默认清单窗口为打开方、只显示升级区间；设置 → 关于：设置窗口为打开方、全部版本）
 │   ├── notification.rs  应用内通知（透明、置顶、不抢焦点；core 槽位与叠放算法）
@@ -124,7 +125,8 @@ src/
 8. **SVG 图标必须设颜色**才会绘制（`ui::icon::icon(source, size, color)` 已处理）。本地图片用 `img(PathBuf)`（`&str` 会被当成 URI）。
 9. **QuitMode::Explicit**：进程何时退出由应用自己决定 —— Windows / macOS 上关闭清单 / 日历窗口（Alt+F4、⌘W）只是隐藏
    （`block_windows::request_close`），所有窗口都关了也不退出，托盘（菜单栏图标）常驻，托盘左键 / 单实例 / Dock（`mac_menu::on_reopen`）
-   唤起所有清单窗口（`window_mode::bring_all_to_front`）；只有托盘「退出」/ ⌘Q / 应用菜单「退出」退出。Linux 没有托盘、不能程序化隐藏，
+   唤起所有清单窗口（`window_mode::bring_all_to_front`）；只有托盘「退出」/ ⌘Q / 应用菜单「退出」退出（`windows::unsaved::request_quit`：
+   有未保存的修改时先问，再等写库完成后退出）。Linux 没有托盘、不能程序化隐藏，
    关窗是真的关，最后一个窗口关闭时退出（`lib.rs`）。
 10. **键盘**：键绑定的 action 先于 `on_key_down` 派发；编辑类窗口的 Esc / Ctrl+Enter 是 action，弹层打开时由窗口自己先收起弹层
     （`any_popup_open` / `close_popups`），控件自身的 Esc 处理只在没有绑定的窗口里生效。带 key context 的绑定要焦点在元素树里才派发：
@@ -192,7 +194,7 @@ cx.observe(&state, |_, _, cx| cx.notify()).detach();         // 视图跟着刷�
 | `scheduler` | 提醒调度：启动 5s 后补发错过的重复提醒，此后对齐整分钟 `run_due`；系统通知走 `notify`（macOS 经通道交给前台并等待提交结果，没有权限 / 提交失败时本次改用应用内通知），应用内通知经通道交给前台建窗（建窗失败不推进、下一分钟重试） |
 | `notify` | 系统通知：Windows Toast（AppUserModelID 与旧版一致；notify-rust）；macOS 直接调用 `UNUserNotificationCenter`（`notify/macos.rs`：归属 bundle id `com.tauri-app.mini-todo`，需从 ad-hoc 签名的 `.app` 启动；只在未决定时请求授权，到点只检查权限并等待提交结果；带默认提示音；不要再调用 GPUI 的系统通知接口，否则代理被换掉） |
 | `window_mode/` | 清单 / 日历窗口（`BlockKey`）**按窗口**的普通 / 经典固定 / 固定 + 嵌入桌面、贴边隐藏与唤起（`mod.rs` 运行时，`machine.rs` 每窗口一份的纯状态机 `ModeState`）；几何与锁定按屏幕组合持久化（`store.rs` → core `window_prefs` 的 `window_layouts`；默认清单窗口另外登记 `screen_configs`）；用户拖动松手后保存一次、系统挪窗 500ms 防抖保存；~2 秒轮询 + 系统挪窗时实时检测屏幕组合变化（400ms 防抖确认后自动迁移旧组合、登记新组合并恢复各窗口布局，切屏期屏蔽自动保存以防覆盖旧组合）；唤起所有窗口（`bring_all_to_front`）/ 重置位置（`reset_all`：全部层叠、解锁、取消隐藏，先写库再开窗）；200ms 轮询遍历所有窗口（Explorer 重启重挂、样式自愈）；集中观察 AppState 的嵌入 / 贴边 / 唤起置顶偏好；`is_shown` 给 `notice`。macOS 同一套（固定 = `setMovable:NO`，置顶 = 浮动层级，无嵌入桌面）；唤起 / 重置前先 `cx.activate(true)` |
-| `block_windows` | 清单 / 日历窗口的生命周期：启动开窗（默认清单总是显示，隐藏的不建）、关闭 = 隐藏（`request_close`，不注销）、唤起前 `prepare_wake_all`、「显示日历」（`set_calendar_visible`）、托盘「新增待办清单」（`create_list`，找空位后进入改名）、清单列表变化后对账开 / 关窗口（`reconcile` / `plan_reconcile`，同步来的新清单在主显示器找空位 `new_list_rect`）、5 秒变更轮询与检查更新 |
+| `block_windows` | 清单 / 日历窗口的生命周期：启动开窗（默认清单总是显示，隐藏的不建）、关闭 = 隐藏（`request_close`，不注销）、唤起前 `prepare_wake_all`、「显示日历」（`set_calendar_visible`）、托盘「新增待办清单」（`create_list`，找空位后进入改名）、清单列表变化后对账开 / 关窗口（`reconcile` / `plan_reconcile`，同步来的新清单在主显示器找空位 `new_list_rect`；被删清单的子窗口里还有未保存的修改时等它关掉再关）、5 秒变更轮询与检查更新 |
 | `snap` | 吸附组运行时（收纳箱 + 清单 + 日历窗口）：`register` / `unregister`、`scene`（拖动开始时快照其它显示中组员的可见矩形）、`targets`（Alt 不吸附）、`set_guides` / `clear_guides` / `edges`（目标窗口的高亮边，只通知变了的窗口）、`visible_rects` |
 | `notice` | 整个应用的提示（自动同步失败、加载待办失败、导入成功、托盘新建清单失败）：`show` / `show_from` / `show_topic` / `retract`，只在看得见的清单 / 日历窗口里挑（`pick_target`：当前激活的 → 发起操作的 → 最近激活过的 → 默认清单），都看不见时先存着（最多 3 条，同类型同文字 / 同主题去重），下次有窗口被激活后 300ms 补显示 |
 | `mac_menu` | macOS 应用菜单：Mini Todo（关于 / 设置… ⌘, / 服务 / 隐藏 ⌘H / 隐藏其他 ⌥⌘H / 全部显示 / 退出 ⌘Q）、编辑（撤销 / 重做 / 剪切 / 拷贝 / 粘贴 / 全选，动作是输入框的 `input::*`，剪切等映射系统选择器）、窗口（最小化 ⌘M / 关闭窗口 ⌘W；收纳箱是活动窗口时两者都不做）；`on_reopen`（Dock / Finder 唤起 = `window_mode::bring_all_to_front`；GPUI 只在没有可见窗口时回调）。全平台编译，只在 macOS 上由 `lib.rs` 调用 |
@@ -216,11 +218,11 @@ editor::open(cx, parent, None, EditorMode::Edit);
 |---|---|---|
 | `services::block_windows`（`start` / `show_list(cx, id)` / `create_list(cx)` / `reconcile(cx)` / `request_close`） | 清单窗口（`WindowKind::List`，key `list:<id>`） | 每个清单一个；380×600，最小 320×400，透明，自绘移动与缩放（建窗不可缩放）；系统标题：默认清单窗口固定 `Mini Todo`，其它 = 清单名；关闭 = 隐藏 |
 | `block_windows::set_calendar_visible(cx, bool)` | 日历窗口（`WindowKind::Calendar`，key `calendar`） | 单例；最小 420×480，没有布局时贴默认清单窗口右侧、等高（`calendar_window::logic::first_rect`）；系统标题 `日历`；关闭 = 关掉「显示日历」 |
-| `editor::open(cx, parent, todo_id: Option<i64>, EditorMode::{View, Edit}) -> Option<AnyWindowHandle>`、`editor::open_new(cx, parent, NewTodoPreset)` | 待办详情 / 新建 | 1080×600，可缩放；`todo_id = None` 为新建（总是编辑，「清单」下拉预选默认清单）；清单 / 日历窗口新建用 `open_new` 带预设：`NewTodoPreset::in_list(id)`（FAB / Ctrl+N / 双击空白）`.with_quadrant(q)`（双击象限，颜色同表单里点了它）`.with_start_time(..)`（日历双击某天 = 那天 00:00），预设在拍干净快照前填入，没改过按 Esc 不弹确认；表单「四象限」下有「清单」下拉；保存已有待办只提交与加载时不同的字段（core `todo_form::changes`），什么都没改就不写库、直接关窗；窗口开着时这条在别处被改了（`data_revision`）：只读详情跟着刷新、点「编辑」先重读，编辑中只刷新子任务面板、不动表单；只读详情有「所属清单」徽章；系统标题 `待办详情` / `新建待办` |
+| `editor::open(cx, parent, todo_id: Option<i64>, EditorMode::{View, Edit}) -> Option<AnyWindowHandle>`、`editor::open_new(cx, parent, NewTodoPreset)` | 待办详情 / 新建 | 1080×600，可缩放；`todo_id = None` 为新建（总是编辑，「清单」下拉预选默认清单）；清单 / 日历窗口新建用 `open_new` 带预设：`NewTodoPreset::in_list(id)`（FAB / Ctrl+N / 双击空白）`.with_quadrant(q)`（双击象限，颜色同表单里点了它）`.with_start_time(..)`（日历双击某天 = 那天 00:00），预设在拍干净快照前填入，没改过按 Esc 不弹确认；表单「四象限」下有「清单」下拉；保存已有待办只提交与加载时不同的字段（core `todo_form::changes`），什么都没改就不写库、直接关窗；窗口开着时这条在别处被改了（`data_revision`）：只读详情跟着刷新、点「编辑」先重读，编辑中只刷新子任务面板、不动表单；有未保存的修改时怎么关都先确认（`windows::unsaved`），「完成任务」/「重新打开」先保存再改完成状态；只读详情有「所属清单」徽章；系统标题 `待办详情` / `新建待办` |
 | `subtask::open(cx, parent, subtask_id, SubtaskMode::{View, Edit})`、`subtask::open_draft(cx, parent, drafts, pending_id, mode)` | 子任务 | 800×750；标题 `查看子任务` / `编辑子任务`；已落库的：只读时跟着别处的修改刷新，编辑时只提交改过的标题 / 内容；`open_draft` 直接读写新建待办窗口的 `DraftSubtasks` |
 | `completed::open(cx, parent, list_id)` | 已完成 | 460×550；只列该清单（有效清单）的已完成，恢复后回原清单 |
 | `changelog::open(cx, parent, sections, upgraded)`、`changelog::open_all(cx, parent)` | 更新日志（`WindowKind::Changelog`） | 520×600，可缩放（最小 420×400）；自绘标题栏「更新日志」、可滚动的 Markdown 只读渲染（每个版本一个标题：版本号 + 日期）、底部「知道了」，Esc 关闭；`upgraded`（升级后自动弹出，打开方默认清单窗口、不设 owner）开头说明"已更新到 x"；`open_all` 显示 `<=` 当前版本的全部段落（设置 → 关于「更新日志」：打开方是设置窗口，设置窗口显示遮罩 0.3、获得焦点时转交） |
-| `update::open(cx, parent)` | 版本更新（`WindowKind::Update`） | 单例；520×600，可缩放（最小 440×440）；点击默认清单标题栏版本红点、设置 → 关于「检查更新」或新版本徽标打开；展示新版本摘要与升级日志（优先远端 `assets/changelog.md`，失败回退到 Release 说明）；Windows 显示「前往下载」「稍后再说」「下载更新」→ 下载进度与校验 →「重启并更新」（静默升级并重启）；macOS / Linux 仅保留「稍后再说」「前往下载」 |
+| `update::open(cx, parent)` | 版本更新（`WindowKind::Update`） | 单例；520×600，可缩放（最小 440×440）；点击默认清单标题栏版本红点、设置 → 关于「检查更新」或新版本徽标打开；展示新版本摘要与升级日志（优先远端 `assets/changelog.md`，失败回退到 Release 说明）；Windows 显示「前往下载」「稍后再说」「下载更新」→ 下载进度与校验 →「重启并更新」（静默升级并重启；有未保存的修改时先问，选「继续编辑」后仍可再点）；macOS / Linux 仅保留「稍后再说」「前往下载」 |
 | `settings::open(cx, parent, SettingsTab::{General, Appearance, Data, Screen, About})` | 设置 | 680×560，不可缩放；`SettingsTab::label()` = 菜单文案。「深色主题」切的是打开它的清单 / 日历窗口；常规「显示日历」= `set_calendar_visible`（与托盘勾选同一个设备本地状态）；屏幕配置页每个组合一行，按物理顺序展示并标出主屏、支持就地重命名（留空恢复默认名），汇总保存了几个清单窗口、日历、几个收纳箱的位置与锁定数（`screen::load_layout_summaries`），删除确认写明连带删除这些布局，当前组合不能删 |
 | `notification::open(cx, NotificationContent { .. }) -> Option<AnyWindowHandle>`、`notification::close_all(cx)` | 应用内通知 | 360×132，透明、`WindowKind::PopUp`（置顶、不进任务栏）、不抢焦点；贴合系统圆角与原生外阴影，跟随默认清单窗口深浅主题，支持点击卡片查看待办详情、底栏「完成」/「知道了」快捷操作与进场淡入微滑入动效；core 槽位与叠放算法，关窗归还槽位 |
 | `fence::open(cx, fence_id)`、`fence::restore_all(cx)`、`fence::tray_create_fence / tray_toggle_fences / tray_reset_fences(cx)`、`fence::fence_key(id)` | 收纳箱 | 透明、不可缩放、不可最小化、建窗不显示（定位后再显示）；macOS 上 `kind = PopUp`（不激活应用的 NSPanel；只有双击标题改名时先 `cx.activate(true)` 再 `activate_window()`，宽限期内把 key 从清单窗口拿回来，见 `windows/fence/mod.rs` 模块文档）；登记 key `fence-{id}`；实现在 `services::fences` |
@@ -237,6 +239,7 @@ editor::open(cx, parent, None, EditorMode::Edit);
 | `block_window(cx, key)`（含原生隐藏着的）/ `default_list(cx)` / `block_key_of(cx, id)` / `all(cx, kind)` / `find(cx, kind, key)` / `kind_of(cx, id)` | 查询 |
 | `modal_child(cx, opener_id)` / `has_modal_child` / `any_block_has_modal_child(cx)` / `focus_modal_child(cx, opener_id)` | 模态关系（`any_block_has_modal_child`：任一清单 / 日历窗口开着模态子窗口时 5 秒轮询与同步后都不重拉列表，只通知开着的详情 / 子任务窗口） |
 | `forward_activation(window, cx) -> bool` | 打开方在 `cx.observe_window_activation` 里调用：有模态子窗口就把焦点交给它 |
+| `windows::unsaved::{KeepsEdits, guard, request_close, request_quit, confirm_leave, unsaved_under}` | 会弄丢用户输入的窗口：实现 `KeepsEdits`、构造视图时 `guard(window, cx)`；X / 「取消」/ Esc 调自己的 `request_close`。要退出应用调 `request_quit`，其它会结束进程的操作调 `confirm_leave(cx, Leave::.., proceed)`，不要直接 `db::quit_after_pending` |
 | `windows::modal_overlay(window, cx, alpha) -> Option<AnyElement>` | 打开方 render 的**最后一个**子元素（清单 / 日历窗口 / 已完成 / 设置 0.3，编辑窗口 0.15）；打开方要 `cx.observe_global::<WindowManager>(|_, cx| cx.notify())` |
 | `windows::centered_bounds(monitor, opener_bounds, size)` | 居中公式：`x = round(mon.x/s + (mon.w/s − W)/2)` |
 

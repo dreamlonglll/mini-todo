@@ -11,7 +11,8 @@
 //! ```
 //!
 //! 退出进程一律走 [`quit_after_pending`]：后台线程随进程退出被直接结束，正在执行的写事务来不及提交（下次打开回滚），
-//! 所以先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用跑完再 `cx.quit()`。
+//! 所以先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用跑完再 `cx.quit()`。用户点的退出先经 `windows::unsaved::request_quit`
+//! （检查有没有未保存的修改），再到这里。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,7 +96,7 @@ where
     })
 }
 
-/// 退出进程（托盘「退出」、macOS ⌘Q、Linux 关掉最后一个窗口）：先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用
+/// 退出进程（`windows::unsaved::request_quit`、Linux 关掉最后一个窗口）：先等已发起的 [`spawn_db`] / [`spawn_db_arc`] 调用
 /// 跑完（最多 [`QUIT_WAIT`]），再 `cx.quit()`。关窗时的几何 / 隐藏属性就是这样在退出前写进库的。
 /// 不等 [`spawn_io`]（WebDAV 同步等可能很久；同步是单事务，被打断下次重来）
 pub fn quit_after_pending(cx: &mut App) {

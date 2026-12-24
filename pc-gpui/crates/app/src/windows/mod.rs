@@ -16,6 +16,7 @@
 //! | `settings/` | 设置（常规 / 外观 / 数据与同步 / 屏幕配置 / 关于） |
 //! | `fence/` | 桌面收纳箱（透明；Windows 嵌入桌面层，macOS 是桌面图标层之上的不激活应用的面板） |
 //! | `gallery.rs` | 控件样例（仅调试） |
+//! | `unsaved.rs` | 未保存的修改：关窗、退出 / 更新重启、清单被别处删除之前先问（编辑、子任务窗口登记） |
 //!
 //! ## 模态子窗口（旧版 `isModalOpen` 语义）
 //!
@@ -45,6 +46,7 @@ pub mod notification;
 pub mod settings;
 pub mod snap;
 pub mod subtask;
+pub mod unsaved;
 pub mod update;
 
 use std::collections::HashMap;
@@ -254,7 +256,7 @@ pub fn open_window<V: Render>(
         options.display_id = display_id;
     }
     let handle = cx.open_window(options, move |window, cx| {
-        // 默认在 GPUI 销毁窗口前清理 AppKit 响应链。清单、日历和收纳箱在 build 中覆盖此回调。
+        // 默认在 GPUI 销毁窗口前清理 AppKit 响应链。清单、日历、收纳箱，以及编辑、子任务窗口（`unsaved::guard`）在 build 中覆盖此回调。
         #[cfg(target_os = "macos")]
         window.on_window_should_close(cx, |window, cx| {
             platform::remove_window(window, cx);
@@ -338,6 +340,10 @@ pub struct WindowManager {
     /// 打开方 → 它的模态子窗口
     modal_children: HashMap<WindowId, AnyWindowHandle>,
     on_closed: HashMap<WindowId, Vec<CloseCallback>>,
+    /// 会弄丢用户输入的窗口（[`unsaved::guard`]）
+    guards: HashMap<WindowId, unsaved::Guard>,
+    /// 退出 / 更新重启前的检查
+    leaving: unsaved::LeaveCheck,
     _closed: Option<Subscription>,
 }
 
@@ -360,6 +366,12 @@ impl WindowManager {
                 .modal_children
                 .retain(|_, child| child.window_id() != id);
             manager.modal_children.remove(&id);
+            manager.guards.remove(&id);
+            // 正在问要不要放弃修改的窗口没了（没有回答）：下次退出重新检查
+            if matches!(manager.leaving, unsaved::LeaveCheck::Asking(asking) if asking.window_id() == id)
+            {
+                manager.leaving = unsaved::LeaveCheck::Idle;
+            }
             manager.on_closed.remove(&id).unwrap_or_default()
         });
         for callback in callbacks {
@@ -555,7 +567,7 @@ impl WindowManager {
         Some(handle)
     }
 
-    /// 关闭窗口
+    /// 直接关掉窗口，不问有没有未保存的修改（用户要关走 [`unsaved::request_close`]）
     pub fn close(cx: &mut App, handle: AnyWindowHandle) {
         let _ = cx.update_window(handle, |_, window, cx| {
             platform::remove_window(window, cx);

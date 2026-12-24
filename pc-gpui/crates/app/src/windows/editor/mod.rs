@@ -12,7 +12,10 @@
 //!
 //! 只读详情点 [编辑] 原地切换（先重新读这条、重拍「加载时的值」），没有切回只读的入口。保存规则（只提交改过的字段、
 //! 新建时第二次 update 写重复设置、新建后续步骤失败时原地切成编辑该待办……）见 [`save`]。
-//! 快捷键：Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存（只读时无效），子任务窗口打开期间全部失效。
+//! 快捷键：Esc 关闭、Ctrl/Cmd+Enter 保存（只读时无效），子任务窗口打开期间全部失效。
+//!
+//! 有未保存的修改时（[`EditorWindow::is_dirty`]），不管怎么关（标题栏 X、「取消」、Esc、Alt+F4 / ⌘W）都先弹「放弃修改」确认，退出应用也先问
+//! （`windows::unsaved`）；保存进行中不关。「完成任务」/「重新打开」有修改时先存下来再改状态（[`save`]）。
 //!
 //! 窗口开着时这条待办可能在别处被改（同步、提醒到点、别的窗口）：`AppState::data_revision` 变了就重新读这一条
 //! （[`Load::Follow`]）。只读详情整个跟着刷新；编辑中只刷新子任务面板与完成状态，表单不动（不打断输入），保存时只提交改过的
@@ -49,6 +52,7 @@ use mini_todo_core::todo_form::TodoForm;
 
 use super::block::DEFAULT_LIST_ID;
 use super::subtask::{DraftSubtasks, SubtaskMode};
+use super::unsaved::{self, Edits, KeepsEdits};
 use super::{ChildOf, WindowKind, WindowManager, WindowSpec, logical_size};
 use crate::db::spawn_db;
 use crate::state::{AppState, DEFAULT_TODO_COLOR};
@@ -635,6 +639,7 @@ impl EditorWindow {
         }
         this.sync_controls(window, cx);
         this.install_image_click(cx);
+        unsaved::guard(window, cx);
         // 组件创建时先按空表单（新建：含预设）拍一次：加载完成前、新建没改过预设时按 Esc 不会误报
         this.loaded = this.form_values(cx);
 
@@ -716,9 +721,34 @@ impl EditorWindow {
         self.description.read(cx).value(cx)
     }
 
-    /// 有未保存的修改（含还没建成的暂存子任务）
-    fn is_dirty(&self, cx: &App) -> bool {
+    /// 「保存」有东西要写：表单改过，或有还没建成的暂存子任务
+    fn needs_save(&self, cx: &App) -> bool {
         self.form_values(cx) != self.loaded || !self.drafts.read(cx).items.is_empty()
+    }
+
+    /// 关掉窗口会丢东西：除了 [`Self::needs_save`]，还有放大编辑弹窗里没「确定」的草稿、键入了还没提交的文字（「添加子任务」框、
+    /// 行内改名、日期 / 时间框）
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.needs_save(cx)
+            || self.desc_draft_changed(cx)
+            || !self.add_input.read(cx).value().trim().is_empty()
+            || self.rename_changed(cx)
+            || [&self.notify_date, &self.start_date, &self.end_date]
+                .into_iter()
+                .any(|p| p.read(cx).has_uncommitted_text(cx))
+            || [&self.notify_time, &self.start_time, &self.end_time]
+                .into_iter()
+                .any(|p| p.read(cx).has_uncommitted_text(cx))
+    }
+
+    /// 日期 / 时间框里刚键入、还没失焦的内容也算进表单（面板随之收起）
+    fn commit_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for picker in [&self.notify_date, &self.start_date, &self.end_date] {
+            picker.update(cx, |p, cx| p.commit_typed(window, cx));
+        }
+        for picker in [&self.notify_time, &self.start_time, &self.end_time] {
+            picker.update(cx, |p, cx| p.commit_typed(window, cx));
+        }
     }
 
     /// 清单列表或待办变了：库里的数据变了就重新读这一条（[`Load::Follow`]）；刷新「清单」下拉的选项，选中 / 预选的清单被删除时按
@@ -1048,7 +1078,7 @@ impl EditorWindow {
             return;
         }
         if self.desc_dialog.is_some() {
-            self.close_desc_dialog(false, window, cx);
+            self.cancel_desc_dialog(window, cx);
             return;
         }
         if self.renaming.is_some() {
@@ -1061,7 +1091,7 @@ impl EditorWindow {
         if self.close_popups(window, cx) {
             return;
         }
-        self.close_with_confirm(window, cx);
+        self.request_close(window, cx);
     }
 
     fn on_submit_action(&mut self, _: &EditorSubmit, window: &mut Window, cx: &mut Context<Self>) {
@@ -1075,30 +1105,6 @@ impl EditorWindow {
             return;
         }
         self.handle_save(window, cx);
-    }
-
-    /// 旧 `closeWithConfirm()`（只有 Esc 走这里；标题栏 X、取消直接关）
-    fn close_with_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.updating_complete {
-            return;
-        }
-        if !self.is_view_mode && self.is_dirty(cx) {
-            message_box::confirm(
-                window,
-                cx,
-                message_box::ConfirmOptions::new("放弃修改", "有未保存的修改，确定放弃并关闭吗？")
-                    .confirm_text("放弃")
-                    .cancel_text("继续编辑")
-                    .kind(message_box::BoxKind::Warning),
-                |confirmed, window, cx| {
-                    if confirmed {
-                        crate::platform::remove_window(window, cx);
-                    }
-                },
-            );
-            return;
-        }
-        crate::platform::remove_window(window, cx);
     }
 
     /// 图片预览（描述渲染里点图片）
@@ -1178,6 +1184,35 @@ impl EditorWindow {
             });
         }
         cx.notify();
+    }
+}
+
+impl KeepsEdits for EditorWindow {
+    fn edits(&self, cx: &App) -> Edits {
+        if self.saving || self.updating_complete {
+            Edits::Saving
+        } else if !self.is_view_mode && self.is_dirty(cx) {
+            Edits::Unsaved
+        } else {
+            Edits::Clean
+        }
+    }
+
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 行内改名失焦就提交，关窗也算离开
+        if let Some(id) = self.renaming.as_ref().map(|r| r.id()) {
+            self.commit_rename(id, window, cx);
+        }
+        self.commit_typed(window, cx);
+        self.close_popups(window, cx);
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 子任务窗口开着（系统的关闭请求仍会发到这里）：先处理它
+        if WindowManager::focus_modal_child(cx, window.window_handle().window_id()) {
+            return;
+        }
+        unsaved::close_or_confirm(self, window, cx);
     }
 }
 

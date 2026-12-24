@@ -27,7 +27,7 @@ use gpui_kit::{
 use crate::services::window_mode;
 use crate::windows::block::BlockKey;
 use crate::windows::settings::{self, SettingsTab};
-use crate::windows::{ChildOf, WindowManager};
+use crate::windows::{ChildOf, WindowManager, unsaved};
 
 actions!(
     mini_todo_app,
@@ -52,7 +52,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Quit, cx| {
         log::info!("[app] 菜单退出");
-        crate::db::quit_after_pending(cx);
+        unsaved::request_quit(cx);
     });
     cx.on_action(|_: &Minimize, cx| with_active_window(cx, minimize_window));
     cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, close_window));
@@ -137,7 +137,7 @@ fn minimize_window(window: &mut Window, cx: &mut App) {
 }
 
 /// ⌘W：与点系统关闭按钮一样——清单 / 日历窗口 = 隐藏（保存几何、记住隐藏，`block_windows::request_close`；有模态子窗口时
-/// 不关、把子窗口带到前台）；收纳箱不能关（删除收纳箱才关窗）；其它窗口关掉
+/// 不关、把子窗口带到前台）；收纳箱不能关（删除收纳箱才关窗）；其它窗口关掉（编辑、子任务窗口有未保存的修改时先确认）
 fn close_window(window: &mut Window, cx: &mut App) {
     let id = window.window_handle().window_id();
     if let Some(key) = WindowManager::block_key_of(cx, id) {
@@ -148,7 +148,7 @@ fn close_window(window: &mut Window, cx: &mut App) {
     }
     match WindowManager::kind_of(cx, id) {
         Some(crate::windows::WindowKind::Fence) => {}
-        _ => crate::platform::remove_window(window, cx),
+        _ => unsaved::request_close(window, cx),
     }
 }
 

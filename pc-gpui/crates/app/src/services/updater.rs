@@ -26,6 +26,8 @@ use crate::services::changelog::{self, Section};
 use crate::services::update_check::{ReleaseAsset, UpdateRelease};
 use crate::state::{APP_VERSION, GITHUB_OWNER, GITHUB_REPO};
 use crate::util::version::compare_versions;
+#[cfg(windows)]
+use crate::windows::unsaved;
 
 /// 更新包下载上限（256 MiB，防止异常/恶意响应撑爆磁盘）
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -461,7 +463,7 @@ impl Updater {
         });
     }
 
-    /// 校验已下载的更新包、等待写库完成后静默升级并重启应用（仅 Windows）
+    /// 「重启并更新」（仅 Windows）：有未保存的修改时先问；选「继续编辑」时更新包仍是就绪状态，可以再点
     pub fn restart_and_install(cx: &mut App) {
         #[cfg(not(windows))]
         {
@@ -469,55 +471,63 @@ impl Updater {
         }
         #[cfg(windows)]
         {
-            let entity = Self::global(cx);
-            let staged = entity.update(cx, |this, cx| {
-                if this.phase != UpdatePhase::ReadyToInstall {
-                    return None;
-                }
-                let staged = this.staged.clone()?;
-                this.phase = UpdatePhase::Installing;
-                cx.notify();
-                Some(staged)
-            });
-
-            let Some(staged) = staged else {
-                return;
-            };
-
-            let staged_for_verify = staged.clone();
-            let verify_task = crate::db::spawn_io(cx, "update-reverify", move || {
-                verify_staged_before_launch(&staged_for_verify)
-            });
-
-            let weak = entity.downgrade();
-            cx.spawn(async move |cx| match verify_task.await {
-                Ok(()) => {
-                    let weak_err = weak.clone();
-                    cx.update(move |cx| {
-                        crate::db::wait_pending_then_quit(
-                            cx,
-                            move || spawn_windows_silent_update(&staged),
-                            move |err, cx| {
-                                log::error!("[update] 启动静默更新失败: {err}");
-                                let _ = weak_err.update(cx, |this, cx| {
-                                    this.phase = UpdatePhase::Error(err);
-                                    cx.notify();
-                                });
-                            },
-                        );
-                    });
-                }
-                Err(err) => {
-                    log::warn!("[update] 启动前复核更新包失败: {err}");
-                    let _ = weak.update(cx, |this, cx| {
-                        this.staged = None;
-                        this.phase = UpdatePhase::Error(err);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
+            if *Self::global(cx).read(cx).phase() == UpdatePhase::ReadyToInstall {
+                unsaved::confirm_leave(cx, unsaved::Leave::Update, Self::install_and_quit);
+            }
         }
+    }
+
+    /// 校验已下载的更新包、等待写库完成后静默升级并重启应用
+    #[cfg(windows)]
+    fn install_and_quit(cx: &mut App) {
+        let entity = Self::global(cx);
+        let staged = entity.update(cx, |this, cx| {
+            if this.phase != UpdatePhase::ReadyToInstall {
+                return None;
+            }
+            let staged = this.staged.clone()?;
+            this.phase = UpdatePhase::Installing;
+            cx.notify();
+            Some(staged)
+        });
+
+        let Some(staged) = staged else {
+            return;
+        };
+
+        let staged_for_verify = staged.clone();
+        let verify_task = crate::db::spawn_io(cx, "update-reverify", move || {
+            verify_staged_before_launch(&staged_for_verify)
+        });
+
+        let weak = entity.downgrade();
+        cx.spawn(async move |cx| match verify_task.await {
+            Ok(()) => {
+                let weak_err = weak.clone();
+                cx.update(move |cx| {
+                    crate::db::wait_pending_then_quit(
+                        cx,
+                        move || spawn_windows_silent_update(&staged),
+                        move |err, cx| {
+                            log::error!("[update] 启动静默更新失败: {err}");
+                            let _ = weak_err.update(cx, |this, cx| {
+                                this.phase = UpdatePhase::Error(err);
+                                cx.notify();
+                            });
+                        },
+                    );
+                });
+            }
+            Err(err) => {
+                log::warn!("[update] 启动前复核更新包失败: {err}");
+                let _ = weak.update(cx, |this, cx| {
+                    this.staged = None;
+                    this.phase = UpdatePhase::Error(err);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 
