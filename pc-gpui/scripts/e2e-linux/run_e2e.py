@@ -46,6 +46,11 @@ def fmt(d: dt.datetime) -> str:
     return d.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def future_date(days: int) -> str:
+    """今天往后 `days` 天的日期。提醒时间不能写死：过期后这条会在后面的用例里弹通知"""
+    return (now_local() + dt.timedelta(days=days)).strftime("%Y-%m-%d")
+
+
 def want(prefix: str) -> bool:
     return not ONLY or any(p.startswith(prefix) or prefix.startswith(p.partition("[")[0]) for p in ONLY)
 
@@ -422,26 +427,27 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         app.type(ed, "Hotel timed")
         app.x.scroll(ed, 350, 300, 10)
         app.shot("F07-editor-times", ed)
-        fill_date_time(app, ed, "开始日期", "2026-11-28", None)
-        fill_date_time(app, ed, "截止日期", "2026-12-01", "18:30")
-        fill_date_time(app, ed, "提醒", "2026-11-30", "09:15", label=True)
+        start, notify, end = future_date(60), future_date(62), future_date(63)
+        fill_date_time(app, ed, "开始日期", start, None)
+        fill_date_time(app, ed, "截止日期", end, "18:30")
+        fill_date_time(app, ed, "提醒", notify, "09:15", label=True)
         app.shot("F07-editor-times-filled", ed)
         ui.editor_save(app, ed, ui.EDITOR_NEW)
         r = s.one("SELECT * FROM todos WHERE title='Hotel timed'")
         check(r is not None, "Hotel timed not created")
-        check(r["start_time"] == "2026-11-28 00:00:00", f"start_time {r['start_time']!r}")
-        check(r["end_time"] == "2026-12-01 18:30:00", f"end_time {r['end_time']!r}")
-        check(r["notify_at"] == "2026-11-30 09:15:00", f"notify_at {r['notify_at']!r}")
+        check(r["start_time"] == f"{start} 00:00:00", f"start_time {r['start_time']!r}")
+        check(r["end_time"] == f"{end} 18:30:00", f"end_time {r['end_time']!r}")
+        check(r["notify_at"] == f"{notify} 09:15:00", f"notify_at {r['notify_at']!r}")
         check(is_canon(r["created_at"]) and is_canon(r["updated_at"]), f"timestamps {r}")
         # 编辑：改提醒时间 → 仍是规范格式
         ed = ui.open_detail(app, "Hotel timed")
-        app.wait_text(ed, "2026-11-30 09:15", 6, fuzzy=0.85)
+        app.wait_text(ed, f"{notify} 09:15", 6, fuzzy=0.85)
         ui.editor_click_edit(app, ed)
         app.x.scroll(ed, 350, 300, 10)
         fill_date_time(app, ed, "提醒", None, "21:05", label=True)
         ui.editor_save(app, ed)
         r2 = s.one("SELECT * FROM todos WHERE title='Hotel timed'")
-        check(r2["notify_at"] == "2026-11-30 21:05:00", f"edited notify_at {r2['notify_at']!r}")
+        check(r2["notify_at"] == f"{notify} 21:05:00", f"edited notify_at {r2['notify_at']!r}")
         check(r2["updated_at"] > r["updated_at"] and is_canon(r2["updated_at"]), f"updated_at {r2['updated_at']}")
         return f"start={r['start_time']} end={r['end_time']} notify={r['notify_at']} -> {r2['notify_at']}"
     res.run("F07 date/time pickers (typed) store canonical YYYY-MM-DD HH:MM:SS on create and edit", f07, on_fail)
@@ -522,7 +528,7 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         st = ui.open_settings(app, "数据与同步")
         app.shot("F12-settings-data", st)
         ui.settings_content_top(app, st)
-        app.click_text(st, "导出数据", 6, region=(160, 56, 520, 200))
+        app.x.click(st, *ui.settings_find(app, st, "导出数据", 0))
         ui.wait_toast(app, st, "导出成功", 10)
         check(export_zip.exists() and zipfile.is_zipfile(export_zip), "export zip missing")
         with zipfile.ZipFile(export_zip) as z:
@@ -552,7 +558,7 @@ def _local_cases(app: App, s: Session, export_zip: Path, yesterday_8: dt.datetim
         extra = s.one("SELECT id FROM todos WHERE title='Lima after export'")["id"]
         st = ui.open_settings(app, "数据与同步")
         ui.settings_content_top(app, st)
-        app.click_text(st, "导入数据", 6, region=(160, 56, 520, 200))
+        app.x.click(st, *ui.settings_find(app, st, "导入数据", 0))
         app.shot("F12-import-confirm", st)
         ui.confirm_dialog(app, st, "导入确认", "确定导入")
         app.x.wait_window_gone(ui.SETTINGS, 15)
@@ -1060,12 +1066,12 @@ def _sync_cases(kind: str, tag: str, a: Session, app: App, cloud: Cloud, ctx: di
     S(2, "title-bar sync button pushes a UI-created todo; repeat click shows 已是最新", s02)
 
     def s03():
-        due = (now_local() + dt.timedelta(days=3)).strftime("%Y-%m-%d")
+        due, notify = future_date(3), future_date(60)
         cloud.call("/sync/pull")
         out = cloud.skill("add", f"{tag} Delta skill", "--priority", "high", "--due", due)
         check(out.returncode == 0, f"skill add failed: {out.stdout} {out.stderr}")
         r = cloud.api("POST", "/todos", json={"title": f"{tag} Echo rest", "quadrant": "urgent_important",
-                                              "notifyAt": "2026-12-01T08:30"})
+                                              "notifyAt": f"{notify}T08:30"})
         check(r.ok, f"cloud POST {r.status_code} {r.text[:200]}")
         cloud.call("/sync")
         line = ui.title_sync(app)
@@ -1074,7 +1080,7 @@ def _sync_cases(kind: str, tag: str, a: Session, app: App, cloud: Cloud, ctx: di
         e = tt.get(f"{tag} Echo rest")
         check(d and e, f"cloud todos not pulled: {sorted(tt)}; {line}")
         check(d["color"].upper() == "#EF4444" and d["end_time"] == f"{due} 23:59:00", f"skill aliases: {d}")
-        check(e["quadrant"] == 1 and e["notify_at"] == "2026-12-01 08:30:00", f"REST fields: {e}")
+        check(e["quadrant"] == 1 and e["notify_at"] == f"{notify} 08:30:00", f"REST fields: {e}")
         ui.wait_main_shows(app, f"{tag} Delta skill", 10)
         ui.wait_main_shows(app, f"{tag} Echo rest", 6)
         app.shot(f"S03-{kind}-main", app.main_win())
