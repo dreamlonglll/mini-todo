@@ -73,11 +73,13 @@ pub fn deletion_time(now: &str, record_times: &[&str], tz: Tz) -> String; // == 
 ```
 
 Persisted PC settings keys (device-local, never synced): `webdav_remote_etag`, `webdav_last_modified`
-(recorded only), `webdav_synced_settings_at`, `webdav_last_sync_at`, `webdav_device_id`. Change
+(recorded only), `webdav_synced_settings_at`, `webdav_last_sync_at`, `webdav_device_id`, `webdav_images_pending`
+(some image is not confirmed on the remote yet; key absent = never checked, §3.4 "Image retry"). Change
 counters live in `sync_meta(local_seq, synced_seq)`, maintained by triggers on `todos` / `subtasks` / `todo_lists`
 (`list_tombstones`, like `tombstones`, has no trigger). Migration v31 clears `webdav_remote_etag` once.
 其他设备本地数据（屏幕配置、桌面收纳箱、`fence_onedrive_notice_shown`、`last_run_version`）见 §3.6。
-cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`, `remote_envelope`, one-shot `lists_base_reset_v1`).
+cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`, `remote_envelope`, `base_encrypted`, `passphrase_check`,
+one-shot `lists_base_reset_v1`).
 
 ### 3. Contracts
 
@@ -175,14 +177,17 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
 | 404/409 on PUT | MKCOL the parent chain once, retry. No MKCOL on every sync. |
 | New base | ETag from the PUT response → HEAD → PROPFIND Depth 0 `getetag`. If the probed size ≠ uploaded size, record no base (next sync does a full GET). Never record a base for content that was not merged. |
 | Images | Upload missing images **before** the document; list remote images with one PROPFIND Depth 1 (any namespace prefix, single- or multi-line XML); names must pass `is_safe_image_name` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `..`). The document's `images` list is the union of every side and never shrinks. PC downloads (after merging) only images that are missing locally **and still referenced** by a local todo description / subtask content (`core::todo::referenced_image_names`, the same rule as Settings "清理未引用图片"); otherwise images removed by that cleanup would come back on every sync. If the scan fails it falls back to downloading every missing listed image. cloud mirrors every listed image (it serves `GET /images/:name`). |
+| Image retry | A failed image upload never blocks the document, but once the document is uploaded nothing is locally pending any more, so the leftover must be remembered separately. cloud: `meta.dirty_images` queue. PC: one device-local flag `webdav_images_pending` (no file names — the set is recomputed from "local file exists ∧ still referenced", so vanished images cannot keep it set). **Key absent = never checked and counts as set** (versions without the flag may already have lost images): the first smart sync after the upgrade checks once and writes a definite value; ForcePull leaves it absent. Set to `true` **before** the first image PUT (a killed process or a failed document PUT leaves it set) and when the server / account changes; written with the real outcome in the same transaction as `synced_seq`. Anything not confirmed counts as left over: failed PUT, failed HEAD check, unreadable local directory (a failed PROPFIND alone does not, if every HEAD fallback answered). While it is set, a smart sync GETs unconditionally, retries, and uploads the document when an image was uploaded or found on the remote but missing from `images` — through the normal conditional PUT / 412 loop. While it is `false`, a 304 round sends nothing but the GET and does not scan the image directory. |
 | Self-heal | After merging, if the remote document lacks local records/tombstones (a server that ignores preconditions let someone overwrite us), upload again even when nothing changed locally. Same for lists / list tombstones — except a **pristine default list** (id 1, `updatedAt <= 2000-01-01 00:00:00`), which never counts on either side (PC compares a remote without `todoLists` against that seed state; cloud `is_pristine_default_list`). Also upload once when the remote's assignment of some todo is older than ours (remote `listId` missing while known locally; same time but different `listId` → the side holding the larger one) — PC `remote_assignments_stale`, cloud `remote_lacks_local_ownership`. cloud skips both comparisons for legacy documents without `tombstones`. |
 | First sync after upgrade | PC migration v31 clears `webdav_remote_etag`; cloud's `lists_base_reset_v1` drops its base once. The first GET is unconditional, so stored todos (all "unknown" after the upgrade) learn their lists right away. |
+| Passphrase (E2EE) | A base may only be used with the passphrase it was obtained with: a 304 neither downloads nor decrypts, so a PUT right after it would replace ciphertext nobody checked. When the passphrase is set, changed or removed, the base ETag is dropped — PC when saving the settings; cloud on the first sync of each process, by comparing `config.toml` with `passphrase_check` (a constant sealed with the passphrase; missing = unknown = mismatch) — and the next GET is unconditional. A remote that the current passphrase cannot open is an error: nothing is uploaded, local changes stay pending (only PC `ForcePush` may overwrite it). A plaintext remote while a passphrase is configured is uploaded again as ciphertext even when nothing changed locally (PC `format_changed`, cloud `Fetched::needs_encryption`). cloud also refuses a plaintext PUT over a base recorded as `base_encrypted`. |
 | Full GET (both) | Unconditional GET on every 10th round — cloud pull loop (`FULL_PULL_EVERY`), PC smart sync (`FULL_GET_EVERY`, process-wide counter) — and on every manual sync (cloud `/sync`, `/sync/pull`; PC `SyncMode::Smart { full: true }` from the title-bar button and Settings "立即同步"): nginx ETags have 1-second resolution and hide same-second, same-size rewrites behind 304. |
 
 #### 3.5 Force operations (PC)
 
 - `SyncMode::ForcePull` (Settings「用云端覆盖本地」, with confirmation): local := remote; deletes local-only records
   **without** tombstones; applies remote settings (device keys excluded) regardless of `settingsUpdatedAt`. Missing remote → `Err`.
+  Uploads no images, so `webdav_images_pending` stays as it was, also when absent (the next smart sync handles the leftover).
   Lists: local lists := remote (local-only lists deleted without tombstones, the default list always kept), local list tombstones
   replaced by the remote's; a remote **without** `todoLists` leaves lists and list tombstones alone. A remote todo without `listId`
   keeps the locally known assignment (both columns); a known remote assignment is copied with its version.
@@ -207,6 +212,7 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
 | settings `fence_onedrive_notice_shown` | v29 | 首次收纳时的云同步一次性提示是否已显示（Windows OneDrive；macOS 的 iCloud 提示共用这个键，键名不变） |
 | settings `last_run_version` | 3.1 更新日志（**没有迁移**，键不存在 = 没记录过） | 本机上次运行的程序版本（core `settings::LAST_RUN_VERSION_KEY`，`last_run_version` / `set_last_run_version`）：app 的更新日志弹窗据此判断"升级后第一次运行"、显示哪些版本（`services::changelog`）。每台电脑各自升级、各自弹一次，所以不同步 |
 | settings `webdav_remote_etag` / `webdav_last_modified` / `webdav_synced_settings_at` / `webdav_last_sync_at` / `webdav_device_id` | 多个版本 | 同步自身的本机状态（见 §2），WebDAV 连接配置同样不同步 |
+| settings `webdav_images_pending` | 3.3.3 之后（**没有迁移**，键不存在 = 还没核对过，按 `true` 处理） | 还有图片没能确认已在远端，之后的智能同步要补传（见 §3.4「Image retry」） |
 
 规则：
 
@@ -233,11 +239,13 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
 | Sync already running | `Err("同步正在进行中")` | waits on the async sync mutex (`SyncCtx::run_locked`) |
 | Remote document missing (404) | smart sync uploads; force pull errors | push creates it |
 | Remote not gzip / not JSON / not an object | error, nothing uploaded | pull error, cache untouched, never uploads over it |
+| Remote encrypted, passphrase missing or wrong | error, nothing uploaded (`ForcePush` overwrites) | pull and push error (`last_pull_error` / `last_push_error` name `sync_passphrase`), never uploads over it, stays `dirty` |
 | `todoLists` / `listTombstones` present but not an array (nor null) | whole document unreadable: error, nothing uploaded | same as a bad `todos` |
 | List record without integer `id` / unparseable | skipped, `recordsSkipped += 1` | non-integer `id`: skipped and counted; other fields kept verbatim (KV) |
 | One bad record | skipped, `recordsSkipped += 1`, logged | no id / not an object: skipped and counted; unknown fields: kept verbatim |
 | 412 on every attempt | `Err("同步失败：远端在连续 4 次尝试中都被其它设备同时修改，请稍后重试")` | push fails after 3 attempts, `dirty` stays set, worker retries with backoff |
 | Unsafe image name | skipped + logged | skipped + logged; API returns 400 |
+| Image upload / remote check failed | logged, sync still succeeds, `webdav_images_pending` set, retried on every later smart sync | stays in the `dirty_images` queue, push reports an error and retries with backoff |
 | REST write with unknown field / wrong type | — | 400 listing the field and allowed fields |
 
 ### 5. Good / Base / Bad Cases
@@ -264,6 +272,14 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
   `old_devices_keep_list_keys_and_their_edits_keep_the_local_list`, `upgraded_old_device_learns_list_ids_without_uploading`,
   `two_devices_creating_lists_offline_keep_both`, `force_push_and_force_pull_cover_lists`, `a_stale_copy_cannot_undo_a_move_in_either_order`,
   `a_stale_assignment_on_the_remote_is_fixed_by_one_upload`, `list_tombstones_never_expire`.
+  Image retry (`sync/tests.rs`): `a_failed_image_upload_is_retried_by_the_next_sync` (also: no extra request once nothing is left),
+  `an_image_that_keeps_failing_does_not_block_the_sync`, `retried_images_survive_a_conflicting_write`, `unknown_remote_images_count_as_pending`,
+  `an_image_already_on_the_remote_only_needs_to_be_listed`, `pending_images_that_vanished_do_not_stay_pending`,
+  `force_operations_keep_track_of_pending_images`, `an_interrupted_image_upload_is_picked_up_later`,
+  `images_missing_on_a_new_server_are_uploaded_after_a_force_pull`, `the_pending_images_flag_stays_device_local`; upgrade (key absent):
+  `images_lost_by_an_older_version_are_uploaded_after_upgrading`, `an_unchecked_device_with_nothing_missing_settles_after_one_sync`,
+  `the_first_image_check_combines_with_a_missing_or_reencrypted_remote`, `a_first_sync_sends_no_extra_requests_for_the_image_check`,
+  `a_force_pull_leaves_an_unchecked_device_unchecked`.
 - cloud `cargo test`: `sync/merge.rs` unit tests, `sync/scenario_tests.rs` on `mock_dav`
   (`MockDav::start_apache` / `start_nginx`), API integration tests incl. "no-op PATCH does not bump
   `updatedAt`". Lists: `merge.rs` list / ownership cases (`stale_ownership_never_beats_a_newer_move_in_either_order`,
@@ -271,6 +287,10 @@ cloud keeps the equivalent in `meta` (`dirty`, `base_etag`, `base_last_modified`
   `list_tombstones_take_max_and_never_expire` …), scenario tests that check two round trips settle without another push
   (`stale_cloud_ownership_yields_to_a_newer_move_after_its_repush`, `same_time_ownerships_converge_on_the_larger_list_id` …),
   `api/integration_tests.rs` (`/lists`, `list_updated_at_is_server_maintained`, `pushed_records_deserialize_into_pc_model`).
+  E2EE scenarios: `removed_passphrase_never_replaces_ciphertext_with_plaintext`,
+  `wrong_passphrase_never_reencrypts_the_remote_and_recovers_once_fixed`, `new_passphrase_converts_the_plaintext_remote_to_ciphertext`,
+  `unchanged_passphrase_keeps_the_base_across_restarts`, `restarts_while_offline_do_not_bypass_the_passphrase_check`,
+  `upgrade_without_a_passphrase_check_verifies_the_remote_once`, `known_ciphertext_base_is_never_overwritten_with_plaintext`.
 - e2e (`pc-gpui/scripts/e2e-linux/run_e2e.py`, S-suites once per server, driven through the real GPUI UI): first sync / no change,
   title-bar sync, cloud writes and aliases, deletion both ways without resurrection, two devices, monotonic versions,
   images, settings LWW + unknown top-level key preserved, force pull/push, PC + cloud concurrent writes, auto sync

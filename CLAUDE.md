@@ -260,7 +260,7 @@ mini-todo/
   （往有菜单栏的屏幕顶边藏会被 AppKit 挡回，状态回滚为显示；贴边隐藏中被 Dock / ⌘Tab 激活时按托盘左键唤起所有窗口，`window_mode::on_activated`）；
   没有"不进任务栏 / ⌘Tab"（程序坞图标与 ⌘Tab 是整个应用的），没有嵌入桌面。契约见 `.trellis/spec/backend/window-modes.md`「Scenario: macOS」
 - **多屏幕位置记忆**：每个清单 / 日历窗口按屏幕组合记住位置、尺寸（客户区物理像素）与是否固定（`window_layouts`，v31；升级时默认清单窗口继承原主窗口
-  在各组合下的记录，原来开着日历的按左 40% / 右 60% 切开）；屏幕组合 ID 单屏沿用 `1_{W}x{H}@{scale%}`，多屏纳入相对空间位置（左 / 右 / 上 / 下，容忍微小对齐偏移）与主屏标记（`{n}_{W}x{H}@{scale%}@{col},{row}[p]_…`），区分分辨率相同但左右顺序或主副屏不同的多屏环境，并支持升级后自动认领落在当前屏内的旧无序多屏记录。运行中（笔记本休眠换显示器 / 插拔外接屏）约每 2 秒与系统挪窗时实时检测屏幕组合变化，防抖确认后自动切换各清单 / 日历窗口的布局（切屏期屏蔽自动保存，不覆盖旧组合）。`screen_configs` 登记屏幕组合（设置 → 屏幕配置按物理顺序展示并标出主屏、支持就地重命名，每行汇总这个组合保存了几个清单窗口、日历、几个收纳箱的位置与锁定数；删除一个组合连带删除它下面所有清单 / 日历 / 收纳箱的布局，当前组合不能删）。
+  在各组合下的记录，原来开着日历的按左 40% / 右 60% 切开）；屏幕组合 ID 单屏沿用 `1_{W}x{H}@{scale%}`，多屏纳入相对空间位置（左 / 右 / 上 / 下，容忍微小对齐偏移）与主屏标记（`{n}_{W}x{H}@{scale%}@{col},{row}[p]_…`），区分分辨率相同但左右顺序或主副屏不同的多屏环境，并支持升级后自动认领落在当前屏内的旧无序多屏记录。运行中（笔记本休眠换显示器 / 插拔外接屏）约每 2 秒与系统挪窗时实时检测屏幕组合变化，防抖确认后自动切换各清单 / 日历窗口的布局（切屏期屏蔽自动保存，不覆盖旧组合）。Windows 上最小化着的窗口读到的客户区是 0×0：这时不保存几何、保留上次的记录；切屏时正最小化的窗口等还原时再摆到新组合的位置（`ModeState::place_when_restored`）。`screen_configs` 登记屏幕组合（设置 → 屏幕配置按物理顺序展示并标出主屏、支持就地重命名，每行汇总这个组合保存了几个清单窗口、日历、几个收纳箱的位置与锁定数；删除一个组合连带删除它下面所有清单 / 日历 / 收纳箱的布局，当前组合不能删）。
   托盘「重置位置」（`window_mode::reset_all`）：所有清单窗口（含隐藏的、没开过窗的）与日历窗口从主显示器左上（以前主窗口的重置位置）起向右下错开
   32 逻辑像素层叠（清单 380×600、日历 596×600；超出显示器从头再来），全部解锁、取消隐藏（日历只在「显示日历」开着时出现）；先把全部布局写进当前组合
   （`store::save_all`）再开没开过的窗，所以它们直接出现在重置后的位置。
@@ -538,6 +538,7 @@ mini-todo/
 | `fences` / `fence_items` / `fence_layouts` | 否 | 桌面收纳箱：路径与屏幕坐标是设备相关数据，性质同 `screen_configs`；也不进导入导出 |
 | settings `fence_onedrive_notice_shown` | 否 | 设备本地提示标记（Windows 的 OneDrive 与 macOS 的 iCloud 提示共用），有意不进 `AppSettings` / `SYNCED_SETTING_KEYS` |
 | settings `last_run_version` | 否 | 本机上次运行的程序版本（更新日志弹窗用；没有迁移，键不存在 = 没记录过），有意不进 `AppSettings` / `SYNCED_SETTING_KEYS`、不导出 |
+| settings `webdav_images_pending` | 否 | 本机待传图片标记（有图片没传完，或键不存在 = 还没核对过），有意不进 `AppSettings` / `SYNCED_SETTING_KEYS`、不导出 |
 | `sync_meta` / `migrations` | 否 | 本机状态 / 结构性表 |
 
 #### 向后兼容
@@ -705,14 +706,14 @@ services::scheduler（后台线程）
 ```
 services::sync::run_sync(cx, SyncMode)（后台线程；AppState.syncing 期间标题栏图标旋转）
   └── core sync::run(db, mode)（单同步互斥，"同步正在进行中"）
-        ├── GET sync-data（有基准 ETag 时 If-None-Match；本地有未上传变更 / 手动同步 / 每第 10 轮时无条件 GET）
+        ├── GET sync-data（有基准 ETag 时 If-None-Match；本地有未上传变更 / 有图片没传完 / 手动同步 / 每第 10 轮时无条件 GET）
         │     ├── 304 → 远端未变
         │     ├── 200 → 解析（失败直接报错）→ 单事务逐条合并（LWW + 墓碑 + 设置 LWW；清单 todoLists / listTombstones 同一事务；
         │     │         待办归属按 listUpdatedAt 字段级合并）→ 下载缺失且仍被待办 / 子任务引用的图片
         │     │         （`todo::referenced_image_names`，与「清理未引用图片」同一口径；远端 images 清单只增不减）
         │     └── 404 → 首次上传
         ├── 需要上传？（local_seq ≠ synced_seq / 设置更新 / 远端缺本地记录、墓碑、清单或清单墓碑 / 远端那一版的归属比本机旧）
-        │     ├── 先上传缺失图片（一次 PROPFIND Depth:1 列清单）
+        │     ├── 先上传缺失图片（一次 PROPFIND Depth:1 列清单）；有没传上去的就记 `webdav_images_pending`，以后每次同步都补传，直到传完
         │     └── 条件 PUT：已知 ETag 时 If-Match（去 W/），从不发 If-Unmodified-Since
         │           412 → 等 1.1s → 重新 GET → 合并 → PUT（最多 4 次）
         └── 成功：基准取 PUT 响应 ETag → HEAD → PROPFIND；记录 synced_seq；返回 SyncReport
@@ -793,6 +794,11 @@ AI / Claude Code Skill 提供 mini-todo 数据的 HTTP REST 访问能力。部�
 - **待办的清单归属**：`listId` 缺失或 `null` = 未知，只在显示 / 过滤时算默认清单，cloud 从不替它补值；`listUpdatedAt` 由服务端维护（客户端传入的忽略，
   只在 `POST`、`PATCH` 改了 `listId`、删除清单移进默认清单时刷新），合并时 `(listId, listUpdatedAt)` 做字段级 LWW（规则同上文「合并规则」第 6 条，
   采纳不改 `updatedAt`、不标脏）；合并后远端那一版的归属比本地旧 → 补传一次；上传时未知不写两个键
+- **端到端加密口令**（`sync_passphrase`，`src/sync/e2ee.rs`）：基准 ETag 只在"得到它时用的口令 = 现在配置的口令"时才能用（meta `passphrase_check`，每个进程
+  第一次同步前比对），对不上就作废基准、先全量 GET 验证；远端密文解不开（口令错 / 漏配）时拒绝推送、绝不覆盖，本地改动留着排队；配了口令而远端还是明文时
+  自动转成密文。换口令 / 关闭加密的步骤见 `cloud/README.md`
+- **提醒复位**：`PATCH` 改了 `notifyAt`，或只改 `notifyBefore` 且新的触发时刻还没到（非重复）→ `notified = false`，与 PC `todo::update` 同一条规则；body 里
+  与原值相同的 `notified` 视为整包写回带回来的，不算显式指定
 - **升级**：从不认识清单的旧版 cloud 升级后第一次启动作废一次基准 ETag（meta 标记 `lists_base_reset_v1`），保证第一次 GET 是全量并把清单合并进来
 - **短码**：`todo_seq` 表给每个 todo 分配 `C{seq}`，API 路径与 CLI 都可用；只存在于 cloud，不进同步文档
 
@@ -805,6 +811,7 @@ cloud/
 ├── src/db/                   # todos / subtasks / todo_lists / settings / meta / tombstones / list_tombstones / todo_seq；normalize.rs 修存量数据
 ├── src/sync/webdav.rs        # GET（If-None-Match）/ PUT（If-Match）/ HEAD / PROPFIND / MKCOL
 ├── src/sync/doc.rs           # sync-data 文档读写（todoLists / listTombstones；保留未知顶层键）
+├── src/sync/e2ee.rs          # 端到端加密口令与同步基准的绑定、远端密文的解开
 ├── src/sync/merge.rs         # 与 PC 一致的记录 LWW + 墓碑 + 清单 + 归属 + 设置合并
 ├── src/sync/{pull,push}.rs   # 拉取合并；写前合并 + 条件 PUT + 412 重试；图片推送
 ├── src/sync/worker.rs        # pull 轮询（每 10 轮一次无条件全量）、push 去抖 1.5s（最长 10s）、失败指数退避
