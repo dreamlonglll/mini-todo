@@ -56,15 +56,17 @@ mini-todo/
 │   │   ├── core/                           # mini-todo-core：业务核心（不依赖 GPUI / Tauri / tokio，全部阻塞函数）
 │   │   │   ├── README.md                   # 公开 API、线程约束、与旧 Tauri 命令的对照
 │   │   │   ├── src/
-│   │   │   │   ├── db/                     # 连接 / 迁移前备份（connection、backup）、迁移 v1~v31（migrations）、模型（models）、
-│   │   │   │   │                           # settings 读写助手（settings_kv）、变更计数 / 墓碑 / 合并（sync_store）、时间（time）、路径（paths）
+│   │   │   │   ├── db/                     # 连接 / 迁移前备份（connection、backup）、迁移 v1~v32（migrations）、模型（models）、
+│   │   │   │   │                           # settings 读写助手（settings_kv）、变更计数 / 墓碑 / 合并（sync_store，排序与提醒的版本在 field_groups）、
+│   │   │   │   │                           # 时间（time）、路径（paths）
 │   │   │   │   ├── services/               # webdav.rs（条件 GET/PUT、PROPFIND）、secret.rs（DPAPI）、fence_fs/（收纳箱文件层；
 │   │   │   │   │                           # Windows 走 shell.rs / sta.rs，macOS 走 mac.rs）
 │   │   │   │   ├── todo.rs / data.rs       # 待办 / 子任务 CRUD（含移到清单）、图片保存；导入导出、AppSettings 读写（唯一来源）
+│   │   │   │   ├── todo_form.rs            # 编辑表单的提交规则（与加载时的整张表单比较，只提交真的改过的字段；PC 与手机共用）
 │   │   │   │   ├── lists.rs                # 待办清单 CRUD、名称校验、删除时待办移到默认清单、有效清单兜底（effective_list_id）
 │   │   │   │   ├── window_prefs.rs         # 清单 / 日历窗口的设备本地属性（隐藏、日 / 夜、视图、展开全部、日历筛选）与按屏幕组合的布局
 │   │   │   │   ├── ids.rs                  # 新建待办 / 子任务 / 清单的 id（毫秒 × 1000 + 随机，与 cloud `api/ids.rs` 同一算法；撞主键换 id 重试）
-│   │   │   │   ├── sync/                   # sync::run(db, SyncMode) -> SyncReport（测试在 sync/tests.rs）
+│   │   │   │   ├── sync/                   # sync::run(db, SyncMode) -> SyncReport（测试在 sync/tests.rs 与 sync/tests/）
 │   │   │   │   ├── settings.rs             # 单项设置、运行时偏好、屏幕组合 ID、screen_configs
 │   │   │   │   ├── holiday.rs / reminder.rs  # 节假日（blocking）/ 提醒调度纯逻辑与通知窗口槽位、定位
 │   │   │   │   ├── window_logic.rs         # 贴边隐藏状态机、needs_reattach、lacks_tool_window_style 等纯函数
@@ -111,7 +113,7 @@ mini-todo/
 │       ├── e2e-windows/                    # Windows 端到端（真实窗口 + 真实输入 + Win32 断言；CI pc-gpui-e2e-windows.yml）
 │       └── e2e-macos/                      # macOS 端到端（CGWindowList / 截图 / Vision OCR / AX / CGEvent；CI pc-gpui-e2e-macos.yml）
 ├── shared/
-│   └── mini-todo-protocol/                 # PC 与 Cloud 共用协议 crate（ID 生成、K5 图片名/MIME、WebDAV XML/ETag、可选 E2EE）
+│   └── mini-todo-protocol/                 # PC 与 Cloud 共用协议 crate（ID 生成、K5 图片名/MIME、WebDAV XML/ETag、可选 E2EE、排序与提醒的版本判定 field_stamp）
 ├── cloud/                                  # 云端 HTTP API（独立 Rust crate，见下文）
 ├── mobile/                                 # Android 手机版（Flutter 工程 + 桥接 crate mobile/rust + cargokit，见下文）
 ├── .github/workflows/                      # release / release-mobile / cache-warm / pc-gpui-ci / pc-gpui-e2e-windows / pc-gpui-e2e-macos / cloud-ci / mobile-ci
@@ -147,6 +149,9 @@ mini-todo/
 - 链接点击走协议白名单（`util/file_link.rs`）：http/https/mailto 交给系统程序，`file:///` 在资源管理器（macOS 访达）定位（拒绝 UNC），
   其余（javascript:/data: 等）一律拦截；只读排版普通单击即打开，编辑排版下 Ctrl/Cmd+单击
 - 编辑类窗口支持 Esc 关闭（有未保存修改时确认）、Ctrl/Cmd+Enter 保存；保存有防重入
+- 保存只提交真的改过的字段（core `todo_form::changes`：与加载时的整张表单比较，没改过就不写库、直接关窗；子任务窗口同理），窗口开着期间
+  同步 / 提醒到点 / 别的窗口改了其它字段时不会被打开时的旧值盖掉。只读详情与子任务查看会跟着外部修改刷新，点「编辑」先重读最新内容；
+  编辑中只刷新子任务面板与完成状态，不动表单
 - 只读详情模式：从列表 / 四象限 / 日历 / 已完成视图点击待办默认进入（`editor::open(.., Some(id), EditorMode::View)`），
   左侧简化展示标题、Markdown 渲染描述、通知状态、优先级、所属清单，右侧子任务面板功能照常，[编辑] 按钮原地切换
 - 支持一级子任务（含 Markdown 详情、图片上传；可从 .md/.txt 文件或文件夹批量导入）
@@ -162,7 +167,7 @@ mini-todo/
   新清单排最后（`sort_order`，第一版没有调整顺序的界面）
 - 名称：去首尾空白、1~50 字、不区分大小写不重名（同步造成的重名容忍）；双击清单名就地改名（锁定中也可以；Enter / 失焦提交、Esc 放弃，
   空名 / 重名提示并恢复原名）；右键清单名「重命名 / 删除清单」（默认清单的删除置灰）。实现 `windows/list_window/name.rs`
-- 删除：确认框 `确定删除清单「X」吗？N 项待办将移到「待办清单」。` → core `lists::delete`（单事务：其下待办移到默认清单并刷新 `updated_at` /
+- 删除：确认框 `确定删除清单「X」吗？N 项待办将移到「待办清单」。` → core `lists::delete`（单事务：其下待办移到默认清单、只刷新归属的版本
   `list_updated_at`、删清单、写清单墓碑、删它的窗口记录、从日历筛选移出）→ 关掉它的窗口
 - 待办在清单间移动：编辑表单「四象限」下的「清单」下拉（新建预选打开方的清单：FAB / Ctrl+N / 双击空白 = 本清单，日历双击某天 = 筛选恰好
   只选了一个清单时是它、否则默认清单，托盘「添加待办项」= 默认清单；编辑已有待办时
@@ -216,7 +221,7 @@ mini-todo/
   - 3.0 / 4.0（没有 `todoLists`）：现有清单不动，待办写成**具体的**默认清单 1
   - 旧版本导入 4.1：`todoLists` 被忽略、`listId` 被丢弃（`import_json` 不校验 version）
 - 导入是"恢复备份"语义：导入前自动 `VACUUM INTO` 备份到 `backups/`；保留原 id；导入后消失的记录写墓碑，
-  被导入记录的 `updated_at` 刷新为当前时间（保证恢复结果在同步中胜出）
+  被导入记录的 `updated_at` 与排序、提醒的版本刷新为当前时间（保证恢复结果在同步中胜出）；这两个版本是同步用的，不写进导出文件
 
 ### WebDAV 云同步
 - 智能同步 `sync::run(db, SyncMode::Smart { full })`：先 GET 远端并逐条合并（LWW + 墓碑），本地有变化才条件 PUT；标题栏同步按钮与设置页
@@ -413,7 +418,7 @@ mini-todo/
     （没有 `logs` 子目录）（app `services::logging`，2MB 轮转；目录名 / 位置都为兼容旧版沿用）
   - 收纳箱文件：`%USERPROFILE%\MiniTodo收纳箱\<收纳箱文件夹>\`；macOS `~/MiniTodo收纳箱/<收纳箱文件夹>/`（3.0.3-pre 起，2.5.0 mac 版没有）
     （用户可见的真实文件夹，有收纳箱后才创建；不在数据目录里，卸载 / 删库都不会丢文件）
-- **迁移版本**：当前 v1~v31，通过 `pc-gpui/crates/core/src/db/migrations.rs` 的迁移表管理（`LATEST_VERSION`）；有待执行迁移时先备份，
+- **迁移版本**：当前 v1~v32，通过 `pc-gpui/crates/core/src/db/migrations.rs` 的迁移表管理（`LATEST_VERSION`）；有待执行迁移时先备份，
   迁移期间关闭外键、提交前 `foreign_key_check`；库版本比程序新时只记警告、按现状继续运行（没有降级）
   - v23：移除所有 AI Agent / 任务调度 / 工作流相关表和字段（详见迁移注释）
   - v24：新增 `webdav_last_modified` settings key
@@ -435,13 +440,15 @@ mini-todo/
     is_fixed`，随 `window_prefs` 级联删除），不接 `local_seq`；种子：`list:1` 继承原主窗口（`text_theme` / `view_mode` / 各 `screen_configs`），
     `calendar` 隐藏 = `!show_calendar`，开着日历时把各组合的矩形按左 40% / 右 60% 切给 `list:1` / `calendar`。旧版本打开 v31 库只记警告照常运行
     （按显式列 INSERT 的待办是"未知"）
+  - v32：排序与提醒各有自己的版本（可重跑）。`todos.sort_updated_at` / `todos.remind_updated_at` / `subtasks.sort_updated_at`，均为可空 TEXT，
+    NULL = 没有版本、跟着记录的 `updated_at` 走；存量行不回填，不算本地变更；作废 `webdav_remote_etag`（升级后第一次同步无条件 GET）
 
 #### 主要数据表
 
 | 表名 | 说明 |
 |------|------|
-| `todos` | 待办事项（含重复提醒字段、所属清单 `list_id` 与其版本 `list_updated_at`） |
-| `subtasks` | 子任务（标题 + Markdown 内容 + 完成态） |
+| `todos` | 待办事项（含重复提醒字段、所属清单 `list_id` 与其版本 `list_updated_at`、排序与提醒的版本 `sort_updated_at` / `remind_updated_at`） |
+| `subtasks` | 子任务（标题 + Markdown 内容 + 完成态，排序的版本 `sort_updated_at`） |
 | `todo_lists` | 待办清单（名称、顺序；参与同步，默认清单 id 1 不可删除） |
 | `settings` | 应用设置（键值对，带 `updated_at`，只经 `db::settings_kv` 写入） |
 | `screen_configs` | 屏幕配置（屏幕组合的登记，由默认清单窗口保存时写入） |
@@ -465,6 +472,10 @@ mini-todo/
 - 对已有记录写 `updated_at` 时取 `max(now, 旧值 + 1 秒)`（Rust `db::time::superseding`，SQL 片段 `SQL_SET_UPDATED_AT`），
   保证同一记录的新版本时间戳严格递增（秒级 LWW 下同秒两次编辑不丢）；参与同步的设置项按整个设置块的版本同样递增；
   删除墓碑 `deleted_at = max(now, 记录 updated_at)`；无法解析的时间在比较中视为最旧
+- **谁刷新哪个版本**（PC / cloud 一致，契约 `.trellis/spec/backend/sync-protocol.md` §3.3.1）：只看值是不是真的变了。只挪了位置（拖动、置顶、
+  只改 `sortOrder`）只刷新排序的版本；只换了清单（右键移动、删除清单、只改 `listId`）只刷新归属的版本，两者都**不刷新 `updated_at`**；
+  改提醒设置刷新提醒的版本与 `updated_at`；提醒到点的推进**什么版本都不刷新**（但照样计入 `local_seq`）；其余编辑只刷新 `updated_at`。
+  否则本机还没同步的旧标题、旧描述会跟着"变新"，盖掉别的设备刚改好的内容
 
 ### 数据导入导出与同步
 
@@ -494,7 +505,8 @@ mini-todo/
 {
   "version": "4.1", "deviceId": "…", "updatedAt": "…",        // 元信息
   "todos": [ /* Todo，嵌套 subtasks；归属已知时带 "listId": <清单 id> 与 "listUpdatedAt": "YYYY-MM-DD HH:MM:SS"
-               （缺失 / null = 未知，不等于 1；未知时两个键都不写） */ ],
+               （缺失 / null = 未知，不等于 1；未知时两个键都不写）；排序、提醒的版本是章 "sortStamp"（待办与子任务）/ "remindStamp"（待办）:
+               "<版本时间>|<盖章时的内容>"，没有版本时不写 */ ],
   "todoLists": [ { "id": 1, "name": "待办清单", "sortOrder": 0, "createdAt": "…", "updatedAt": "…" } ],  // 全部未删除清单（含 id 1）
   "listTombstones": [ { "entityId": 1731000000000123, "deletedAt": "YYYY-MM-DD HH:MM:SS" } ],          // 清单墓碑，永不过期
   "settings": { /* AppSettings */ }, "settingsUpdatedAt": "YYYY-MM-DD HH:MM:SS",
@@ -518,16 +530,20 @@ mini-todo/
 6. 待办的归属（`listId`）按 `(listId, listUpdatedAt)` 做**字段级** LWW，与记录的 `updatedAt` 无关：记录级结果照旧，结果记录存在时归属取所有可见版本
    （本地合并前的——在应用墓碑之前读出——与远端的，哪怕被墓碑压制）里最新的：未知最旧，已知没有版本次旧，有版本的按时间，一样新取较大的 `listId`；
    采纳不改 `updatedAt`、不额外上传；合并后远端那一版的归属比本机旧时补传一次；畸形记录不参与
-7. 设置：远端 `settingsUpdatedAt` 比本地同步键的 `max(updated_at)` 新才应用；`windowPosition` / `windowSize` 不从远端应用；
+7. 排序（待办与子任务的 `sortOrder`）与提醒（`notifyAt` / `notifyBefore` / `notified` / 重复规则 5 项，整组一起）各按自己的版本**字段级**合并，
+   覆盖到记录级胜出的那一份上：版本晚的胜；同一版本的提醒取推进得更远的（到点推进不换版本，靠这条传到各端）；没有版本的一边只在记录更新时按
+   `updatedAt` 算；章与内容对不上 = 旧版设备只改了字段。远端那一份更旧时补传一次。判定只在共享 crate `field_stamp`
+   （PC `db/sync_store/field_groups.rs`、cloud `src/field_groups.rs` 只做转换），完整规则见 `sync-protocol.md` §3.3.1
+8. 设置：远端 `settingsUpdatedAt` 比本地同步键的 `max(updated_at)` 新才应用；`windowPosition` / `windowSize` 不从远端应用；
    从未同步过的新设备直接采用远端设置
-8. 远端记录反序列化失败只跳过并计数（`recordsSkipped`），不当作删除；远端文档整体解析失败直接报错、不上传
+9. 远端记录反序列化失败只跳过并计数（`recordsSkipped`），不当作删除；远端文档整体解析失败直接报错、不上传
 
 #### 当前同步覆盖范围
 
 | 数据 | 是否同步 | 说明 |
 |------|---------|------|
-| `todos`（全字段） | 是 | 含重复提醒字段、`listId` / `listUpdatedAt`（归属未知时都不写） |
-| `subtasks`（全字段） | 是 | 标题 + Markdown 内容 + 完成态 |
+| `todos`（全字段） | 是 | 含重复提醒字段、`listId` / `listUpdatedAt`（归属未知时都不写）；排序与提醒的版本列在文档里是章 `sortStamp` / `remindStamp` |
+| `subtasks`（全字段） | 是 | 标题 + Markdown 内容 + 完成态；排序的版本同上 |
 | `tombstones` | 是 | 删除双向传播，保留 30 天 |
 | `todo_lists` | 是 | 清单名称 / 顺序，顶层 `todoLists`；默认清单 id 1 不可删除 |
 | `list_tombstones` | 是 | 独立顶层键 `listTombstones`（不进 `tombstones`，旧版本经 extra 原样带回），永不过期 |
@@ -552,6 +568,8 @@ mini-todo/
   `listTombstones` 经旧版本的 extra 原样带回，清单不丢、已删清单不复活；**≤ 2.4.x 的写入方**（没有 extra / tombstones）会抹掉清单信息，不支持混用。
   记录 id：旧版本（≤ 3.1.2 的 PC、旧 Tauri 版）新建待办 / 子任务仍走 SQLite 自增，收到大 id（新版本 / cloud 建的）后自己的序列从最大 id 往后接，
   与时间型 id 实际不会相撞；**旧设备之间**在两次同步之间各建一条仍会撞号、较旧的一条丢失（已知限制，升级到新版本即可），见 `data-compat.md` §3.2。
+  排序与提醒的版本：旧版本（≤ 3.3.3 的 PC、对应的旧 cloud / 手机）不认识章，仍会用旧内容盖掉别处的修改，也看不到新版本只挪位置 / 只推进提醒的
+  变化；所有设备都升级后才完全生效，见 `data-compat.md` §3.3。
 
 #### 维护检查清单
 
@@ -669,8 +687,10 @@ services::scheduler（后台线程）
         ├── System → 系统通知：Windows Toast 在后台线程发（失败不推进）；macOS 经通道交给前台 show_system_notification
         │     （检查权限并等待提交结果，失败时改用应用内通知，两者都失败才重试）
         ├── App → 经通道交给前台建应用内通知窗口（建窗失败不推进、下一分钟重试）
-        ├── 重复提醒：解析 notify_at（空格 / T 均可）→ 计算下一次 → 写规范格式并重置 notified = 0
-        └── 非重复：notified = 1
+        └── 推进（reminder::advance）：重新读一遍这条，notify_at 已不是投递的那一次、或已标成已提醒 → 跳过（投递期间改过，不改回去）
+              ├── 重复提醒：解析 notify_at（空格 / T 均可）→ 计算下一次 → 写规范格式
+              ├── 非重复 / 没有下一次 / 时间无法解析：notified = 1
+              └── 不刷新 updated_at 与提醒的版本，只计入 local_seq（照样上传、刷新界面）
 ```
 
 ### 待办编辑/详情流程
@@ -680,7 +700,8 @@ services::scheduler（后台线程）
   └── 点击待办 → editor::open(.., Some(id), EditorMode::View)（新建：FAB / Ctrl+N / 双击空白 → editor::open_new(.., 本清单 [+ 象限])；
        日历双击某天 → open_new(.., 筛选定的清单 + 开始时间)；托盘「添加待办项」→ None = 默认清单，直接编辑）
        └── 编辑窗口：只读详情（标题 + MD 渲染 + 通知状态 + 优先级 + 所属清单）⇄ [编辑] 原地切换表单（含「清单」下拉）
-            ├── 写操作经 AppState（create_todo / update_todo / …，后台执行、更新本地副本）
+            ├── 写操作经 AppState（create_todo / update_todo / …，后台执行、更新本地副本）；保存只提交改过的字段（core todo_form::changes），没改就直接关窗
+            ├── 观察 AppState::data_revision：查看时跟随刷新，点「编辑」先重读；编辑中只刷新子任务面板与完成状态
             └── 描述字段使用 ui::markdown_editor（源码 + 预览，值为存储形式 minitodo-image://）
 ```
 
@@ -689,7 +710,7 @@ services::scheduler（后台线程）
 ```
 编辑窗口子任务面板
   └── 查看 / 编辑 → subtask::open（已落库）/ subtask::open_draft（新建待办的暂存子任务）
-       └── ui::markdown_editor 加载 Markdown
+       └── ui::markdown_editor 加载 Markdown（已落库的查看时跟随外部修改刷新，保存只提交改过的标题 / 内容）
             └── 图片粘贴 / 拖入 → 后台 core::todo::save_image → images 目录 → Markdown 写 minitodo-image://<name>
 ```
 
@@ -697,7 +718,8 @@ services::scheduler（后台线程）
 
 - 整个应用一个 5s 轮询（`services::block_windows`）：`AppState::refresh_if_changed`（读 `todo::change_seq` = `sync_meta.local_seq`，变化时才
   `fetch_todos`，待办与清单一起拉）；子窗口关闭、同步完成也走同一个单飞 `fetch_todos`（拉取期间有本地写操作则丢弃并补拉）；任一清单 / 日历窗口
-  开着模态子窗口时后台刷新跳过（`WindowManager::any_block_has_modal_child`）。清单列表变了（`lists_revision`）→ `block_windows::reconcile`：
+  开着模态子窗口时（`WindowManager::any_block_has_modal_child`）不重拉列表，改为 `AppState::watch_changes` 只读变更计数、推进 `data_revision`
+  通知开着的详情 / 子任务窗口刷新，列表等子窗口关闭后再拉。清单列表变了（`lists_revision`）→ `block_windows::reconcile`：
   已删除清单的窗口关掉（默认清单永不关）；没开窗的清单里，本机没有窗口记录（同步 / cloud 新建）或记录是显示中的开窗——同步来的新清单在主显示器
   工作区从右上角找不与显示中的吸附组窗口重叠的空位（同新建收纳箱的算法），380×600、未锁定、浅色、列表视图
 
@@ -709,17 +731,18 @@ services::sync::run_sync(cx, SyncMode)（后台线程；AppState.syncing 期间�
         ├── GET sync-data（有基准 ETag 时 If-None-Match；本地有未上传变更 / 有图片没传完 / 手动同步 / 每第 10 轮时无条件 GET）
         │     ├── 304 → 远端未变
         │     ├── 200 → 解析（失败直接报错）→ 单事务逐条合并（LWW + 墓碑 + 设置 LWW；清单 todoLists / listTombstones 同一事务；
-        │     │         待办归属按 listUpdatedAt 字段级合并）→ 下载缺失且仍被待办 / 子任务引用的图片
+        │     │         待办归属按 listUpdatedAt、排序与提醒按各自的版本字段级合并）→ 下载缺失且仍被待办 / 子任务引用的图片
         │     │         （`todo::referenced_image_names`，与「清理未引用图片」同一口径；远端 images 清单只增不减）
         │     └── 404 → 首次上传
-        ├── 需要上传？（local_seq ≠ synced_seq / 设置更新 / 远端缺本地记录、墓碑、清单或清单墓碑 / 远端那一版的归属比本机旧）
+        ├── 需要上传？（local_seq ≠ synced_seq / 设置更新 / 远端缺本地记录、墓碑、清单或清单墓碑 / 远端那一版的归属、排序或提醒比本机旧）
         │     ├── 先上传缺失图片（一次 PROPFIND Depth:1 列清单）；有没传上去的就记 `webdav_images_pending`，以后每次同步都补传，直到传完
         │     └── 条件 PUT：已知 ETag 时 If-Match（去 W/），从不发 If-Unmodified-Since
         │           412 → 等 1.1s → 重新 GET → 合并 → PUT（最多 4 次）
         └── 成功：基准取 PUT 响应 ETag → HEAD → PROPFIND；记录 synced_seq；返回 SyncReport
-  └── AppState::apply_sync_report（本地数据变了（含清单）→ 重新拉待办与清单 → lists_revision → 开 / 关清单窗口；settings_applied → 重读设置与运行时偏好）
-SyncMode::ForcePull  让本地等于远端（删除本地独有记录 / 清单，不写墓碑；默认清单保留；远端缺 listId 时保留本地已知的归属）
-SyncMode::ForcePush  让远端等于本地（为远端独有记录 / 清单写墓碑后上传；先采纳远端已知的归属）
+  └── AppState::apply_sync_report（本地数据变了（含清单）→ 重新拉待办与清单（开着模态子窗口时先只通知详情窗口）→ lists_revision → 开 / 关清单窗口；
+        settings_applied → 重读设置与运行时偏好）
+SyncMode::ForcePull  让本地等于远端（删除本地独有记录 / 清单，不写墓碑；默认清单保留；远端缺 listId 时保留本地已知的归属；排序、提醒连同版本照搬）
+SyncMode::ForcePush  让远端等于本地（为远端独有记录 / 清单写墓碑后上传；先采纳远端已知的归属；远端会赢的排序、提醒把本机版本推到它之后）
 ```
 
 WebDAV 服务端差异（实测，见 `.trellis/spec/backend/sync-protocol.md`）：Apache mod_dav 的 `If-Unmodified-Since`
@@ -789,17 +812,20 @@ AI / Claude Code Skill 提供 mini-todo 数据的 HTTP REST 访问能力。部�
 - **清单**：`todo_lists` + `list_tombstones(entity_id, deleted_at)`（清单记录的未知字段原样保留）；同步文档顶层 `todoLists` / `listTombstones`，
   合并规则与 todo 同构、与 PC `sync_store` 一致（远端没有 `todoLists` 键时本地清单一条都不删）；默认清单 id 1 在建库与每次合并时按固定初始值补建
   （"待办清单"、`sortOrder` 0、`2000-01-01 00:00:00`），不可删除，`entityId = 1` 的清单墓碑一律忽略；**清单墓碑永不过期**；REST 写入的 `listId`
-  必须指向未删除的清单；`DELETE /lists/:id` 单事务把其下待办移到默认清单（刷新 `updatedAt` 与 `listUpdatedAt`）并写清单墓碑；`GET /todos` 的
+  必须指向未删除的清单；`DELETE /lists/:id` 单事务把其下待办移到默认清单（只刷新 `listUpdatedAt`）并写清单墓碑；`GET /todos` 的
   `listId=` / `list=` 按有效清单过滤；清单不分配短码
 - **待办的清单归属**：`listId` 缺失或 `null` = 未知，只在显示 / 过滤时算默认清单，cloud 从不替它补值；`listUpdatedAt` 由服务端维护（客户端传入的忽略，
   只在 `POST`、`PATCH` 改了 `listId`、删除清单移进默认清单时刷新），合并时 `(listId, listUpdatedAt)` 做字段级 LWW（规则同上文「合并规则」第 6 条，
   采纳不改 `updatedAt`、不标脏）；合并后远端那一版的归属比本地旧 → 补传一次；上传时未知不写两个键
+- **排序与提醒的版本**（`src/field_groups.rs`）：章 `sortStamp` / `remindStamp` 随记录存在 `data_json` 里，由服务端维护（客户端传入的忽略、不出现在
+  REST 响应里）；合并与补传规则同上文「合并规则」第 7 条。`PATCH` 实际只变了 `sortOrder` / `listId` 时不刷新 `updatedAt`
 - **端到端加密口令**（`sync_passphrase`，`src/sync/e2ee.rs`）：基准 ETag 只在"得到它时用的口令 = 现在配置的口令"时才能用（meta `passphrase_check`，每个进程
   第一次同步前比对），对不上就作废基准、先全量 GET 验证；远端密文解不开（口令错 / 漏配）时拒绝推送、绝不覆盖，本地改动留着排队；配了口令而远端还是明文时
   自动转成密文。换口令 / 关闭加密的步骤见 `cloud/README.md`
 - **提醒复位**：`PATCH` 改了 `notifyAt`，或只改 `notifyBefore` 且新的触发时刻还没到（非重复）→ `notified = false`，与 PC `todo::update` 同一条规则；body 里
   与原值相同的 `notified` 视为整包写回带回来的，不算显式指定
-- **升级**：从不认识清单的旧版 cloud 升级后第一次启动作废一次基准 ETag（meta 标记 `lists_base_reset_v1`），保证第一次 GET 是全量并把清单合并进来
+- **升级**：从不认识清单的旧版 cloud 升级后第一次启动作废一次基准 ETag（meta 标记 `lists_base_reset_v1`），保证第一次 GET 是全量并把清单合并进来；
+  从不认识排序 / 提醒版本的旧版升级同样作废一次（`stamps_base_reset_v1`）
 - **短码**：`todo_seq` 表给每个 todo 分配 `C{seq}`，API 路径与 CLI 都可用；只存在于 cloud，不进同步文档
 
 ```
@@ -808,11 +834,12 @@ cloud/
 ├── src/config.rs             # config.toml；缺必填字段报错退出
 ├── src/time.rs               # 规范时间格式、宽松解析、按 IANA 时区换算
 ├── src/model.rs              # 记录字段契约（todo / subtask / 清单）：写入校验、别名映射、派生 priority、清单名称规则、归属比较
+├── src/field_groups.rs       # 排序与提醒的版本：记录 JSON ⇄ 共享 crate field_stamp（盖章、读章、合并、补传判定）
 ├── src/db/                   # todos / subtasks / todo_lists / settings / meta / tombstones / list_tombstones / todo_seq；normalize.rs 修存量数据
 ├── src/sync/webdav.rs        # GET（If-None-Match）/ PUT（If-Match）/ HEAD / PROPFIND / MKCOL
 ├── src/sync/doc.rs           # sync-data 文档读写（todoLists / listTombstones；保留未知顶层键）
 ├── src/sync/e2ee.rs          # 端到端加密口令与同步基准的绑定、远端密文的解开
-├── src/sync/merge.rs         # 与 PC 一致的记录 LWW + 墓碑 + 清单 + 归属 + 设置合并
+├── src/sync/merge.rs         # 与 PC 一致的记录 LWW + 墓碑 + 清单 + 归属 + 排序 / 提醒 + 设置合并
 ├── src/sync/{pull,push}.rs   # 拉取合并；写前合并 + 条件 PUT + 412 重试；图片推送
 ├── src/sync/worker.rs        # pull 轮询（每 10 轮一次无条件全量）、push 去抖 1.5s（最长 10s）、失败指数退避
 ├── src/sync/images.rs        # 图片镜像（缺什么下什么，失败退避重试）
@@ -851,7 +878,7 @@ todo 可写字段以 `src/model.rs` 的 `TODO_FIELDS` 为准（`title` / `descri
 必须是未删除的清单，否则 400 `清单不存在`；`POST` 不带时为 1；`PATCH` 不带时不变（缺 `listId` 的旧记录是未知、不补值）。别名：
 `dueDate`→`endTime`（仅日期补 23:59:00）、`priority`（high/medium/low）→`color`（#EF4444 / #F59E0B / #10B981）、
 `notes`→`description`；`quadrant` 接受 1-4 或 `urgent_important` / `important_not_urgent` 等别名。`id` / `createdAt` /
-`updatedAt` / `listUpdatedAt` 等服务端字段写入时忽略。响应附派生字段 `priority`（自定义颜色为 null）与 `seq`，派生字段不入库。
+`updatedAt` / `listUpdatedAt` / `sortStamp` / `remindStamp` 等服务端字段写入时忽略。响应附派生字段 `priority`（自定义颜色为 null）与 `seq`，派生字段不入库。
 
 排序字段白名单：`dueDate` / `startTime` / `priority` / `quadrant` / `sortOrder` /
 `updatedAt` / `createdAt` / `title`，前缀 `-` 倒序、`+` 或无前缀正序。

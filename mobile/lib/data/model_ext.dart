@@ -44,6 +44,8 @@ extension TodoCopy on Todo {
     repeatMonthDay: repeatMonthDay,
     listId: listId == null ? this.listId : listId.value,
     listUpdatedAt: listUpdatedAt,
+    sortUpdatedAt: sortUpdatedAt,
+    remindUpdatedAt: remindUpdatedAt,
     subtasks: subtasks ?? this.subtasks,
   );
 
@@ -92,6 +94,7 @@ extension SubTaskCopy on SubTask {
     sortOrder: sortOrder ?? this.sortOrder,
     createdAt: createdAt,
     updatedAt: updatedAt,
+    sortUpdatedAt: sortUpdatedAt,
   );
 }
 

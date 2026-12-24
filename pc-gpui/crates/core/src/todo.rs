@@ -315,7 +315,7 @@ fn apply_update(todo: &mut Todo, data: &UpdateTodoRequest, times: TodoTimes) {
 /// 没动提醒时间、只改了提前量时，这次更新是否要把 `notified` 复位（已经提前提醒过的，到新的时刻再提醒一次）：
 /// 提前量与库里的（`old`）不同、更新后不是重复提醒、提醒时间合法，且新的触发时刻还没到。
 ///
-/// 必须比较旧值：界面每次保存都会带上提前量，不比较的话改个标题就会重新提醒。新的触发时刻已经过去时不复位，
+/// 必须比较旧值：请求里可能带着没改过的提前量，不比较的话改个标题就会重新提醒。新的触发时刻已经过去时不复位，
 /// 否则一保存就立刻弹。cloud 的 `PATCH /todos/:id` 是同一条规则，改这里两边一起改
 fn notify_before_rearms(old: &Todo, data: &UpdateTodoRequest) -> bool {
     let Some(notify_before) = data.notify_before else {
@@ -1452,7 +1452,7 @@ mod tests {
     }
 
     /// 已经提前提醒过，再把提前量改到还没到点的时刻：到点要再提醒一次。
-    /// 提前量没变（界面每次保存都会带上它）、新的触发时刻已经过去时都不复位，否则改个标题就会再弹
+    /// 提前量没变（请求里带着原值）、新的触发时刻已经过去时都不复位，否则改个标题就会再弹
     #[test]
     fn changing_notify_before_rearms_only_when_the_new_time_is_ahead() {
         let db = db();
