@@ -167,6 +167,59 @@ one-shot `lists_base_reset_v1`).
    Malformed records (wrong `listId` type, unparseable `updatedAt`) take no part. PC skips such a record entirely; cloud stores the
    body but takes the assignment from the other versions — both converge.
 
+#### 3.3.1 字段组版本：排序与提醒（v32）
+
+整条记录只有 `updatedAt` 一个版本时，提醒到点、置顶、拖动排序、删清单时移动待办都得把它刷成现在，本机还没同步的旧标题 / 旧描述就跟着
+"变新"，盖掉别的设备刚改好的内容。所以排序与提醒各有自己的版本，与记录分开合并；这些写入**不再刷新 `updatedAt`**。
+判定只在共享 crate `mini_todo_protocol::field_stamp`（`resolve_sort` / `resolve_remind` / `needs_upload` / `read_stamp` / `format_stamp`），PC core 与
+cloud 都调它，**不要各写一份**；规则与理由见该模块注释，穷举 + 多设备模拟测试也在那里。
+
+**字段组**
+
+| 组 | 字段（总是一起取自同一边） | 文档键 | PC 列（可空，`NULL` = 没有版本） |
+|---|---|---|---|
+| 排序 | `sortOrder` | `sortStamp`（待办与子任务） | `todos.sort_updated_at`、`subtasks.sort_updated_at` |
+| 提醒 | `notifyAt` `notifyBefore` `notified` `repeatEnabled` `repeatType` `repeatInterval` `repeatWeekdays` `repeatMonthDay` | `remindStamp`（待办） | `todos.remind_updated_at` |
+
+**文档形式**：`"<版本时间>|<内容>"`，内容是盖章时这组字段的值（`RemindFields::content` / `sort_content`，缺失值按 PC 模型默认值）。没有版本就不写这个键。
+PC 列只存版本时间，章在生成上传文档时按当前字段现算；cloud 的 `data_json` 里存章原文，**凡是改了这组字段就要重新盖章**。
+
+**谁刷新什么**
+
+| 写入 | `updatedAt` | 排序版本 | 提醒版本 |
+|---|---|---|---|
+| 新建 | 现在 | = `createdAt` | = `createdAt` |
+| 编辑（`todo::update`、cloud `PATCH`），没动到该组 | 严格递增 | 没有版本时先定为**改之前的** `updatedAt`，否则不动 | 同左 |
+| 编辑，动到该组（值真的变了，含 `notified` 复位） | 严格递增 | 严格递增 | 严格递增 |
+| 置顶 / 拖动排序（待办与子任务，只写 `sortOrder` 变了的行） | **不动** | 严格递增 | 不动 |
+| 提醒到点：标成已提醒、推进重复提醒、启动补发 | **不动** | 不动 | **不动**（内容往后走就行，见下） |
+| 右键「移动到」、删清单时移进默认清单（PC 与 cloud `DELETE /lists/:id`） | **不动**（归属有 `listUpdatedAt`） | 不动 | 不动 |
+| 导入备份 | 导入时刻 | = `updatedAt` | = `updatedAt` |
+
+- "严格递增" = `superseding(now, 旧值)`，旧值没有时用记录改之前的 `updatedAt`
+- 提醒推进不是用户的意见：它和用户刚改的提醒设置冲突时必须输，所以不给新版本；同一设置（版本相同）下按 `(notifyAt, notified)` 取推进得更远的。
+  为此推进的 UPDATE 必须核对 `notify_at` 仍是投递的那一次、且还没标成已提醒，期间被改过就跳过
+- 合并之后结果的版本时间照 `Resolved.at` 存；`None` = 跟着记录走
+
+**合并**：记录级 LWW 照旧（墓碑、`updatedAt`、归属都不变），然后对存活的结果记录分别解出两组，覆盖到胜出的记录上。比较用的本地版本 = 合并前的
+本地记录；被墓碑删掉的本地版本、被墓碑压制的远端版本都不参与。只改了字段组时不改 `updatedAt`，但算本地数据有变化（界面要刷新）。
+
+**上传判定**：结果与远端那一版逐组比 `needs_upload`，任一为真就要上传。远端没有章、内容又相同时不上传（避免旧版本每传一次新版本就跟传一次）。
+
+**强制拉取** 连同远端的版本照搬（没有章 = 没有版本）。**强制推送** 之后本机的两组必须在每条共有记录上胜出：远端那一版会赢时，把本机的版本推到
+`superseding(now, 远端版本与远端 updatedAt 中较大的)`。
+
+**升级**：PC 迁移 v32 加列（`NULL`，不回填：回填成 `updatedAt` 会把旧状态说得比实际新）并清空 `webdav_remote_etag`；cloud 用 meta
+`stamps_base_reset_v1` 作废一次基准。旧版本合并时忽略了"`updatedAt` 没变、只有字段组变了"的文档，升级后要重新看一遍全文。
+
+**与旧版本混用**（≤ 3.3.3 的 PC / ≤ 3.2.3 的手机 / 旧 cloud）
+
+- 旧版本看不到新版本的置顶、拖动排序、移动清单（≤ 3.0.x）与"已提醒"——直到那条待办被编辑或它自己升级；提醒由它自己到点推进，与以前一样
+- 旧版本自己的提醒 / 排序仍会刷新整条 `updatedAt`、用旧内容盖掉别处的修改：要等它升级
+- 旧版 PC / 手机上传时丢掉章，旧 cloud 原样留着章只改字段（章与内容对不上 → 版本按那次修改的 `updatedAt` 算）。旧 cloud 把提醒改走又改回
+  一模一样的值时认不出来（已知限制，升级 cloud 即可）
+- 不会比升级前更容易丢；有章的记录只由新版本改动时不丢
+
 #### 3.4 WebDAV requests (measured — see Design Decisions)
 
 | Step | Rule |
