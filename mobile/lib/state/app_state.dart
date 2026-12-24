@@ -446,14 +446,15 @@ class AppState extends ChangeNotifier {
     return created;
   }
 
-  /// 保存对已有待办的编辑
-  Future<Todo> saveTodo(int id, TodoForm form, TodoOriginal original) async {
+  /// 保存对已有待办的编辑：只写与 `loaded`（加载时的整张表单）不同的字段；什么都没改时返回 `null`、没有写库
+  Future<Todo?> saveTodo(int id, TodoForm form, TodoForm loaded) async {
     final existed = entryOf(id) != null;
     _mutationSeq++;
-    final saved = await repo.saveTodo(id, form, original);
+    final saved = await repo.saveTodo(id, form, loaded);
+    if (saved == null) return null;
     _upsert(
       saved,
-      effectiveListId: form.listId != original.listId
+      effectiveListId: form.listId != loaded.listId
           ? (listExists(form.listId) ? form.listId : defaultListId)
           : null,
     );

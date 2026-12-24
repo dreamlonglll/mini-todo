@@ -46,10 +46,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SyncSettings dco_decode_box_autoadd_sync_settings(dynamic raw);
 
   @protected
-  TodoForm dco_decode_box_autoadd_todo_form(dynamic raw);
+  Todo dco_decode_box_autoadd_todo(dynamic raw);
 
   @protected
-  TodoOriginal dco_decode_box_autoadd_todo_original(dynamic raw);
+  TodoForm dco_decode_box_autoadd_todo_form(dynamic raw);
 
   @protected
   CreatedTodo dco_decode_created_todo(dynamic raw);
@@ -118,6 +118,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
 
   @protected
+  Todo? dco_decode_opt_box_autoadd_todo(dynamic raw);
+
+  @protected
   Int64List? dco_decode_opt_list_prim_i_64_strict(dynamic raw);
 
   @protected
@@ -157,9 +160,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TodoList dco_decode_todo_list(dynamic raw);
 
   @protected
-  TodoOriginal dco_decode_todo_original(dynamic raw);
-
-  @protected
   int dco_decode_u_32(dynamic raw);
 
   @protected
@@ -192,12 +192,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  TodoForm sse_decode_box_autoadd_todo_form(SseDeserializer deserializer);
+  Todo sse_decode_box_autoadd_todo(SseDeserializer deserializer);
 
   @protected
-  TodoOriginal sse_decode_box_autoadd_todo_original(
-    SseDeserializer deserializer,
-  );
+  TodoForm sse_decode_box_autoadd_todo_form(SseDeserializer deserializer);
 
   @protected
   CreatedTodo sse_decode_created_todo(SseDeserializer deserializer);
@@ -270,6 +268,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
 
   @protected
+  Todo? sse_decode_opt_box_autoadd_todo(SseDeserializer deserializer);
+
+  @protected
   Int64List? sse_decode_opt_list_prim_i_64_strict(SseDeserializer deserializer);
 
   @protected
@@ -309,9 +310,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TodoList sse_decode_todo_list(SseDeserializer deserializer);
 
   @protected
-  TodoOriginal sse_decode_todo_original(SseDeserializer deserializer);
-
-  @protected
   int sse_decode_u_32(SseDeserializer deserializer);
 
   @protected
@@ -348,14 +346,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_todo_form(
-    TodoForm self,
-    SseSerializer serializer,
-  );
+  void sse_encode_box_autoadd_todo(Todo self, SseSerializer serializer);
 
   @protected
-  void sse_encode_box_autoadd_todo_original(
-    TodoOriginal self,
+  void sse_encode_box_autoadd_todo_form(
+    TodoForm self,
     SseSerializer serializer,
   );
 
@@ -453,6 +448,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_todo(Todo? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_list_prim_i_64_strict(
     Int64List? self,
     SseSerializer serializer,
@@ -493,9 +491,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_todo_list(TodoList self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_todo_original(TodoOriginal self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_32(int self, SseSerializer serializer);

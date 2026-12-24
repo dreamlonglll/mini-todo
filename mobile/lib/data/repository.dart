@@ -18,8 +18,7 @@ export '../src/rust/api/calendar.dart' show LunarDay;
 export '../src/rust/api/models.dart';
 export '../src/rust/api/reminders.dart' show ShownReminder, UpcomingReminder;
 export '../src/rust/api/sync.dart' show SyncKind, SyncOutcome;
-export '../src/rust/api/todos.dart'
-    show CreatedTodo, Snapshot, TodoEntry, TodoForm, TodoOriginal;
+export '../src/rust/api/todos.dart' show CreatedTodo, Snapshot, TodoEntry;
 
 abstract class TodoRepository {
   // ---- 待办 ----
@@ -35,8 +34,9 @@ abstract class TodoRepository {
   /// 新建（开了重复提醒时 Rust 再补一次更新；`repeatError` 非空 = 待办已建好、重复提醒没保存）
   Future<CreatedTodo> createTodo(TodoForm form);
 
-  /// 保存编辑：`original` 原样传加载时的值（提醒 / 清单改没改在 Rust 里判断）
-  Future<Todo> saveTodo(int id, TodoForm form, TodoOriginal original);
+  /// 保存编辑：`loaded` 是加载完那一刻的整张表单，只写与它不同的字段（改没改在 Rust 里判断）。
+  /// 什么都没改时返回 `null`、没有写库
+  Future<Todo?> saveTodo(int id, TodoForm form, TodoForm loaded);
 
   Future<Todo> setTodoCompleted(int id, bool completed);
 

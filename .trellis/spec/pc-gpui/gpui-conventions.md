@@ -237,7 +237,9 @@
   `cx.observe(&state, |_, _, cx| cx.notify())`；只属于某个窗口的状态放在该窗口的视图实体里。旧 Tauri 事件到新机制的映射见
   `info.md` §3.2（`sync-completed` → `apply_sync_report`，`data-imported` → 重新加载，`subtask-memory-*` → `Entity<DraftSubtasks>`……）。
 - 拉列表只经 `AppState::fetch_todos` / `reload_todos` / `refresh_if_changed`：**单飞 + 过期丢弃**（拉取期间有本地写操作则丢弃并补拉）。
-- 任一清单 / 日历窗口有模态子窗口时后台刷新跳过（`WindowManager::any_block_has_modal_child`）；打开方是清单 / 日历窗口的子窗口关闭后
+- 任一清单 / 日历窗口有模态子窗口时列表不重拉（`WindowManager::any_block_has_modal_child`），5 秒轮询与同步完成后改走 `AppState::watch_changes`
+  （只读变更计数）。开着的待办详情 / 子任务窗口观察 `AppState::data_revision`，变了就在后台重读自己那一条：只读时跟着刷新，编辑中不动表单，
+  保存只提交与加载时不同的字段（core `todo_form::changes`）——新的编辑类窗口也按这个做，不要整表提交；打开方是清单 / 日历窗口的子窗口关闭后
   `WindowManager` 自动 `reload_todos`，设置窗口关闭后再重读设置并 `auto_sync::start`。新增后台刷新路径要遵守同样的规则。
 - 清单 / 日历窗口登记为 `WindowKind::List` / `WindowKind::Calendar`，key = core 窗口属性表的 key（`list:<id>` / `calendar`）；按 key 找用
   `WindowManager::block_window(cx, key)`（含原生隐藏着的），默认清单窗口 `default_list(cx)`。托盘「添加待办项」/「打开设置」、应用菜单「设置…」、

@@ -1,5 +1,6 @@
 // 子任务查看 / 编辑页（PC `windows/subtask.rs` 的手机版）：标题 + Markdown 内容。查看模式只读；编辑模式保存时
-// 交给调用方（已落库的子任务写库，新建待办里暂存的子任务改内存）。有未保存修改时返回要确认，未修改允许预测性返回。
+// 交给调用方（已落库的子任务写库，新建待办里暂存的子任务改内存），只给改过的字段，没改就直接关闭。有未保存修改时返回要确认，
+// 未修改允许预测性返回。已落库的子任务在页面开着时可能在别处被改：查看时跟着刷新，点「编辑」先重读，编辑中不动。
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,8 +16,11 @@ import '../markdown/markdown_view.dart';
 import '../motion.dart';
 import '../theme.dart';
 
-/// 保存：`content` 是存储形式（空串 = 没有内容）；返回是否成功（失败已提示）
-typedef SubtaskSave = Future<bool> Function(String title, String content);
+/// 子任务的标题与内容（库里的原样）
+typedef SubtaskContent = ({String title, String? content});
+
+/// 保存：只给改过的字段（`null` = 没改；`content` 是存储形式，空串 = 清空）；返回是否成功（失败已提示）
+typedef SubtaskSave = Future<bool> Function({String? title, String? content});
 
 class SubtaskPage extends StatefulWidget {
   const SubtaskPage({
@@ -25,6 +29,8 @@ class SubtaskPage extends StatefulWidget {
     required this.content,
     required this.edit,
     required this.onSave,
+    this.latest,
+    this.reload,
   });
 
   final String title;
@@ -34,34 +40,49 @@ class SubtaskPage extends StatefulWidget {
   final bool edit;
   final SubtaskSave? onSave;
 
+  /// 本地副本里这条现在的内容（被别处删掉时 `null`，保持现在显示的）。新建待办里暂存的子任务不传
+  final SubtaskContent? Function()? latest;
+
+  /// 重新读库后的内容（点「编辑」时）
+  final Future<SubtaskContent?> Function()? reload;
+
   @override
   State<SubtaskPage> createState() => _SubtaskPageState();
 }
 
 class _SubtaskPageState extends State<SubtaskPage> {
-  late final TextEditingController _title = TextEditingController(
-    text: widget.title,
-  );
-  late final TextEditingController _content = TextEditingController(
-    text: widget.content ?? '',
-  );
+  late final AppState _state = context.read<AppState>();
+  final TextEditingController _title = TextEditingController();
+  final TextEditingController _content = TextEditingController();
   late bool _edit = widget.edit && widget.onSave != null;
-  late final String _clean = _snapshot();
+
+  /// 加载时的值：与它不同 = 有未保存的修改，保存时只提交不同的字段
+  late ({String title, String content}) _loaded;
+  bool _enteringEdit = false;
   bool _hasUnsavedChanges = false;
   bool _saving = false;
   String? _titleError;
 
-  String _snapshot() => '${_title.text}\u0000${_content.text}';
+  bool get _dirty => (title: _title.text, content: _content.text) != _loaded;
+
+  void _show(SubtaskContent subtask) {
+    _loaded = (title: subtask.title, content: subtask.content ?? '');
+    _title.text = _loaded.title;
+    _content.text = _loaded.content;
+  }
 
   @override
   void initState() {
     super.initState();
+    _show((title: widget.title, content: widget.content));
+    _state.addListener(_onStateChanged);
     _title.addListener(_syncDirtyFlag);
     _content.addListener(_syncDirtyFlag);
   }
 
   @override
   void dispose() {
+    _state.removeListener(_onStateChanged);
     _title.removeListener(_syncDirtyFlag);
     _content.removeListener(_syncDirtyFlag);
     _title.dispose();
@@ -71,9 +92,38 @@ class _SubtaskPageState extends State<SubtaskPage> {
 
   void _syncDirtyFlag() {
     if (!mounted) return;
-    final dirty = _edit && _snapshot() != _clean;
+    final dirty = _edit && _dirty;
     if (dirty != _hasUnsavedChanges) {
       setState(() => _hasUnsavedChanges = dirty);
+    }
+  }
+
+  /// 查看时跟着库里的变化刷新
+  void _onStateChanged() {
+    if (!mounted || _edit) return;
+    final latest = widget.latest?.call();
+    if (latest == null ||
+        (title: latest.title, content: latest.content ?? '') == _loaded) {
+      return;
+    }
+    setState(() => _show(latest));
+  }
+
+  /// 先读最新的再进编辑态，读不到就留在查看
+  Future<void> _beginEdit() async {
+    if (_enteringEdit) return;
+    _enteringEdit = true;
+    try {
+      final latest = await widget.reload?.call();
+      if (!mounted) return;
+      setState(() {
+        if (latest != null) _show(latest);
+        _edit = true;
+      });
+    } catch (e) {
+      if (mounted) showError(context, '加载子任务失败', e);
+    } finally {
+      _enteringEdit = false;
     }
   }
 
@@ -85,11 +135,21 @@ class _SubtaskPageState extends State<SubtaskPage> {
       setState(() => _titleError = '请输入子任务标题');
       return;
     }
+    final content = toStorageMarkdown(_content.text);
+    final titleChanged = title != _loaded.title.trim();
+    final contentChanged = content != toStorageMarkdown(_loaded.content);
+    if (!titleChanged && !contentChanged) {
+      Navigator.of(context).pop();
+      return;
+    }
     setState(() {
       _saving = true;
       _titleError = null;
     });
-    final ok = await save(title, toStorageMarkdown(_content.text));
+    final ok = await save(
+      title: titleChanged ? title : null,
+      content: contentChanged ? content : null,
+    );
     if (!mounted) return;
     setState(() => _saving = false);
     if (ok) Navigator.of(context).pop();
@@ -97,7 +157,7 @@ class _SubtaskPageState extends State<SubtaskPage> {
 
   Future<void> _onPop(bool didPop) async {
     if (didPop) return;
-    if (_edit && _snapshot() != _clean) {
+    if (_edit && _dirty) {
       final discard = await confirmDialog(
         context,
         title: '放弃修改',
@@ -217,10 +277,7 @@ class _SubtaskPageState extends State<SubtaskPage> {
               TextButton.icon(
                 onPressed: () {
                   HapticFeedback.selectionClick();
-                  setState(() {
-                    _edit = true;
-                    _hasUnsavedChanges = _snapshot() != _clean;
-                  });
+                  _beginEdit();
                 },
                 icon: const EpIcon(Ep.edit, size: 16, color: kPrimary),
                 label: const Text('编辑'),

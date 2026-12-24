@@ -7,10 +7,12 @@
 // | 新建 | 没有 id | 新建待办 | 表单（标题自动聚焦） | 暂存在内存，待办保存成功后逐个建 |
 //
 // 保存规则同 PC `editor/save.rs`：防重入；空标题拦下；新建 → `createTodo`（重复提醒没保存上时提示并原地切成"编辑该待办"，
-// 再点保存走更新、不会重复建）→ 逐个建暂存子任务（失败即停，剩下的下次保存重试）；编辑 → `saveTodo(id, 表单, 原值)`
-// （提醒 / 清单改没改在 Rust 里判断，这里只把加载时的原值原样传回）。有未保存修改时返回要确认，无未保存修改允许原生预测性返回。
+// 再点保存走更新、不会重复建）→ 逐个建暂存子任务（失败即停，剩下的下次保存重试）；编辑 → `saveTodo(id, 表单, 加载时的整张表单)`，
+// 只写改过的字段（改没改在 Rust 里判断）。有未保存修改时返回要确认，无未保存修改允许原生预测性返回。
+//
+// 页面开着时这条待办可能在别处被改（同步、提醒到点）：`AppState.loadedChangeSeq` 变了，只读详情整个换成新内容；编辑中只刷新
+// 子任务与完成状态，不动表单（不打断输入）。点「编辑」先重读一次。被别处删掉时保持现在显示的内容。
 
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
@@ -105,8 +107,6 @@ class _EditorPageState extends State<EditorPage> {
   int _quadrant = 4;
   late int _listId;
 
-  /// 预选的清单：新建 = 打开方的清单，已有待办 = 加载时的有效清单
-  late int _originalListId;
   int _notifyBefore = 15;
   bool _customBefore = false;
   int _customBeforeValue = 15;
@@ -121,10 +121,14 @@ class _EditorPageState extends State<EditorPage> {
   int _repeatInterval = 1;
   List<int> _weekdays = [];
   int _monthDay = 1;
-  String? _originalNotifyAt;
-  String? _originalStart;
-  String? _originalEnd;
-  String _clean = '';
+
+  /// 加载完（新建：填好预设）那一刻的整张表单。与它不同 = 有未保存的修改；保存已有待办时只写不同的字段。`listId` 是预选的
+  /// 清单：新建 = 打开方的清单，已有待办 = 加载时的有效清单（归属未知的预选默认清单，没改就不能写成它）
+  late TodoForm _loaded;
+
+  /// 上次看到的 `AppState.loadedChangeSeq`
+  int? _seenSeq;
+  bool _enteringEdit = false;
   bool _hasUnsavedChanges = false;
   bool _saving = false;
   bool _updatingComplete = false;
@@ -157,8 +161,8 @@ class _EditorPageState extends State<EditorPage> {
         _startTime = start.time;
       }
     }
-    _originalListId = _listId;
-    _clean = _snapshot();
+    _loaded = _form();
+    _seenSeq = _state.loadedChangeSeq;
     _title.addListener(_syncDirtyFlag);
     _desc.addListener(_syncDirtyFlag);
     _state.addListener(_onStateChanged);
@@ -201,12 +205,11 @@ class _EditorPageState extends State<EditorPage> {
       final todo = await _state.repo.getTodo(id);
       if (!mounted) return;
       setState(() {
-        _fill(todo);
-        _todo = todo;
         _loading = false;
-        _clean = _snapshot();
-        _hasUnsavedChanges = !_viewMode && _dirty;
+        _show(todo);
       });
+      // 读的时候库又变了：补看一次
+      _followState();
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -214,16 +217,52 @@ class _EditorPageState extends State<EditorPage> {
     }
   }
 
-  /// 只刷新待办（子任务、完成态），不重建表单
+  /// 只读详情的「编辑」：先读最新的再进编辑态，读不到就留在只读
+  Future<void> _beginEdit() async {
+    if (_enteringEdit) return;
+    _enteringEdit = true;
+    try {
+      final todo = await _state.repo.getTodo(_todoId!);
+      if (!mounted) return;
+      setState(() {
+        _show(todo);
+        _viewMode = false;
+        _hasUnsavedChanges = false;
+      });
+    } catch (e) {
+      if (mounted) showError(context, '加载待办失败', e);
+    } finally {
+      _enteringEdit = false;
+    }
+  }
+
+  /// 本页改了子任务之后重读这条：编辑中只刷新子任务、完成态，不重建表单
   Future<void> _refreshTodo() async {
     final id = _todoId;
     if (id == null) return;
     try {
       final todo = await _state.reloadTodo(id);
-      if (mounted) setState(() => _todo = todo);
+      if (mounted) setState(() => _apply(todo));
     } catch (e) {
       if (mounted) showError(context, '加载待办失败', e);
     }
+  }
+
+  /// 换成新读到的内容：只读时整页都换，编辑中表单不动
+  void _apply(Todo todo) {
+    if (_viewMode) {
+      _show(todo);
+    } else {
+      _todo = todo;
+    }
+  }
+
+  /// 按 `todo` 重填表单，并重拍「加载时的值」
+  void _show(Todo todo) {
+    _fill(todo);
+    _todo = todo;
+    _loaded = _form();
+    _hasUnsavedChanges = !_viewMode && _dirty;
   }
 
   void _fill(Todo todo) {
@@ -233,11 +272,7 @@ class _EditorPageState extends State<EditorPage> {
     _quadrant = todo.quadrant;
     // 有效清单（core 给的）；没改就不提交
     _listId = _state.effectiveListIdOf(todo.id);
-    _originalListId = _listId;
     _notifyBefore = todo.notifyBefore;
-    _originalNotifyAt = todo.notifyAt;
-    _originalStart = todo.startTime;
-    _originalEnd = todo.endTime;
     final notify = splitDateTime(todo.notifyAt, DateTimeKind.notify);
     _notifyDate = notify?.date;
     _notifyTime = notify?.time;
@@ -250,27 +285,24 @@ class _EditorPageState extends State<EditorPage> {
     _customBefore = ![0, 5, 15, 30, 60].contains(todo.notifyBefore);
     if (_customBefore) _customBeforeValue = todo.notifyBefore.clamp(1, 1440);
     _repeatEnabled = todo.repeatEnabled;
-    _repeatType = RepeatType.parse(todo.repeatType) ?? _repeatType;
+    _repeatType = RepeatType.parse(todo.repeatType) ?? RepeatType.daily;
     _repeatInterval = todo.repeatInterval > 0 ? todo.repeatInterval : 1;
     _weekdays = parseWeekdays(todo.repeatWeekdays);
     _monthDay = (todo.repeatMonthDay ?? 0) > 0 ? todo.repeatMonthDay! : 1;
   }
 
-  /// 新建 / 保存成功后视为"编辑该待办"（它已经在选中的清单里，再保存不重复提交清单）
-  void _enterEditState(Todo todo) {
+  /// 新建 / 保存成功后视为"编辑该待办"；`saved` = 已经写进库的表单值，之后再保存只写与它不同的
+  void _enterEditState(Todo todo, TodoForm saved) {
     _todoId = todo.id;
-    _originalListId = _listId;
-    _originalNotifyAt = todo.notifyAt;
-    _originalStart = todo.startTime;
-    _originalEnd = todo.endTime;
     _todo = todo;
-    _clean = _snapshot();
-    _hasUnsavedChanges = false;
+    _loaded = saved;
+    _hasUnsavedChanges = _dirty;
   }
 
-  /// 清单列表或待办变了：选中 / 预选的清单被删除时退回；只读详情跟着待办现在的有效清单
+  /// 清单列表或待办变了：库里的数据变了就跟上（[_followState]）；选中 / 预选的清单被删除时退回；只读详情跟着待办现在的有效清单
   void _onStateChanged() {
     if (!mounted) return;
+    _followState();
     int selected, original;
     final id = _todoId;
     if (_viewMode && id != null && _state.entryOf(id) != null) {
@@ -278,19 +310,31 @@ class _EditorPageState extends State<EditorPage> {
     } else {
       (selected, original) = reconcileListChoice(
         _listId,
-        _originalListId,
+        _loaded.listId,
         _state.listExists,
       );
     }
-    if (selected != _listId || original != _originalListId) {
+    if (selected != _listId || original != _loaded.listId) {
       _setForm(() {
         _listId = selected;
-        _originalListId = original;
+        // 预选的清单被删除、两者一起回到默认清单时不算修改
+        _loaded = _loaded.withListId(original);
       });
     } else {
       // 清单改名等：重画名字
       setState(() {});
     }
+  }
+
+  /// `loadedChangeSeq` 变了（同步、提醒推进、本机写操作）：换成本地副本里最新的内容。正在读这条时先不动，读完再看
+  void _followState() {
+    final id = _todoId;
+    final seq = _state.loadedChangeSeq;
+    if (id == null || _loading || seq == _seenSeq) return;
+    _seenSeq = seq;
+    // 被别处删掉了：保持现在显示的内容
+    final latest = _state.todo(id);
+    if (latest != null) setState(() => _apply(latest));
   }
 
   // ------------------------------------------------------------------
@@ -305,31 +349,8 @@ class _EditorPageState extends State<EditorPage> {
   int get _effectiveBefore =>
       _customBefore ? _customBeforeValue : _notifyBefore;
 
-  String _snapshot() {
-    final weekdays = List<int>.of(_weekdays)..sort();
-    return jsonEncode([
-      _title.text,
-      _desc.text,
-      _color,
-      _quadrant,
-      // 清单只看"改没改"
-      _listId != _originalListId ? _listId : null,
-      _formNotifyAt,
-      _effectiveBefore,
-      _formStart,
-      _formEnd,
-      _repeatEnabled,
-      _repeatType.value,
-      _repeatInterval,
-      weekdays,
-      _monthDay,
-      [
-        for (final d in _drafts) [d.title, d.content, d.completed],
-      ],
-    ]);
-  }
-
-  bool get _dirty => _snapshot() != _clean;
+  /// 有未保存的修改（含还没建成的暂存子任务）
+  bool get _dirty => _drafts.isNotEmpty || !_form().sameAs(_loaded);
 
   TodoForm _form() => TodoForm(
     title: _title.text,
@@ -344,16 +365,9 @@ class _EditorPageState extends State<EditorPage> {
     repeatEnabled: _repeatEnabled,
     repeatType: _repeatType.value,
     repeatInterval: _repeatInterval,
-    repeatWeekdays: Int32List.fromList(_weekdays),
+    // 点选的先后不算修改
+    repeatWeekdays: Int32List.fromList(_weekdays)..sort(),
     repeatMonthDay: _monthDay,
-  );
-
-  TodoOriginal _original() => TodoOriginal(
-    notifyAt: _originalNotifyAt,
-    startTime: _originalStart,
-    endTime: _originalEnd,
-    repeatEnabled: _todo?.repeatEnabled ?? false,
-    listId: _originalListId,
   );
 
   // ------------------------------------------------------------------
@@ -399,7 +413,7 @@ class _EditorPageState extends State<EditorPage> {
     if (!mounted) return;
     if (!ok) {
       // 页面留着并变成"编辑待办"，再点保存走更新分支、不会重复建待办
-      setState(() => _enterEditState(created.todo));
+      setState(() => _enterEditState(created.todo, created.saved));
       await _refreshTodo();
       return;
     }
@@ -408,21 +422,28 @@ class _EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _saveExisting(int id, TodoForm form) async {
-    final Todo updated;
+    final Todo? updated;
     try {
-      updated = await _state.saveTodo(id, form, _original());
+      updated = await _state.saveTodo(id, form, _loaded);
     } catch (e) {
       if (mounted) showError(context, '保存待办失败', e);
       return;
     }
     if (!mounted) return;
-    setState(() => _enterEditState(updated));
-    if (_drafts.isNotEmpty && !await _flushPending(id)) {
+    if (updated != null) {
+      final todo = updated;
+      setState(() => _enterEditState(todo, form));
+    }
+    final hadPending = _drafts.isNotEmpty;
+    if (hadPending && !await _flushPending(id)) {
       await _refreshTodo();
       return;
     }
     if (!mounted) return;
-    showMessage(context, '待办已保存', kind: MessageKind.success);
+    // 什么都没改：没有写库，直接关闭
+    if (updated != null || hadPending) {
+      showMessage(context, '待办已保存', kind: MessageKind.success);
+    }
     Navigator.of(context).pop();
   }
 
@@ -640,21 +661,31 @@ class _EditorPageState extends State<EditorPage> {
     required bool edit,
   }) async {
     final editable = !_viewMode;
+    final parentId = _todoId;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SubtaskPage(
           title: row.title,
           content: row.content,
           edit: edit && editable,
+          latest: parentId == null
+              ? null
+              : () => _contentOf(_state.todo(parentId), row.id),
+          reload: parentId == null
+              ? null
+              : () async =>
+                    _contentOf(await _state.reloadTodo(parentId), row.id),
           onSave: !editable
               ? null
-              : (title, content) async {
+              : ({title, content}) async {
                   if (!_isEdit) {
                     final draft = _draft(row.id);
                     if (draft != null) {
                       _setForm(() {
-                        draft.title = title;
-                        draft.content = content.isEmpty ? null : content;
+                        if (title != null) draft.title = title;
+                        if (content != null) {
+                          draft.content = content.isEmpty ? null : content;
+                        }
                       });
                     }
                     return true;
@@ -677,6 +708,14 @@ class _EditorPageState extends State<EditorPage> {
     );
   }
 
+  /// 待办里某条子任务的内容（没有这条时 `null`）
+  static SubtaskContent? _contentOf(Todo? todo, int subtaskId) {
+    for (final s in todo?.subtasks ?? const <SubTask>[]) {
+      if (s.id == subtaskId) return (title: s.title, content: s.content);
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------------
   // 界面
   // ------------------------------------------------------------------
@@ -696,7 +735,7 @@ class _EditorPageState extends State<EditorPage> {
         TextButton.icon(
           onPressed: () {
             HapticFeedback.selectionClick();
-            _setForm(() => _viewMode = false);
+            _beginEdit();
           },
           icon: const EpIcon(Ep.edit, size: 16, color: kPrimary),
           label: const Text('编辑'),

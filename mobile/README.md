@@ -9,6 +9,7 @@ WebDAV 同步文档和同一套合并规则。设计、范围与进度见 `.trel
 | 路径 | 内容 |
 |---|---|
 | `lib/` | 界面（`ui/`）、状态（`state/app_state.dart`）、`TodoRepository`（`data/`，界面与 Rust 绑定之间的一层）、纯 Dart 逻辑（`logic/`） |
+| `lib/ui/editor/` | 待办详情 / 编辑页与子任务页。页面开着时这条在别处被改了：只读时跟着刷新，点「编辑」先重读，编辑中不动表单；保存只写与加载时不同的字段（规则在 core `todo_form`，与 PC 共用），什么都没改就不写库、直接关闭 |
 | `lib/services/reminder_scheduler.dart` | 提醒通知：core 算触发时刻（`upcoming_reminders`）→ 系统排程（flutter_local_notifications / AlarmManager）；回到 App 时结算已到期的（`settle_due_reminders`，系统弹过的静默推进、没弹过的补弹）；平台抽象 `notification_platform.dart`、本机记录 `reminder_store.dart` |
 | `lib/services/auto_sync.dart` | 自动同步（前台）：启动、回到前台、本地修改去抖 3 秒、前台定时、离开前台时推送没同步的修改；失败段只提示一次 |
 | `lib/services/background_sync.dart` | 后台周期同步（WorkManager，`max(15, 间隔)` 分钟、需联网）：任务入口 `backgroundSyncDispatcher`；界面在后台时转交界面，界面不在时自己打开数据库、同步、重排提醒 |

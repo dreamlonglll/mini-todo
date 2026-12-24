@@ -23,7 +23,7 @@ use crate::state::AppState;
 
 /// 执行一次同步（独立 I/O 线程）：期间 `AppState.syncing = true`（标题栏图标旋转）；成功后
 /// [`AppState::apply_sync_report`]（同一份报告只处理一次：本地数据有变化且主窗口没有模态子窗口 →
-/// 重新拉待办；`settings_applied` → 重新读设置与运行时偏好）。
+/// 重新拉待办，有模态子窗口 → 只通知开着的待办详情；`settings_applied` → 重新读设置与运行时偏好）。
 ///
 /// 错误原样返回 core 的文本（`同步正在进行中`、`未配置 WebDAV 服务器`、网络错误……），由调用方按场景提示。
 pub fn run_sync(cx: &mut App, mode: SyncMode) -> Task<Result<SyncReport, String>> {

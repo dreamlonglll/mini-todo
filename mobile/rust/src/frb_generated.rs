@@ -202,7 +202,7 @@ fn wire__crate__api__todos__create_todo_impl(
             };
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
-            let api_form = <crate::api::todos::TodoForm>::sse_decode(&mut deserializer);
+            let api_form = <crate::api::models::TodoForm>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
@@ -954,12 +954,12 @@ fn wire__crate__api__todos__save_todo_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_id = <i64>::sse_decode(&mut deserializer);
-            let api_form = <crate::api::todos::TodoForm>::sse_decode(&mut deserializer);
-            let api_original = <crate::api::todos::TodoOriginal>::sse_decode(&mut deserializer);
+            let api_form = <crate::api::models::TodoForm>::sse_decode(&mut deserializer);
+            let api_loaded = <crate::api::models::TodoForm>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| {
                 transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::todos::save_todo(api_id, api_form, api_original)?;
+                    let output_ok = crate::api::todos::save_todo(api_id, api_form, api_loaded)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1333,6 +1333,23 @@ const _: fn() = || {
         let _: Vec<crate::api::models::SubTask> = Todo.subtasks;
     }
     {
+        let TodoForm = None::<crate::api::models::TodoForm>.unwrap();
+        let _: String = TodoForm.title;
+        let _: String = TodoForm.description;
+        let _: Option<String> = TodoForm.color;
+        let _: i32 = TodoForm.quadrant;
+        let _: i64 = TodoForm.list_id;
+        let _: Option<String> = TodoForm.notify_at;
+        let _: i32 = TodoForm.notify_before;
+        let _: Option<String> = TodoForm.start_time;
+        let _: Option<String> = TodoForm.end_time;
+        let _: bool = TodoForm.repeat_enabled;
+        let _: String = TodoForm.repeat_type;
+        let _: i32 = TodoForm.repeat_interval;
+        let _: Vec<i32> = TodoForm.repeat_weekdays;
+        let _: i32 = TodoForm.repeat_month_day;
+    }
+    {
         let TodoList = None::<crate::api::models::TodoList>.unwrap();
         let _: i64 = TodoList.id;
         let _: String = TodoList.name;
@@ -1363,9 +1380,11 @@ impl SseDecode for crate::api::todos::CreatedTodo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_todo = <crate::api::models::Todo>::sse_decode(deserializer);
+        let mut var_saved = <crate::api::models::TodoForm>::sse_decode(deserializer);
         let mut var_repeatError = <Option<String>>::sse_decode(deserializer);
         return crate::api::todos::CreatedTodo {
             todo: var_todo,
+            saved: var_saved,
             repeat_error: var_repeatError,
         };
     }
@@ -1600,6 +1619,17 @@ impl SseDecode for Option<i64> {
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         if (<bool>::sse_decode(deserializer)) {
             return Some(<i64>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::models::Todo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::models::Todo>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -1843,12 +1873,12 @@ impl SseDecode for crate::api::todos::TodoEntry {
     }
 }
 
-impl SseDecode for crate::api::todos::TodoForm {
+impl SseDecode for crate::api::models::TodoForm {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_description = <String>::sse_decode(deserializer);
-        let mut var_color = <String>::sse_decode(deserializer);
+        let mut var_color = <Option<String>>::sse_decode(deserializer);
         let mut var_quadrant = <i32>::sse_decode(deserializer);
         let mut var_listId = <i64>::sse_decode(deserializer);
         let mut var_notifyAt = <Option<String>>::sse_decode(deserializer);
@@ -1860,7 +1890,7 @@ impl SseDecode for crate::api::todos::TodoForm {
         let mut var_repeatInterval = <i32>::sse_decode(deserializer);
         let mut var_repeatWeekdays = <Vec<i32>>::sse_decode(deserializer);
         let mut var_repeatMonthDay = <i32>::sse_decode(deserializer);
-        return crate::api::todos::TodoForm {
+        return crate::api::models::TodoForm {
             title: var_title,
             description: var_description,
             color: var_color,
@@ -1893,24 +1923,6 @@ impl SseDecode for crate::api::models::TodoList {
             sort_order: var_sortOrder,
             created_at: var_createdAt,
             updated_at: var_updatedAt,
-        };
-    }
-}
-
-impl SseDecode for crate::api::todos::TodoOriginal {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
-        let mut var_notifyAt = <Option<String>>::sse_decode(deserializer);
-        let mut var_startTime = <Option<String>>::sse_decode(deserializer);
-        let mut var_endTime = <Option<String>>::sse_decode(deserializer);
-        let mut var_repeatEnabled = <bool>::sse_decode(deserializer);
-        let mut var_listId = <i64>::sse_decode(deserializer);
-        return crate::api::todos::TodoOriginal {
-            notify_at: var_notifyAt,
-            start_time: var_startTime,
-            end_time: var_endTime,
-            repeat_enabled: var_repeatEnabled,
-            list_id: var_listId,
         };
     }
 }
@@ -2029,6 +2041,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::todos::CreatedTodo {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.todo.into_into_dart().into_dart(),
+            self.saved.into_into_dart().into_dart(),
             self.repeat_error.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -2381,33 +2394,36 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::todos::TodoEntry>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::api::todos::TodoForm {
+impl flutter_rust_bridge::IntoDart for FrbWrapper<crate::api::models::TodoForm> {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
-            self.title.into_into_dart().into_dart(),
-            self.description.into_into_dart().into_dart(),
-            self.color.into_into_dart().into_dart(),
-            self.quadrant.into_into_dart().into_dart(),
-            self.list_id.into_into_dart().into_dart(),
-            self.notify_at.into_into_dart().into_dart(),
-            self.notify_before.into_into_dart().into_dart(),
-            self.start_time.into_into_dart().into_dart(),
-            self.end_time.into_into_dart().into_dart(),
-            self.repeat_enabled.into_into_dart().into_dart(),
-            self.repeat_type.into_into_dart().into_dart(),
-            self.repeat_interval.into_into_dart().into_dart(),
-            self.repeat_weekdays.into_into_dart().into_dart(),
-            self.repeat_month_day.into_into_dart().into_dart(),
+            self.0.title.into_into_dart().into_dart(),
+            self.0.description.into_into_dart().into_dart(),
+            self.0.color.into_into_dart().into_dart(),
+            self.0.quadrant.into_into_dart().into_dart(),
+            self.0.list_id.into_into_dart().into_dart(),
+            self.0.notify_at.into_into_dart().into_dart(),
+            self.0.notify_before.into_into_dart().into_dart(),
+            self.0.start_time.into_into_dart().into_dart(),
+            self.0.end_time.into_into_dart().into_dart(),
+            self.0.repeat_enabled.into_into_dart().into_dart(),
+            self.0.repeat_type.into_into_dart().into_dart(),
+            self.0.repeat_interval.into_into_dart().into_dart(),
+            self.0.repeat_weekdays.into_into_dart().into_dart(),
+            self.0.repeat_month_day.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
 }
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::todos::TodoForm {}
-impl flutter_rust_bridge::IntoIntoDart<crate::api::todos::TodoForm>
-    for crate::api::todos::TodoForm
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for FrbWrapper<crate::api::models::TodoForm>
 {
-    fn into_into_dart(self) -> crate::api::todos::TodoForm {
-        self
+}
+impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::api::models::TodoForm>>
+    for crate::api::models::TodoForm
+{
+    fn into_into_dart(self) -> FrbWrapper<crate::api::models::TodoForm> {
+        self.into()
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -2432,30 +2448,6 @@ impl flutter_rust_bridge::IntoIntoDart<FrbWrapper<crate::api::models::TodoList>>
 {
     fn into_into_dart(self) -> FrbWrapper<crate::api::models::TodoList> {
         self.into()
-    }
-}
-// Codec=Dco (DartCObject based), see doc to use other codecs
-impl flutter_rust_bridge::IntoDart for crate::api::todos::TodoOriginal {
-    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
-        [
-            self.notify_at.into_into_dart().into_dart(),
-            self.start_time.into_into_dart().into_dart(),
-            self.end_time.into_into_dart().into_dart(),
-            self.repeat_enabled.into_into_dart().into_dart(),
-            self.list_id.into_into_dart().into_dart(),
-        ]
-        .into_dart()
-    }
-}
-impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
-    for crate::api::todos::TodoOriginal
-{
-}
-impl flutter_rust_bridge::IntoIntoDart<crate::api::todos::TodoOriginal>
-    for crate::api::todos::TodoOriginal
-{
-    fn into_into_dart(self) -> crate::api::todos::TodoOriginal {
-        self
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
@@ -2500,6 +2492,7 @@ impl SseEncode for crate::api::todos::CreatedTodo {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <crate::api::models::Todo>::sse_encode(self.todo, serializer);
+        <crate::api::models::TodoForm>::sse_encode(self.saved, serializer);
         <Option<String>>::sse_encode(self.repeat_error, serializer);
     }
 }
@@ -2701,6 +2694,16 @@ impl SseEncode for Option<i64> {
     }
 }
 
+impl SseEncode for Option<crate::api::models::Todo> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::models::Todo>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<Vec<i64>> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -2862,12 +2865,12 @@ impl SseEncode for crate::api::todos::TodoEntry {
     }
 }
 
-impl SseEncode for crate::api::todos::TodoForm {
+impl SseEncode for crate::api::models::TodoForm {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.title, serializer);
         <String>::sse_encode(self.description, serializer);
-        <String>::sse_encode(self.color, serializer);
+        <Option<String>>::sse_encode(self.color, serializer);
         <i32>::sse_encode(self.quadrant, serializer);
         <i64>::sse_encode(self.list_id, serializer);
         <Option<String>>::sse_encode(self.notify_at, serializer);
@@ -2890,17 +2893,6 @@ impl SseEncode for crate::api::models::TodoList {
         <i64>::sse_encode(self.sort_order, serializer);
         <String>::sse_encode(self.created_at, serializer);
         <String>::sse_encode(self.updated_at, serializer);
-    }
-}
-
-impl SseEncode for crate::api::todos::TodoOriginal {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
-        <Option<String>>::sse_encode(self.notify_at, serializer);
-        <Option<String>>::sse_encode(self.start_time, serializer);
-        <Option<String>>::sse_encode(self.end_time, serializer);
-        <bool>::sse_encode(self.repeat_enabled, serializer);
-        <i64>::sse_encode(self.list_id, serializer);
     }
 }
 

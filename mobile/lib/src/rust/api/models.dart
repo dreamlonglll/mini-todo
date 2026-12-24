@@ -325,6 +325,97 @@ class Todo {
           subtasks == other.subtasks;
 }
 
+/// 编辑表单里的全部值（新建与编辑共用；表单 → 请求的规则在 core `todo_form`）
+class TodoForm {
+  /// 原样提交（不去首尾空白）；空白标题由界面拦下
+  final String title;
+
+  /// Markdown 存储形式（图片是 `minitodo-image://<文件名>`）；空串 = 没有描述
+  final String description;
+
+  /// `#RRGGBB`
+  final String? color;
+
+  /// 1 重要紧急 / 2 重要不紧急 / 3 紧急不重要 / 4 不紧急不重要
+  final int quadrant;
+
+  /// 「清单」选择的清单（编辑时预选有效清单）
+  final PlatformInt64 listId;
+
+  /// 规范时间 `YYYY-MM-DD HH:MM:SS`
+  final String? notifyAt;
+
+  /// 提前提醒的分钟数（开着重复时按 0 算）
+  final int notifyBefore;
+  final String? startTime;
+  final String? endTime;
+  final bool repeatEnabled;
+
+  /// `daily` / `weekly` / `monthly`
+  final String repeatType;
+  final int repeatInterval;
+
+  /// 周重复：1 = 周一 … 7 = 周日
+  final Int32List repeatWeekdays;
+
+  /// 月重复：1~31
+  final int repeatMonthDay;
+
+  const TodoForm({
+    required this.title,
+    required this.description,
+    this.color,
+    required this.quadrant,
+    required this.listId,
+    this.notifyAt,
+    required this.notifyBefore,
+    this.startTime,
+    this.endTime,
+    required this.repeatEnabled,
+    required this.repeatType,
+    required this.repeatInterval,
+    required this.repeatWeekdays,
+    required this.repeatMonthDay,
+  });
+
+  @override
+  int get hashCode =>
+      title.hashCode ^
+      description.hashCode ^
+      color.hashCode ^
+      quadrant.hashCode ^
+      listId.hashCode ^
+      notifyAt.hashCode ^
+      notifyBefore.hashCode ^
+      startTime.hashCode ^
+      endTime.hashCode ^
+      repeatEnabled.hashCode ^
+      repeatType.hashCode ^
+      repeatInterval.hashCode ^
+      repeatWeekdays.hashCode ^
+      repeatMonthDay.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TodoForm &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          description == other.description &&
+          color == other.color &&
+          quadrant == other.quadrant &&
+          listId == other.listId &&
+          notifyAt == other.notifyAt &&
+          notifyBefore == other.notifyBefore &&
+          startTime == other.startTime &&
+          endTime == other.endTime &&
+          repeatEnabled == other.repeatEnabled &&
+          repeatType == other.repeatType &&
+          repeatInterval == other.repeatInterval &&
+          repeatWeekdays == other.repeatWeekdays &&
+          repeatMonthDay == other.repeatMonthDay;
+}
+
 class TodoList {
   final PlatformInt64 id;
   final String name;

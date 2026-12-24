@@ -16,6 +16,7 @@ import 'package:integration_test/integration_test.dart';
 import 'package:mini_todo/app.dart' show StartupErrorApp;
 import 'package:mini_todo/main.dart' as app;
 import 'package:mini_todo/services/notification_platform.dart';
+import 'package:mini_todo/src/rust/api/models.dart';
 import 'package:mini_todo/src/rust/api/todos.dart';
 
 /// 默认清单（id 1）的名字：首页标题栏显示它

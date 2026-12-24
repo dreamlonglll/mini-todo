@@ -1,10 +1,12 @@
 // 编辑页：新建（预设清单 / 象限、暂存子任务保存后再建、重复提醒没保存上时转成编辑）、只读详情 → 编辑 → 保存
-// （原值原样传回）、未保存修改的确认、插入图片。
+// （连同加载时的整张表单传回）、页面开着时别处改了这条待办（详情跟着刷新、保存不盖掉）、未保存修改的确认、插入图片。
 
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mini_todo/data/model_ext.dart';
+import 'package:mini_todo/data/repository.dart';
 import 'package:mini_todo/services/platform_services.dart';
 import 'package:mini_todo/ui/editor/editor_page.dart';
 
@@ -112,6 +114,12 @@ void main() {
     expect(find.text('待办已创建，但重复提醒未保存，请点击「保存」重试：重复设置无效'), findsOneWidget);
     expect(find.text('编辑待办'), findsOneWidget);
     expect(repo.lastCreateForm!.repeatEnabled, isTrue);
+    // 重复设置还没写进库：这时返回也算有未保存的修改
+    tester.state<NavigatorState>(find.byType(Navigator)).maybePop();
+    await tester.pumpAndSettle();
+    expect(find.text('有未保存的修改，确定放弃并关闭吗？'), findsOneWidget);
+    await tester.tap(find.text('继续编辑'));
+    await tester.pumpAndSettle();
 
     repo.createRepeatError = null;
     await tester.tap(find.text('保存'));
@@ -119,11 +127,11 @@ void main() {
     expect(repo.calls.where((c) => c == 'createTodo').length, 1);
     final save = repo.lastSave!;
     expect(save.form.repeatEnabled, isTrue);
-    expect(save.original.repeatEnabled, isFalse, reason: '原值来自刚建好的待办');
-    expect(save.original.listId, 1);
+    expect(save.loaded.repeatEnabled, isFalse, reason: '重复设置还没写进库');
+    expect(save.loaded.listId, 1);
   });
 
-  testWidgets('只读详情 → 编辑 → 保存：原值原样传回', (tester) async {
+  testWidgets('只读详情 → 编辑 → 保存：连同加载时的整张表单传回', (tester) async {
     final repo = _repo();
     final state = await loadedState(repo);
     await pumpPage(tester, state, const EditorPage(todoId: 2));
@@ -146,8 +154,13 @@ void main() {
     expect(save.form.listId, 7);
     expect(save.form.description, '**本周**进展');
     expect(save.form.notifyAt, '2026-10-20 14:30:00');
-    expect(save.original.notifyAt, '2026-10-20T14:30', reason: '加载时的原值原样传回');
-    expect(save.original.listId, 7);
+    expect(save.loaded.title, '写周报');
+    expect(
+      save.loaded.notifyAt,
+      '2026-10-20 14:30:00',
+      reason: '「加载时的值」是从表单里读出来的，和没改过的表单一致',
+    );
+    expect(save.loaded.listId, 7);
     expect(find.text('待办详情'), findsNothing, reason: '保存成功后关闭');
   });
 
@@ -162,8 +175,156 @@ void main() {
     expect(find.text('待办清单'), findsOneWidget);
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
-    expect(repo.lastSave!.original.listId, 1);
+    expect(repo.lastSave!.loaded.listId, 1);
     expect(repo.lastSave!.form.listId, 1);
+    expect(repo.todos.last.listId, isNull, reason: '未知保持未知');
+  });
+
+  testWidgets('详情开着时别处改了这条：跟着显示新内容', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(tester, state, const EditorPage(todoId: 2));
+    repo.changeElsewhere(
+      2,
+      (t) => t.copyWith(
+        title: '写月报',
+        description: const Nullable('PC 上写的新描述'),
+        listId: const Nullable(1),
+        subtasks: [...t.subtasks, makeSubtask(22, 2, '核对数字')],
+      ),
+    );
+    await state.refreshIfChanged();
+    await tester.pumpAndSettle();
+    expect(find.text('写月报'), findsOneWidget);
+    expect(find.textContaining('PC 上写的新描述'), findsOneWidget);
+    expect(find.text('所属清单：待办清单'), findsOneWidget);
+    expect(find.text('核对数字'), findsOneWidget);
+    expect(find.text('待办详情'), findsOneWidget, reason: '还是只读');
+  });
+
+  testWidgets('详情开着时被别处删掉：保持现在显示的内容', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(tester, state, const EditorPage(todoId: 2));
+    await repo.deleteTodo(2);
+    await state.refreshIfChanged();
+    await tester.pumpAndSettle();
+    expect(find.text('写周报'), findsOneWidget);
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    expect(find.text('加载待办失败：待办不存在'), findsOneWidget);
+    expect(find.text('待办详情'), findsOneWidget, reason: '读不到就留在只读');
+  });
+
+  testWidgets('点「编辑」先读最新的内容', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(tester, state, const EditorPage(todoId: 2));
+    // 刚同步进库，本地副本还没重新读
+    repo.changeElsewhere(
+      2,
+      (t) => t.copyWith(description: const Nullable('PC 上写的新描述')),
+    );
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑待办'), findsOneWidget);
+    await tester.enterText(_field('请输入待办标题'), '写周报（终稿）');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final saved = repo.todos.first;
+    expect(saved.title, '写周报（终稿）');
+    expect(saved.description, 'PC 上写的新描述');
+  });
+
+  testWidgets('编辑中别处改了描述：表单不动，只改标题保存后描述是新的', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    await pumpPage(tester, state, const EditorPage(todoId: 2));
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    await tester.enterText(_field('请输入待办标题'), '写周报（终稿）');
+    repo.changeElsewhere(
+      2,
+      (t) => t.copyWith(
+        description: const Nullable('PC 上写的新描述'),
+        subtasks: [...t.subtasks, makeSubtask(22, 2, '核对数字')],
+      ),
+    );
+    await state.refreshIfChanged();
+    await tester.pumpAndSettle();
+    expect(find.text('写周报（终稿）'), findsOneWidget, reason: '正在编辑的内容不动');
+    expect(find.textContaining('PC 上写的新描述'), findsNothing);
+    await _scrollTo(tester, find.text('核对数字'));
+
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    final saved = repo.todos.first;
+    expect(saved.title, '写周报（终稿）');
+    expect(saved.description, 'PC 上写的新描述');
+    expect(find.text('编辑待办'), findsNothing, reason: '保存成功后关闭');
+  });
+
+  testWidgets('什么都没改就保存：不写库，直接关闭', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    var writes = 0;
+    state.onLocalWrite = () => writes++;
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(todoId: 2, startInEdit: true),
+    );
+    final before = (repo.seq, repo.todos.first);
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑待办'), findsNothing);
+    expect((repo.seq, repo.todos.first), before);
+    expect(writes, 0, reason: '没有写库就不触发自动同步');
+  });
+
+  testWidgets('查看子任务时别处改了：跟着刷新；编辑时只写改过的字段', (tester) async {
+    final repo = _repo();
+    final state = await loadedState(repo);
+    Todo withContent(Todo t, String title, String content) => t.copyWith(
+      subtasks: [
+        for (final s in t.subtasks)
+          s.copyWith(title: title, content: Nullable(content)),
+      ],
+    );
+    repo.changeElsewhere(2, (t) => withContent(t, '收集数据', '旧内容'));
+    await state.refreshIfChanged();
+    await pumpPage(
+      tester,
+      state,
+      const EditorPage(todoId: 2, startInEdit: true),
+    );
+    await _scrollTo(tester, find.text('收集数据'));
+    await tester.tap(find.text('收集数据'));
+    await tester.pumpAndSettle();
+    expect(find.text('查看子任务'), findsOneWidget);
+    expect(find.textContaining('旧内容'), findsOneWidget);
+
+    repo.changeElsewhere(2, (t) => withContent(t, '收集全部数据', '新内容'));
+    await state.refreshIfChanged();
+    await tester.pumpAndSettle();
+    expect(find.text('收集全部数据'), findsOneWidget);
+    expect(find.textContaining('新内容'), findsOneWidget);
+
+    // 点「编辑」之前又改了一次、本地副本还没重新读
+    repo.changeElsewhere(2, (t) => withContent(t, '收集全部数据', '更新的内容'));
+    await tester.tap(find.text('编辑'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑子任务'), findsOneWidget);
+    await tester.enterText(_field('请输入子任务标题'), '收集一季度数据');
+    // 编辑中又改了一次
+    repo.changeElsewhere(2, (t) => withContent(t, '收集全部数据', '最后的内容'));
+    await state.refreshIfChanged();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存').last);
+    await tester.pumpAndSettle();
+    final saved = repo.todos.first.subtasks.single;
+    expect(saved.title, '收集一季度数据');
+    expect(saved.content, '最后的内容');
   });
 
   testWidgets('有未保存修改时返回要确认', (tester) async {

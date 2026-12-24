@@ -32,8 +32,8 @@ class RustRepository implements TodoRepository {
       rust_todos.createTodo(form: form);
 
   @override
-  Future<Todo> saveTodo(int id, TodoForm form, TodoOriginal original) =>
-      rust_todos.saveTodo(id: id, form: form, original: original);
+  Future<Todo?> saveTodo(int id, TodoForm form, TodoForm loaded) =>
+      rust_todos.saveTodo(id: id, form: form, loaded: loaded);
 
   @override
   Future<Todo> setTodoCompleted(int id, bool completed) =>

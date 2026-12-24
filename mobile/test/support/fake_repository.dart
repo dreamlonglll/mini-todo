@@ -121,7 +121,7 @@ class FakeRepository implements TodoRepository {
 
   final Map<int, String> viewModes = {};
   TodoForm? lastCreateForm;
-  ({int id, TodoForm form, TodoOriginal original})? lastSave;
+  ({int id, TodoForm form, TodoForm loaded})? lastSave;
   List<int>? lastReorder;
   List<int>? lastSubtaskReorder;
   final List<({int parentId, String title, String? content})> createdSubtasks =
@@ -205,7 +205,7 @@ class FakeRepository implements TodoRepository {
       nextId++,
       form.title,
       listId: form.listId,
-      color: form.color,
+      color: form.color!,
       quadrant: form.quadrant,
       description: form.description.isEmpty ? null : form.description,
       notifyAt: form.notifyAt,
@@ -218,28 +218,56 @@ class FakeRepository implements TodoRepository {
     );
     todos.insert(0, todo);
     seq++;
-    return CreatedTodo(todo: todo, repeatError: createRepeatError);
+    return CreatedTodo(
+      todo: todo,
+      saved: createRepeatError == null ? form : _withoutRepeat(form),
+      repeatError: createRepeatError,
+    );
   }
 
+  /// 同 core `todo_form::as_created`
+  TodoForm _withoutRepeat(TodoForm form) => TodoForm(
+    title: form.title,
+    description: form.description,
+    color: form.color,
+    quadrant: form.quadrant,
+    listId: form.listId,
+    notifyAt: form.notifyAt,
+    notifyBefore: form.repeatEnabled ? 0 : form.notifyBefore,
+    startTime: form.startTime,
+    endTime: form.endTime,
+    repeatEnabled: false,
+    repeatType: form.repeatType,
+    repeatInterval: form.repeatInterval,
+    repeatWeekdays: form.repeatWeekdays,
+    repeatMonthDay: form.repeatMonthDay,
+  );
+
+  /// 同 core `todo_form::changes`（简化）：只写与 `loaded` 不同的字段，都相同时返回 `null`
   @override
-  Future<Todo> saveTodo(int id, TodoForm form, TodoOriginal original) async {
+  Future<Todo?> saveTodo(int id, TodoForm form, TodoForm loaded) async {
     _maybeFail('saveTodo');
-    lastSave = (id: id, form: form, original: original);
+    lastSave = (id: id, form: form, loaded: loaded);
+    if (form.sameAs(loaded)) return null;
     final old = todos[_indexOf(id)];
+    T pick<T>(T Function(TodoForm form) of, T stored) =>
+        of(form) == of(loaded) ? stored : of(form);
     final updated = makeTodo(
       id,
-      form.title,
-      listId: form.listId != original.listId ? form.listId : old.listId,
-      color: form.color,
-      quadrant: form.quadrant,
-      description: form.description.isEmpty ? null : form.description,
-      notifyAt: form.notifyAt,
-      notifyBefore: form.notifyBefore,
-      startTime: form.startTime,
-      endTime: form.endTime,
-      repeatEnabled: form.repeatEnabled,
-      repeatType: form.repeatEnabled ? form.repeatType : null,
-      repeatInterval: form.repeatInterval,
+      pick((f) => f.title, old.title),
+      listId: pick((f) => f.listId, old.listId),
+      color: pick((f) => f.color, old.color)!,
+      quadrant: pick((f) => f.quadrant, old.quadrant),
+      description: pick((f) => f.description, old.description),
+      notifyAt: pick((f) => f.notifyAt, old.notifyAt),
+      notifyBefore: pick((f) => f.notifyBefore, old.notifyBefore),
+      startTime: pick((f) => f.startTime, old.startTime),
+      endTime: pick((f) => f.endTime, old.endTime),
+      repeatEnabled: pick((f) => f.repeatEnabled, old.repeatEnabled),
+      repeatType: pick((f) => f.repeatType, old.repeatType),
+      repeatInterval: pick((f) => f.repeatInterval, old.repeatInterval),
+      repeatWeekdays: old.repeatWeekdays,
+      repeatMonthDay: old.repeatMonthDay,
       completed: old.completed,
       sortOrder: old.sortOrder,
       subtasks: old.subtasks,
@@ -247,6 +275,10 @@ class FakeRepository implements TodoRepository {
     _replace(updated);
     return updated;
   }
+
+  /// 别的设备 / 别的窗口改了这条待办（同步进库）：只改库，界面要靠变更计数自己发现
+  void changeElsewhere(int id, Todo Function(Todo todo) change) =>
+      _replace(change(todos[_indexOf(id)]));
 
   @override
   Future<Todo> setTodoCompleted(int id, bool completed) async {

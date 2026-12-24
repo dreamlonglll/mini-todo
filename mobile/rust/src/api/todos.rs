@@ -1,10 +1,10 @@
 //! 待办、子任务、图片。
 
-use mini_todo_core::db::{CreateSubTaskRequest, UpdateSubTaskRequest};
+use mini_todo_core::db::{CreateSubTaskRequest, UpdateSubTaskRequest, UpdateTodoRequest};
+use mini_todo_core::todo_form::{self, empty_update};
 use mini_todo_core::{lists, todo};
 
-use super::models::{SubTask, Todo, TodoList};
-use crate::form;
+use super::models::{SubTask, Todo, TodoForm, TodoList};
 use crate::state::db;
 
 /// 一条待办与它的有效清单（core `lists::effective_list_id`：归属未知或清单不存在 → 默认清单 1）
@@ -49,46 +49,10 @@ pub fn get_todo(id: i64) -> Result<Todo, String> {
     todo::get(db()?, id)
 }
 
-/// 编辑表单的值（新建与编辑共用）
-pub struct TodoForm {
-    /// 原样提交（不 trim）；空白标题由调用方拦下
-    pub title: String,
-    /// Markdown 存储形式（图片是 `minitodo-image://<文件名>`）；空串 = 没有描述
-    pub description: String,
-    /// `#RRGGBB`
-    pub color: String,
-    /// 1 重要紧急 / 2 重要不紧急 / 3 紧急不重要 / 4 不紧急不重要
-    pub quadrant: i32,
-    /// 「清单」选择的清单
-    pub list_id: i64,
-    /// 规范时间 `YYYY-MM-DD HH:MM:SS`
-    pub notify_at: Option<String>,
-    /// 提前提醒的分钟数（开了重复提醒时按 0 提交）
-    pub notify_before: i32,
-    pub start_time: Option<String>,
-    pub end_time: Option<String>,
-    pub repeat_enabled: bool,
-    /// `daily` / `weekly` / `monthly`
-    pub repeat_type: String,
-    pub repeat_interval: i32,
-    /// 周重复：1 = 周一 … 7 = 周日
-    pub repeat_weekdays: Vec<i32>,
-    /// 月重复：1~31
-    pub repeat_month_day: i32,
-}
-
-/// 编辑已有待办时加载的原值：判断"清除"、"提醒时间没改"、"清单没改"
-pub struct TodoOriginal {
-    pub notify_at: Option<String>,
-    pub start_time: Option<String>,
-    pub end_time: Option<String>,
-    pub repeat_enabled: bool,
-    /// 加载时的有效清单（「清单」的预选值）
-    pub list_id: i64,
-}
-
 pub struct CreatedTodo {
     pub todo: Todo,
+    /// 已经写进库的表单值：后续步骤（重复提醒、子任务）没做完、原地转成编辑时，它就是「加载时的值」
+    pub saved: TodoForm,
     /// 待办已建好、但重复提醒没保存上时的错误（界面提示后按"编辑已有待办"重试，不要再新建一条）
     pub repeat_error: Option<String>,
 }
@@ -96,53 +60,52 @@ pub struct CreatedTodo {
 /// 新建待办（`create` 不接受重复字段，开了重复提醒时再补一次 `update`，同 PC）
 pub fn create_todo(form: TodoForm) -> Result<CreatedTodo, String> {
     let db = db()?;
-    let created = todo::create(db, &form::create_request(&form)?)?;
-    if !form.repeat_enabled {
+    let created = todo::create(db, &todo_form::create_request(&form)?)?;
+    let saved = todo_form::as_created(&form);
+    let Some(repeat) = todo_form::changes(&saved, &form) else {
         return Ok(CreatedTodo {
             todo: created,
+            saved,
             repeat_error: None,
         });
-    }
-    // 刚建好的待办已经在选中的清单里：这次只补重复设置，不再提交清单
-    let original = TodoOriginal {
-        notify_at: None,
-        start_time: None,
-        end_time: None,
-        repeat_enabled: false,
-        list_id: form.list_id,
     };
-    match todo::update(db, created.id, &form::update_request(&form, &original)) {
+    match todo::update(db, created.id, &repeat) {
         Ok(updated) => Ok(CreatedTodo {
             todo: updated,
+            saved: form,
             repeat_error: None,
         }),
         Err(e) => Ok(CreatedTodo {
             todo: created,
+            saved,
             repeat_error: Some(e),
         }),
     }
 }
 
-/// 保存对已有待办的编辑
-pub fn save_todo(id: i64, form: TodoForm, original: TodoOriginal) -> Result<Todo, String> {
-    todo::update(db()?, id, &form::update_request(&form, &original))
+/// 保存对已有待办的编辑：`loaded` 是加载完那一刻的整张表单，只写与它不同的字段（core `todo_form::changes`）。
+/// `None` = 什么都没改、没有写库
+pub fn save_todo(id: i64, form: TodoForm, loaded: TodoForm) -> Result<Option<Todo>, String> {
+    todo_form::changes(&loaded, &form)
+        .map(|request| todo::update(db()?, id, &request))
+        .transpose()
 }
 
 /// 完成 / 重新打开
 pub fn set_todo_completed(id: i64, completed: bool) -> Result<Todo, String> {
-    let request = mini_todo_core::db::UpdateTodoRequest {
+    let request = UpdateTodoRequest {
         completed: Some(completed),
-        ..form::empty_update()
+        ..empty_update()
     };
     todo::update(db()?, id, &request)
 }
 
 /// 改象限（四象限里拖到别的象限）；`color` 给出时同时改颜色
 pub fn set_todo_quadrant(id: i64, quadrant: i32, color: Option<String>) -> Result<Todo, String> {
-    let request = mini_todo_core::db::UpdateTodoRequest {
+    let request = UpdateTodoRequest {
         quadrant: Some(quadrant),
         color,
-        ..form::empty_update()
+        ..empty_update()
     };
     todo::update(db()?, id, &request)
 }

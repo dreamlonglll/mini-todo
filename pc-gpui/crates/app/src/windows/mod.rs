@@ -458,7 +458,8 @@ impl WindowManager {
         }
     }
 
-    /// 是否有清单 / 日历窗口开着模态子窗口（5s 轮询、同步后刷新据此跳过：以前是"主窗口有模态子窗口"）
+    /// 是否有清单 / 日历窗口开着模态子窗口（5s 轮询、同步后据此不重拉列表、只通知开着的详情窗口
+    /// （`AppState::watch_changes`）：以前是"主窗口有模态子窗口"）
     pub fn any_block_has_modal_child(cx: &App) -> bool {
         cx.try_global::<WindowManager>().is_some_and(|m| {
             m.modal_children.keys().any(|opener| {

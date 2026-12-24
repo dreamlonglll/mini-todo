@@ -157,10 +157,10 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiSyncSaveSyncSettings({required SyncSettings settings});
 
-  Future<Todo> crateApiTodosSaveTodo({
+  Future<Todo?> crateApiTodosSaveTodo({
     required PlatformInt64 id,
     required TodoForm form,
-    required TodoOriginal original,
+    required TodoForm loaded,
   });
 
   Future<Int64List?> crateApiCalendarSetCalendarFilter({Int64List? filter});
@@ -979,10 +979,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<Todo> crateApiTodosSaveTodo({
+  Future<Todo?> crateApiTodosSaveTodo({
     required PlatformInt64 id,
     required TodoForm form,
-    required TodoOriginal original,
+    required TodoForm loaded,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -990,7 +990,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_i_64(id, serializer);
           sse_encode_box_autoadd_todo_form(form, serializer);
-          sse_encode_box_autoadd_todo_original(original, serializer);
+          sse_encode_box_autoadd_todo_form(loaded, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
@@ -999,11 +999,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
         },
         codec: SseCodec(
-          decodeSuccessData: sse_decode_todo,
+          decodeSuccessData: sse_decode_opt_box_autoadd_todo,
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiTodosSaveTodoConstMeta,
-        argValues: [id, form, original],
+        argValues: [id, form, loaded],
         apiImpl: this,
       ),
     );
@@ -1011,7 +1011,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiTodosSaveTodoConstMeta => const TaskConstMeta(
     debugName: "save_todo",
-    argNames: ["id", "form", "original"],
+    argNames: ["id", "form", "loaded"],
   );
 
   @override
@@ -1332,26 +1332,27 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  Todo dco_decode_box_autoadd_todo(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_todo(raw);
+  }
+
+  @protected
   TodoForm dco_decode_box_autoadd_todo_form(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_todo_form(raw);
   }
 
   @protected
-  TodoOriginal dco_decode_box_autoadd_todo_original(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_todo_original(raw);
-  }
-
-  @protected
   CreatedTodo dco_decode_created_todo(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return CreatedTodo(
       todo: dco_decode_todo(arr[0]),
-      repeatError: dco_decode_opt_String(arr[1]),
+      saved: dco_decode_todo_form(arr[1]),
+      repeatError: dco_decode_opt_String(arr[2]),
     );
   }
 
@@ -1497,6 +1498,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_i_64(raw);
+  }
+
+  @protected
+  Todo? dco_decode_opt_box_autoadd_todo(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null ? null : dco_decode_box_autoadd_todo(raw);
   }
 
   @protected
@@ -1673,7 +1680,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return TodoForm(
       title: dco_decode_String(arr[0]),
       description: dco_decode_String(arr[1]),
-      color: dco_decode_String(arr[2]),
+      color: dco_decode_opt_String(arr[2]),
       quadrant: dco_decode_i_32(arr[3]),
       listId: dco_decode_i_64(arr[4]),
       notifyAt: dco_decode_opt_String(arr[5]),
@@ -1700,21 +1707,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       sortOrder: dco_decode_i_64(arr[2]),
       createdAt: dco_decode_String(arr[3]),
       updatedAt: dco_decode_String(arr[4]),
-    );
-  }
-
-  @protected
-  TodoOriginal dco_decode_todo_original(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
-    return TodoOriginal(
-      notifyAt: dco_decode_opt_String(arr[0]),
-      startTime: dco_decode_opt_String(arr[1]),
-      endTime: dco_decode_opt_String(arr[2]),
-      repeatEnabled: dco_decode_bool(arr[3]),
-      listId: dco_decode_i_64(arr[4]),
     );
   }
 
@@ -1790,25 +1782,28 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  Todo sse_decode_box_autoadd_todo(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_todo(deserializer));
+  }
+
+  @protected
   TodoForm sse_decode_box_autoadd_todo_form(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_todo_form(deserializer));
   }
 
   @protected
-  TodoOriginal sse_decode_box_autoadd_todo_original(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_todo_original(deserializer));
-  }
-
-  @protected
   CreatedTodo sse_decode_created_todo(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_todo = sse_decode_todo(deserializer);
+    var var_saved = sse_decode_todo_form(deserializer);
     var var_repeatError = sse_decode_opt_String(deserializer);
-    return CreatedTodo(todo: var_todo, repeatError: var_repeatError);
+    return CreatedTodo(
+      todo: var_todo,
+      saved: var_saved,
+      repeatError: var_repeatError,
+    );
   }
 
   @protected
@@ -2016,6 +2011,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_i_64(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  Todo? sse_decode_opt_box_autoadd_todo(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_todo(deserializer));
     } else {
       return null;
     }
@@ -2237,7 +2243,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_title = sse_decode_String(deserializer);
     var var_description = sse_decode_String(deserializer);
-    var var_color = sse_decode_String(deserializer);
+    var var_color = sse_decode_opt_String(deserializer);
     var var_quadrant = sse_decode_i_32(deserializer);
     var var_listId = sse_decode_i_64(deserializer);
     var var_notifyAt = sse_decode_opt_String(deserializer);
@@ -2281,23 +2287,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       sortOrder: var_sortOrder,
       createdAt: var_createdAt,
       updatedAt: var_updatedAt,
-    );
-  }
-
-  @protected
-  TodoOriginal sse_decode_todo_original(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_notifyAt = sse_decode_opt_String(deserializer);
-    var var_startTime = sse_decode_opt_String(deserializer);
-    var var_endTime = sse_decode_opt_String(deserializer);
-    var var_repeatEnabled = sse_decode_bool(deserializer);
-    var var_listId = sse_decode_i_64(deserializer);
-    return TodoOriginal(
-      notifyAt: var_notifyAt,
-      startTime: var_startTime,
-      endTime: var_endTime,
-      repeatEnabled: var_repeatEnabled,
-      listId: var_listId,
     );
   }
 
@@ -2376,6 +2365,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_box_autoadd_todo(Todo self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_todo(self, serializer);
+  }
+
+  @protected
   void sse_encode_box_autoadd_todo_form(
     TodoForm self,
     SseSerializer serializer,
@@ -2385,18 +2380,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_box_autoadd_todo_original(
-    TodoOriginal self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_todo_original(self, serializer);
-  }
-
-  @protected
   void sse_encode_created_todo(CreatedTodo self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_todo(self.todo, serializer);
+    sse_encode_todo_form(self.saved, serializer);
     sse_encode_opt_String(self.repeatError, serializer);
   }
 
@@ -2614,6 +2601,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_opt_box_autoadd_todo(Todo? self, SseSerializer serializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_todo(self, serializer);
+    }
+  }
+
+  @protected
   void sse_encode_opt_list_prim_i_64_strict(
     Int64List? self,
     SseSerializer serializer,
@@ -2750,7 +2747,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.title, serializer);
     sse_encode_String(self.description, serializer);
-    sse_encode_String(self.color, serializer);
+    sse_encode_opt_String(self.color, serializer);
     sse_encode_i_32(self.quadrant, serializer);
     sse_encode_i_64(self.listId, serializer);
     sse_encode_opt_String(self.notifyAt, serializer);
@@ -2772,16 +2769,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_64(self.sortOrder, serializer);
     sse_encode_String(self.createdAt, serializer);
     sse_encode_String(self.updatedAt, serializer);
-  }
-
-  @protected
-  void sse_encode_todo_original(TodoOriginal self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_opt_String(self.notifyAt, serializer);
-    sse_encode_opt_String(self.startTime, serializer);
-    sse_encode_opt_String(self.endTime, serializer);
-    sse_encode_bool(self.repeatEnabled, serializer);
-    sse_encode_i_64(self.listId, serializer);
   }
 
   @protected

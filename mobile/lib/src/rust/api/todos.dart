@@ -22,15 +22,16 @@ Future<Todo> getTodo({required PlatformInt64 id}) =>
 Future<CreatedTodo> createTodo({required TodoForm form}) =>
     RustLib.instance.api.crateApiTodosCreateTodo(form: form);
 
-/// 保存对已有待办的编辑
-Future<Todo> saveTodo({
+/// 保存对已有待办的编辑：`loaded` 是加载完那一刻的整张表单，只写与它不同的字段（core `todo_form::changes`）。
+/// `None` = 什么都没改、没有写库
+Future<Todo?> saveTodo({
   required PlatformInt64 id,
   required TodoForm form,
-  required TodoOriginal original,
+  required TodoForm loaded,
 }) => RustLib.instance.api.crateApiTodosSaveTodo(
   id: id,
   form: form,
-  original: original,
+  loaded: loaded,
 );
 
 /// 完成 / 重新打开
@@ -106,13 +107,20 @@ Future<String> saveImage({required List<int> bytes, required String ext}) =>
 class CreatedTodo {
   final Todo todo;
 
+  /// 已经写进库的表单值：后续步骤（重复提醒、子任务）没做完、原地转成编辑时，它就是「加载时的值」
+  final TodoForm saved;
+
   /// 待办已建好、但重复提醒没保存上时的错误（界面提示后按"编辑已有待办"重试，不要再新建一条）
   final String? repeatError;
 
-  const CreatedTodo({required this.todo, this.repeatError});
+  const CreatedTodo({
+    required this.todo,
+    required this.saved,
+    this.repeatError,
+  });
 
   @override
-  int get hashCode => todo.hashCode ^ repeatError.hashCode;
+  int get hashCode => todo.hashCode ^ saved.hashCode ^ repeatError.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -120,6 +128,7 @@ class CreatedTodo {
       other is CreatedTodo &&
           runtimeType == other.runtimeType &&
           todo == other.todo &&
+          saved == other.saved &&
           repeatError == other.repeatError;
 }
 
@@ -168,133 +177,4 @@ class TodoEntry {
           runtimeType == other.runtimeType &&
           todo == other.todo &&
           effectiveListId == other.effectiveListId;
-}
-
-/// 编辑表单的值（新建与编辑共用）
-class TodoForm {
-  /// 原样提交（不 trim）；空白标题由调用方拦下
-  final String title;
-
-  /// Markdown 存储形式（图片是 `minitodo-image://<文件名>`）；空串 = 没有描述
-  final String description;
-
-  /// `#RRGGBB`
-  final String color;
-
-  /// 1 重要紧急 / 2 重要不紧急 / 3 紧急不重要 / 4 不紧急不重要
-  final int quadrant;
-
-  /// 「清单」选择的清单
-  final PlatformInt64 listId;
-
-  /// 规范时间 `YYYY-MM-DD HH:MM:SS`
-  final String? notifyAt;
-
-  /// 提前提醒的分钟数（开了重复提醒时按 0 提交）
-  final int notifyBefore;
-  final String? startTime;
-  final String? endTime;
-  final bool repeatEnabled;
-
-  /// `daily` / `weekly` / `monthly`
-  final String repeatType;
-  final int repeatInterval;
-
-  /// 周重复：1 = 周一 … 7 = 周日
-  final Int32List repeatWeekdays;
-
-  /// 月重复：1~31
-  final int repeatMonthDay;
-
-  const TodoForm({
-    required this.title,
-    required this.description,
-    required this.color,
-    required this.quadrant,
-    required this.listId,
-    this.notifyAt,
-    required this.notifyBefore,
-    this.startTime,
-    this.endTime,
-    required this.repeatEnabled,
-    required this.repeatType,
-    required this.repeatInterval,
-    required this.repeatWeekdays,
-    required this.repeatMonthDay,
-  });
-
-  @override
-  int get hashCode =>
-      title.hashCode ^
-      description.hashCode ^
-      color.hashCode ^
-      quadrant.hashCode ^
-      listId.hashCode ^
-      notifyAt.hashCode ^
-      notifyBefore.hashCode ^
-      startTime.hashCode ^
-      endTime.hashCode ^
-      repeatEnabled.hashCode ^
-      repeatType.hashCode ^
-      repeatInterval.hashCode ^
-      repeatWeekdays.hashCode ^
-      repeatMonthDay.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is TodoForm &&
-          runtimeType == other.runtimeType &&
-          title == other.title &&
-          description == other.description &&
-          color == other.color &&
-          quadrant == other.quadrant &&
-          listId == other.listId &&
-          notifyAt == other.notifyAt &&
-          notifyBefore == other.notifyBefore &&
-          startTime == other.startTime &&
-          endTime == other.endTime &&
-          repeatEnabled == other.repeatEnabled &&
-          repeatType == other.repeatType &&
-          repeatInterval == other.repeatInterval &&
-          repeatWeekdays == other.repeatWeekdays &&
-          repeatMonthDay == other.repeatMonthDay;
-}
-
-/// 编辑已有待办时加载的原值：判断"清除"、"提醒时间没改"、"清单没改"
-class TodoOriginal {
-  final String? notifyAt;
-  final String? startTime;
-  final String? endTime;
-  final bool repeatEnabled;
-
-  /// 加载时的有效清单（「清单」的预选值）
-  final PlatformInt64 listId;
-
-  const TodoOriginal({
-    this.notifyAt,
-    this.startTime,
-    this.endTime,
-    required this.repeatEnabled,
-    required this.listId,
-  });
-
-  @override
-  int get hashCode =>
-      notifyAt.hashCode ^
-      startTime.hashCode ^
-      endTime.hashCode ^
-      repeatEnabled.hashCode ^
-      listId.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is TodoOriginal &&
-          runtimeType == other.runtimeType &&
-          notifyAt == other.notifyAt &&
-          startTime == other.startTime &&
-          endTime == other.endTime &&
-          repeatEnabled == other.repeatEnabled &&
-          listId == other.listId;
 }

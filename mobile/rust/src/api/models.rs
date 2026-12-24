@@ -7,6 +7,7 @@ pub use mini_todo_core::db::{SubTask, Todo, TodoList};
 pub use mini_todo_core::holiday::HolidayInfo;
 pub use mini_todo_core::lunar::{LunarInfo, LunarTextKind};
 pub use mini_todo_core::sync::{SyncReport, SyncSettings, SyncStatus};
+pub use mini_todo_core::todo_form::TodoForm;
 
 #[frb(mirror(TodoList))]
 pub struct _TodoList {
@@ -53,6 +54,35 @@ pub struct _Todo {
     pub list_id: Option<i64>,
     pub list_updated_at: Option<String>,
     pub subtasks: Vec<SubTask>,
+}
+
+/// 编辑表单里的全部值（新建与编辑共用；表单 → 请求的规则在 core `todo_form`）
+#[frb(mirror(TodoForm))]
+pub struct _TodoForm {
+    /// 原样提交（不去首尾空白）；空白标题由界面拦下
+    pub title: String,
+    /// Markdown 存储形式（图片是 `minitodo-image://<文件名>`）；空串 = 没有描述
+    pub description: String,
+    /// `#RRGGBB`
+    pub color: Option<String>,
+    /// 1 重要紧急 / 2 重要不紧急 / 3 紧急不重要 / 4 不紧急不重要
+    pub quadrant: i32,
+    /// 「清单」选择的清单（编辑时预选有效清单）
+    pub list_id: i64,
+    /// 规范时间 `YYYY-MM-DD HH:MM:SS`
+    pub notify_at: Option<String>,
+    /// 提前提醒的分钟数（开着重复时按 0 算）
+    pub notify_before: i32,
+    pub start_time: Option<String>,
+    pub end_time: Option<String>,
+    pub repeat_enabled: bool,
+    /// `daily` / `weekly` / `monthly`
+    pub repeat_type: String,
+    pub repeat_interval: i32,
+    /// 周重复：1 = 周一 … 7 = 周日
+    pub repeat_weekdays: Vec<i32>,
+    /// 月重复：1~31
+    pub repeat_month_day: i32,
 }
 
 #[frb(mirror(SyncSettings))]
