@@ -461,6 +461,9 @@ fn next_occurrence(todo: &Reminder) -> Option<(String, Option<i32>)> {
 }
 
 /// 计算下一次重复时间（循环推进直到 > now）
+///
+/// 间隔没有上限校验（界面限 1～99，但 cloud API、导入的备份里可以是任意正整数），日期加法溢出、或推到四位数年份之外（写不成规范时间）
+/// 时当作没有下一次：在提醒线程里 panic 的话，之后所有提醒都不响，重启也一样
 fn calc_next_occurrence(
     from: NaiveDateTime,
     now: NaiveDateTime,
@@ -475,11 +478,14 @@ fn calc_next_occurrence(
 
     for _ in 0..366 * 5 {
         candidate = match repeat_type {
-            "daily" => candidate + chrono::Duration::days(interval as i64),
+            "daily" => candidate.checked_add_signed(chrono::Duration::days(interval as i64))?,
             "weekly" => next_weekly(candidate, interval, todo.repeat_weekdays.as_deref(), time)?,
             "monthly" => next_monthly(candidate, interval, month_day, time)?,
             _ => return None,
         };
+        if candidate.year() > 9999 {
+            return None;
+        }
         if candidate > now {
             return Some(candidate);
         }
@@ -503,7 +509,7 @@ fn next_weekly(
     weekdays.sort_unstable();
 
     if weekdays.is_empty() {
-        return Some(current + chrono::Duration::weeks(interval as i64));
+        return current.checked_add_signed(chrono::Duration::weeks(interval as i64));
     }
 
     let current_iso = current.date().weekday().number_from_monday();
@@ -511,17 +517,19 @@ fn next_weekly(
     for &wd in &weekdays {
         if wd > current_iso {
             let diff = wd - current_iso;
-            let date = current.date() + chrono::Duration::days(diff as i64);
+            let date = current
+                .date()
+                .checked_add_signed(chrono::Duration::days(diff as i64))?;
             return Some(NaiveDateTime::new(date, time));
         }
     }
     // 跳到 interval 周后的第一个匹配日
     let days_to_monday = 7 - current_iso + 1;
-    let base_date = current.date()
-        + chrono::Duration::days(days_to_monday as i64)
-        + chrono::Duration::weeks((interval - 1) as i64);
     let first_wd = weekdays.iter().min().copied().unwrap_or(1);
-    let date = base_date + chrono::Duration::days((first_wd - 1) as i64);
+    let days = i64::from(days_to_monday) + 7 * i64::from(interval - 1) + i64::from(first_wd - 1);
+    let date = current
+        .date()
+        .checked_add_signed(chrono::Duration::days(days))?;
     Some(NaiveDateTime::new(date, time))
 }
 
@@ -533,21 +541,13 @@ fn next_monthly(
     time: NaiveTime,
 ) -> Option<NaiveDateTime> {
     let target_day = month_day.clamp(1, 31) as u32;
-    let mut month = current.month() as i32 + interval;
-    let mut year = current.year();
+    let months = i64::from(current.year()) * 12 + i64::from(current.month0()) + i64::from(interval);
+    let year = i32::try_from(months.div_euclid(12)).ok()?;
+    let month = months.rem_euclid(12) as u32 + 1;
 
-    while month > 12 {
-        month -= 12;
-        year += 1;
-    }
-    while month < 1 {
-        month += 12;
-        year -= 1;
-    }
-
-    let last_day = last_day_of_month(year, month as u32);
+    let last_day = last_day_of_month(year, month);
     let day = target_day.min(last_day);
-    let date = NaiveDate::from_ymd_opt(year, month as u32, day)?;
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
     Some(NaiveDateTime::new(date, time))
 }
 
@@ -1259,6 +1259,57 @@ mod tests {
             deliver_during_edit("daily", serde_json::json!({"clearRepeat": true})),
             (Some(yesterday.clone()), true, 1),
             "关掉了重复：这一次已经提醒过，不再推到明天"
+        );
+    }
+
+    /// 间隔大得离谱的一条（经 API / 备份进来的，界面里填不出）：提醒过这一次就停掉，不能让提醒线程 panic、连累之后所有提醒
+    #[test]
+    fn an_absurd_repeat_interval_stops_that_reminder_only() {
+        for repeat in ["daily", "weekly", "monthly"] {
+            for interval in [i32::MAX, 200_000_000, 4_000_000] {
+                let db = Database::new_in_memory().unwrap();
+                insert_reminder(&db, 1, "2020-01-31 09:00:00", repeat);
+                insert_reminder(&db, 2, "2020-01-02 09:00:00", "");
+                // 每周的几条路：没有指定周几（每天）、写坏了、指定的周几本周已经过了
+                for weekdays in [None, Some("x"), Some("1")] {
+                    db.with_connection(|c| {
+                        c.execute(
+                            "UPDATE todos SET repeat_interval = ?1, repeat_weekdays = ?2,
+                                    notify_at = '2020-01-31 09:00:00', notified = 0 WHERE id = 1",
+                            params![interval, weekdays],
+                        )
+                    })
+                    .unwrap();
+                    let mut seen = Vec::new();
+                    run_due(&db, &mut |r: &Reminder| {
+                        seen.push(r.id);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert!(seen.contains(&1), "{repeat} {interval}");
+                    assert!(row_state(&db, 1).1, "{repeat} {interval} {weekdays:?}");
+                }
+                assert!(row_state(&db, 2).1, "其它提醒照常");
+            }
+        }
+        // 正常的间隔不受影响：1 月 31 日隔 13 个月 = 次年 2 月末
+        assert_eq!(
+            next_monthly(
+                dt("2026-01-31 09:00:00"),
+                13,
+                31,
+                dt("2026-01-31 09:00:00").time()
+            ),
+            Some(dt("2027-02-28 09:00:00"))
+        );
+        assert_eq!(
+            next_monthly(
+                dt("2026-12-15 09:00:00"),
+                12,
+                15,
+                dt("2026-12-15 09:00:00").time()
+            ),
+            Some(dt("2027-12-15 09:00:00"))
         );
     }
 
